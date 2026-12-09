@@ -40,6 +40,7 @@
 - `docs/api/api.md` 是插件内部 API 的唯一契约源；只写插件自身路由、字段、错误码与未实现接口，不定义网关端点。
 - 新增或修改路由、字段、错误码：先改 `docs/api/api.md`，再改实现；契约变更走独立 docs PR，并在 `docs/api/api-changelog.md` 登记。
 - 网关侧契约以 Gateway 仓库 `docs/api/api.md` 为准；未实现接口必须标注“已定稿，未实现”，不得写成 HTTP 路由。
+- 本仓库文档只维护插件内部契约；网关侧端点、字段、错误码、权限与契约正文不得复制进本仓库，只能引用 Gateway 仓库 `docs/api/api.md`。
 
 ## 校验
 
