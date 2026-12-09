@@ -110,7 +110,7 @@ Recall {
 每轮回复结束、删楼回滚与解隐完成后，先扫描有效 Entry 的可见性（见 §2.1），再估算当前可见剧情楼 token。达到 `contextTokenBudget × compressionTriggerRatio` 才启动压缩，低于阈值不调用模型。
 
 - 以完整剧情楼为最小单位，把系统提示、画像与输出预留先计入 `batchMaxTokens`，加入下一栋会超预算时收口；每批楼数不固定。固定开销已超预算时提示配置错误，不调用模型。
-- 一轮可连续处理多批，直到可见 token 低于阈值或没有更多合格楼层。
+- 一轮最多处理 5 批；未到上限时连续处理，直到可见 token 低于阈值或没有更多合格楼层。到上限仍高于阈值就暂停，等下一次触发继续，面板显示剩余进度。
 - 最近 `keepVisible` 条剧情楼永不隐藏。
 - 待摘要楼必须未被有效 Entry 覆盖、未被 `excluded` 精确排除。
 - `stale` 事件按完整事件重摘，`keepVisible` 不阻止已压缩事件恢复。
@@ -199,7 +199,8 @@ Recall {
 - 字面量固定，无 query、无缺口提示、无 payload。
 - 只在当前输入所需的更早剧情不在上下文里时输出；标签后必须继续写正文。
 - 可出现在正文任意位置；插件对累积正文全文精确 `includes` 匹配。
-- 捕获标签后，从 `mes` 与 `display_text` 中删除全部精确标签并保存聊天；标签不得进入下一轮 prompt。只改 `display_text` 不算剥离，因为 prompt 取的是 `mes`。
+- 捕获标签后，从 `mes` 与 `display_text` 中删除全部精确标签，再调用 ST 导出的 `syncMesToSwipe(messageId)` 把剥离后的正文同步回 `swipes[swipe_id]` 与 `swipe_info[swipe_id].extra`，最后保存聊天；标签不得进入下一轮 prompt。只改 `display_text` 不算剥离，因为 prompt 取的是 `mes`。
+- swipe 副本必须一并剥离：ST 生成时把全文写入 `swipes[swipe_id]`；删除 swipe 与回退分支不执行 `syncMesToSwipe` 就直接 `syncSwipeToMes`，会把带标签的文本装回 `mes` 且不发事件，只改 `mes` 会被绕过。
 - 流式期间不隐藏整条消息；生成结束后统一剥离，并保持 `mes` 与 `display_text` 一致。
 - 同一条回复只派发一次，不用 `messageId` 去重，因为 swipe 会复用 id。
 - 完整 HTML 注释默认渲染不可见；流式半截标签接受极短闪烁，不隐藏整条消息。
@@ -251,7 +252,7 @@ Recall {
 
 - `ready`：下一次用户请求拼装时重新核对有效 Entry；命中事件全部来源优先注入，再按预算加邻楼。
 - 注入通道固定为 `setExtensionPrompt`，key `apercus_recall`：生成前设置、生成后清除；不写 `mes` / `display_text`、不落盘、不改 `chat_metadata`，也不与长期状态的 `apercus_state_<avatar>` 混用。
-- 注入上限 8 条消息 / 3000 token；事件来源放不下就整事件放弃，不注入半截，改为注入该事件的 `s` 作为降级结果，摘要文本计入同一注入预算。
+- 注入上限取 `maxInjectMessages` / `maxInjectTokens`，默认 8 条消息 / 3000 token；事件来源放不下就整事件放弃，不注入半截，改为注入该事件的 `s` 作为降级结果，摘要文本计入同一注入预算。
 - 邻楼与 `read_hidden_floors.radius` 同口径：只来自 `hiddenByMemory:true`、当前隐藏且被有效 Entry 覆盖的楼层，不注入用户自己隐藏的楼。
 - 注入块只含原文与接续提醒，不附楼层号，不要求模型复述提示。
 - `searching`：不等待、不阻塞本轮生成；注入中性提醒，继续按当前信息合理剧情，保留 recall。
@@ -304,7 +305,7 @@ estimateVisibleStoryTokens(messages, { model, source })
 
 ### 5.5 调用与成本边界
 
-- 压缩：每批 1 次摘要请求；失败自动重试 1 次，单批最多 2 次。单轮可连续处理多批，直到低于阈值；批次数由 token 预算决定，不设固定楼数。
+- 压缩：每批 1 次摘要请求；失败自动重试 1 次，单批最多 2 次。每轮最多 5 批，即每轮最多 10 次请求；到上限仍高于阈值时暂停，下一次触发继续。批次数由 token 预算决定，不设固定楼数。
 - 召回：每次 recall 最多 5 轮生成请求、5 次工具调用，不重试；最坏 5 次请求。
 - 状态：每个角色每次触发 1 次分析请求；画像浅度/深度各 1 次。
 - 检索依赖网关工具调用权益；无权益时按 `empty`，不降级为全量摘要注入，也不伪造成功。
@@ -344,3 +345,6 @@ Entry 的编辑面只含 `s/t/p/l/e/ext`；`id`、`batchId`、`sources`、`messa
 - 服务端侧负责凭据、固定上游与 secret 边界；网关字段不得扩散到 UI 或文档。
 - 纯函数、validator 与状态机用 `node --test` + fixture 验证；新增 `ui/token/`、`ui/memory/` 时同步扩展 `npm run check`。
 - 测试不接真实 ST/网关；实现批需同步 AGENTS.md 的硬边界：两个 `chat_metadata` 命名空间、`extension_settings` 画像与四类模型调用。
+- 验收门控：三篇文档的状态从「设计稿，未实现」改为「可用」前，必须在本地实机 ST 上跑通冒烟，并写下实际加载的版本号；未实测的版本不得写进文档或面板（AGENTS.md 第 8 条）。`node --test` 与 `npm run check` 通过只是前置，不等于验收。
+- 冒烟范围：标签捕获与剥离（含切换、删除、回退 swipe 后不回灌）；压缩触发、批次收口与隐藏；删楼回滚与解隐；原生取消隐藏后的 `stale` 标记；召回注入与清除；长期状态注入；摘要面板的手动操作。
+- 网关分词与检索授权未放行时，对应能力在面板显示为不可用；依赖它们的功能不标「可用」。

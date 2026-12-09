@@ -125,8 +125,9 @@ chat_metadata.apercus_state = {
 {
   "type": "object",
   "additionalProperties": false,
-  "required": ["enabled", "everyNReplies", "maxCommit", "maxRule", "maxInjectChars", "analysisWindow"],
+  "required": ["rev", "enabled", "everyNReplies", "maxCommit", "maxRule", "maxInjectChars", "analysisWindow"],
   "properties": {
+    "rev": {"type": "integer", "minimum": 1, "readOnly": true},
     "enabled": {"type": "boolean", "default": true},
     "everyNReplies": {"type": "integer", "minimum": 1, "default": 10},
     "maxCommit": {"type": "integer", "minimum": 0, "maximum": 12, "default": 12},
@@ -138,6 +139,8 @@ chat_metadata.apercus_state = {
 ```
 
 `maxCommit` 不得超过核心 schema 的 12，`maxRule` 不得超过 6。分析窗口默认取 20 条消息，每条最多 800 字。
+
+`rev` 初始为 1，由插件在每次写回配置时递增；设置面板与 `plugin_config` 共用这一条写入路径，`plugin_config` 写入必须带 `expected_rev`，`rev` 本身不可改。
 
 ## 3. 在场判定与动态注入
 

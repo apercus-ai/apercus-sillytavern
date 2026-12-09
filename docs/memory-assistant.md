@@ -59,14 +59,15 @@
 | 工具 | 入参 | 返回 | 边界 |
 |---|---|---|---|
 | `chat_context` | `{from?,to?,max_chars?}` | `{items:[{messageid,role,text}],truncated}` | 只读当前聊天可见楼；隐藏楼走 `read_hidden_floors` |
-| `docs_search` | `{query,limit?}` | `{items:[{path,title,snippet}]}` | 只读本地 `docs/`；不访问网关 |
-| `plugin_config` | `{patch?:StateConfig}` | `{config,rev}` | 只接受 `STATE_CONFIG_SCHEMA` 属性名；摘要配置走 `summary_config_*` |
+| `docs_search` | `{query,limit?}` | `{items:[{path,title,snippet}]}` | 只读随 server 手动复制到 `<ST>/plugins/apercus-gateway/docs/` 的仓库 `docs/`；目录缺失返回 `{error:"docs_unavailable"}`；不访问网关 |
+| `plugin_config` | `{patch?:StateConfig, expected_rev?}` | `{config,rev}` | 只读时返回当前配置与 `rev`；带 `patch` 必须带 `expected_rev`；只接受 `STATE_CONFIG_SCHEMA` 属性名；摘要配置走 `summary_config_*` |
 
 ## 4. 写入协议
 
 ### 4.1 修订冲突
 
 - 所有接受旧快照的写工具带 `expected_rev` 或 `expected_updatedAt`。
+- `plugin_config` 的 `rev` 来自 `StateConfig.rev`（`long-term-state.md` §2.3），由插件写回时递增，不在可改属性内。
 - 对不上返回冲突，助手必须重新读，不能用旧快照覆盖新编辑。
 - 批量重摘先 `dry_run` 返回 `snapshot_token`；正式执行重新核对所有涉及条目的 rev 与来源 hash，任一变化整批拒绝。
 - `state_analyze` 基于当前状态执行，不使用外部快照，由插件写回时递增 rev。
