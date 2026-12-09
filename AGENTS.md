@@ -38,9 +38,9 @@
 ## API 契约
 
 - `docs/api/api.md` 是插件内部 API 的唯一契约源；只写插件自身路由、字段、错误码与未实现接口，不定义网关端点。
-- 新增或修改路由、字段、错误码：先改 `docs/api/api.md`，再改实现；契约变更走独立 docs PR，并在 `docs/api/api-changelog.md` 登记。
-- 网关侧契约以 Gateway 仓库 `docs/api/api.md` 为准；未实现接口必须标注“已定稿，未实现”，不得写成 HTTP 路由。
-- 本仓库文档只维护插件内部契约；网关侧端点、字段、错误码、权限与契约正文不得复制进本仓库，只能引用 Gateway 仓库 `docs/api/api.md`。
+- 新增或修改路由、字段、错误码：契约变更走独立 docs PR，先改 `docs/api/api.md` 并在 `docs/api/api-changelog.md` 登记，合入后再改实现与测试。
+- 网关侧契约以 Gateway 仓库 `docs/api/api.md` 为准；未实现接口必须标注实现状态（如“设计稿，未实现”），不得写成 HTTP 路由。
+- 本仓库文档只维护插件内部契约；网关侧端点、字段、错误码与权限可以引用、不得在本仓库重新定义，一律以 Gateway 仓库 `docs/api/api.md` 为准。
 
 ## 校验
 
@@ -55,4 +55,4 @@ npm run check
 
 - 不提交、不推送、不部署，除非用户明确要求。
 - 不修改现有 SillyTavern 安装、用户配置或其他扩展。
-- API 契约以 Apercus Gateway 仓库的 `docs/api/api.md` 为准；不得单方面新增字段、错误码或权限。
+- 网关侧 API 契约以 Apercus Gateway 仓库的 `docs/api/api.md` 为准，不得单方面新增网关字段、错误码或权限；插件内部契约以本仓库 `docs/api/api.md` 为准。

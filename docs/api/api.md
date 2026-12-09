@@ -1,7 +1,7 @@
 # 插件 API 接口规格
 
-> v0.1（契约先行）。12 条现有路由按 v3 实现批（`feat/v3-plugin-e2e`）登记，main 在实现批合并前可能尚未全部挂载；记忆部分为已定稿、未实现接口。变更记录：[api-changelog.md](api-changelog.md)。
-> 本文只写插件内部契约；网关侧端点、字段、错误码与权限以 Gateway 仓库 `docs/api/api.md` 为准。
+> v0.1（契约先行）。12 条路由按 #3 的实现登记，其中 8 条尚未在 main 挂载；已挂载的 4 条行为也不同（无 Host / 同源 / 限流闸，缺 `req.user` 回 403，`/status` 无 `state`）。memory-* 是 #4 三篇设计稿的接口摘要，均为设计稿、未实现。变更记录：[api-changelog.md](api-changelog.md)。
+> 本文只写插件内部契约；网关侧端点、字段、错误码与权限不在本仓库重新定义，以 Gateway 仓库 `docs/api/api.md` 为准。
 
 ## general-1. 范围与全局约定
 
@@ -13,6 +13,8 @@
 | 响应头 | `Content-Type: application/json; charset=utf-8`、`X-Content-Type-Options: nosniff` |
 | 身份 | 只取 ST 注入的 `req.user.directories`；不读请求中的 user id，不回落默认用户 |
 | 凭据 | 服务端只写 `apercus_gateway` 与 `api_key_custom`；写失败不标记已授权 |
+| 上游目标 | 只有编译期常量：网关 `https://gateway.apercus.ai`、数据面 `https://api.apercus.ai`；禁止请求方覆盖，不跟随重定向 |
+| 网关字段 | 查询面会投影或透传网关字段；本文只列插件响应里的字段名，字段语义、取值与错误码以 Gateway 契约为准 |
 | 浏览器 | 不写 `localStorage`/`sessionStorage`；不保存或回显原始 key、登录凭据、`Authorization`、Cookie |
 | 状态分层 | 「已授权」不等于「已连接」；`connected` 恒 `false`，酒馆连接态由 UI 读取 ST |
 
@@ -20,10 +22,11 @@
 
 | 项 | 规则 |
 |---|---|
-| Host | 默认仅 `localhost`、`127.0.0.1`、`::1`；反代域名用 `APERCUS_ALLOWED_HOSTS` 追加；不替代 ST `hostWhitelist` |
+| Host | 所有路由（含 GET）：默认仅 `localhost`、`127.0.0.1`、`::1`；反代域名用 `APERCUS_ALLOWED_HOSTS` 追加；不替代 ST `hostWhitelist` |
 | 身份 | 缺少 `req.user` → 401；`directories` 缺失或非法 → 403 |
-| POST 同源 | 严格同源：`Sec-Fetch-Site: same-origin`，或 `Origin` 与 Host/协议同源 |
-| GET 同源 | 查询面软闸；`GET /connect/status` 专用严格闸 |
+| POST 同源 | 严格同源（`POST /login` 除外）：`Sec-Fetch-Site: same-origin`，否则必须带 `Origin` 且与请求的 Host（含端口）、协议同源（反代读 `X-Forwarded-Proto`）；`none` 不放行 |
+| GET 同源 | `/status` 与四条查询路由的软闸：`same-origin`、`none` 放行，`cross-site` 拒绝；其余情况 `Origin` 存在则校验同源，否则放行 |
+| 专用同源 | 仅 `GET /connect/status`：`Sec-Fetch-Site` 存在时必须恰为 `same-origin`；`Origin` 存在时必须与 Host、协议同源；两个头都缺时放行。与 POST 的区别是不强制 `Origin` 在场 |
 | 登录凭据 | `/keys`、`/models`、`/balance`、`/account-summary` 需要；无凭据 → 409 `not_connected` |
 
 ### 写副作用
@@ -31,8 +34,10 @@
 | 路由 | 副作用 |
 |---|---|
 | `GET /status` | 可能探活刷新信封、回填 `auth_generation`、重试 Custom 同步、结算延迟失效 |
-| `GET /connect/status` | 批准后写 `apercus_gateway`；失败保留取件重试 |
-| `POST /apply-model` | 写 `api_key_custom` 与信封 `custom_keys` |
+| `GET /account-summary` | 老信封缺世代时回填 `auth_generation` 并写盘 |
+| `POST /connect` | `finally` 结算延迟失效，可能清理已撤销凭据的信封 |
+| `GET /connect/status` | 批准后写 `apercus_gateway`：换账号或换 key 时先删旧绑定在 Custom 源里的插件自有 key，没清干净就不覆盖信封；写库失败保留取件重试；logout 在飞或世代变化时丢弃取件并返回 `invalid` |
+| `POST /apply-model` | 写 `api_key_custom` 与信封 `custom_keys`；超过 8 个时淘汰最旧的 key 并删除其 Custom 条目，清不掉就拒绝写入 |
 | `POST /plan` | 数据面 401 时刷新信封并尽力同步 Custom |
 | `POST /logout` / `POST /release-custom-key` | 清理插件自有凭据 |
 | 查询面 401 | 清理 `apercus_gateway` 与插件自有 `api_key_custom` |
@@ -48,19 +53,23 @@
 | 401 | `unauthorized` | 缺少 `req.user` |
 | 403 | `forbidden` | 用户目录缺失或非法 |
 | 403 | `host_not_allowed` | Host 不在允许清单 |
-| 403 | `origin_forbidden` | 跨源写请求或跨站查询 |
+| 403 | `origin_forbidden` | 跨源写请求、跨站查询，或 `/connect/status` 不满足专用同源 |
 | 409 | `not_connected` | 无绑定、登录失效或连接冲突 |
-| 409 | `binding_changed` | 绑定代际变化；查询面 401 遇连接在途或复读失败也返回 |
-| 409 | `logout_in_flight` | 正在退出登录 |
+| 409 | `binding_changed` | 绑定世代变化；查询面 401 遇连接在途或复读失败也返回 |
+| 409 | `logout_in_flight` | 退出登录进行中；仅 `/account-summary` |
 | 422 | `invalid_request` | 请求体字段或体积不合法 |
-| 429 | `rate_limited` | 每用户固定窗口限流 |
-| 501 | `pass_binding_unavailable` | 登录/凭据交付未开放 |
+| 429 | `rate_limited` | 按用户的固定窗口限流；查询面另按登录凭据分桶 |
+| 501 | `pass_binding_unavailable` | 仅 `POST /login` 的保留骨架：登录/凭据交付未开放。`GET /status` 200 响应里的同名 `code` 只表示未连接，不代表 `/connect` 未开放 |
+| 502 | `upstream_unavailable` | 上游调用失败 |
+| 502 | `binding_invalidated` | 数据面 401 且刷新无法恢复；仅 `/plan` |
+| 502 | `upstream_invalid_response` | 上游响应不合约，整包拒绝 |
 | 502 | `custom_source_write_failed` | Custom 源 key 明确未写入 |
 | 502 | `custom_source_write_partial` | Custom 源写入结果不确定 |
 | 502 | `logout_local_clear_failed` | 退出时本地凭据清理失败 |
+| 504 | `upstream_timeout` | 上游超时且重试后仍超时；仅 `/plan` |
 | 500 | `internal_error` | 未归类内部错误 |
 
-> 上游/网关错误由插件折叠为 502/504，不展开网关错误码；账户摘要的 403/503 业务错误按 Gateway 契约透传。
+> 上游/网关错误由插件折叠为 502/504，不展开网关错误码；504 只有 `/plan` 可达。账户摘要的 403/503 业务错误按 Gateway 契约透传。
 
 ## plugin-0. 端点总表
 
@@ -70,8 +79,8 @@
 | GET `/keys` | ST 用户＋登录凭据 | 脱敏 key 列表 |
 | GET `/models` | ST 用户＋登录凭据 | 模型目录投影 |
 | GET `/balance` | ST 用户＋登录凭据 | 余额快照 |
-| GET `/account-summary` | ST 用户＋登录凭据 | 账户摘要＋绑定代际 |
-| POST `/login` | ST 用户 | 固定 501，未实现 |
+| GET `/account-summary` | ST 用户＋登录凭据 | 账户摘要＋绑定世代 |
+| POST `/login` | ST 用户 | 保留骨架，固定 501 |
 | POST `/connect` | ST 用户＋严格同源 | 发起网页授权 |
 | GET `/connect/status` | ST 用户＋专用同源 | 轮询连接；批准后写密钥库 |
 | POST `/logout` | ST 用户＋严格同源 | 退出并清理本地凭据 |
@@ -91,18 +100,18 @@
 |---|---|---|
 | `authAvailable` | boolean | 当前固定 `false` |
 | `connected` | boolean | 当前固定 `false` |
-| `code` | string | `pass_binding_unavailable` / `connect_pending` / `authorized` / `login_invalidated` |
+| `code` | string | 与 `state` 对应：`not_connected` → `pass_binding_unavailable`（历史取值，仅表示未连接）、`pending` → `connect_pending`、`authorized` → `authorized`、`invalid` → `login_invalidated` |
 | `message` | string | 状态文案 |
 | `protocols` | object | `chat` / `anthropic` / `responses` 当前均 `false` |
 | `state` | string | `not_connected` / `pending` / `authorized` / `invalid` |
 | `connect_pending` | boolean | 仍有存活连接请求 |
 | `st_connection` | object | `{state:"unknown"}`，酒馆连接态由 UI 读取 ST |
 | `username?` | string | authorized 且有值时出现 |
-| `auth_generation?` | string | authorized 且已铸代际时出现 |
+| `auth_generation?` | string | authorized 且已铸世代时出现 |
 | `reason?` | string | invalid 时出现 |
 | `local_cleared?` / `custom_cleared?` | boolean | 仅 `login_invalidated` 时出现 |
 
-错误：401 / 403 / 409。
+错误：401 / 403。
 
 ### plugin-1.2 POST `/connect`
 
@@ -113,11 +122,11 @@
 | 字段 | 类型 | 说明 |
 |---|---|---|
 | `status` | string | 固定 `pending` |
-| `authorize_url` | string | https 且 host 为 `gateway.apercus.ai` |
+| `authorize_url` | string | https、host 恰为 `gateway.apercus.ai`、端口缺省或 443、不含内嵌凭据、长度 ≤ 4096；不合约按 502 `upstream_unavailable` 失败 |
 
 同用户已有存活请求时复用；`polling_secret` / `request_ref` 不出服务端。
 
-错误：401 / 403 / 409 / 502。
+错误：401 / 403 / 409 / 502。409 `not_connected` 表示此前的登录失效无法结算，或发起途中世代变化。
 
 ### plugin-1.3 GET `/connect/status`
 
@@ -133,7 +142,7 @@
 
 服务端至少间隔 5 秒轮询；`authorized` / `invalid` 为终态。
 
-错误：401 / 403 / 502 / 504。
+错误：401 / 403 / 502。
 
 ### plugin-1.4 POST `/logout`
 
@@ -150,15 +159,25 @@
 
 错误：401 / 403 / 502。
 
+### plugin-1.5 POST `/login`
+
+请求：不读请求体，无同源闸。
+
+响应：固定 501 `pass_binding_unavailable`。保留骨架，未实现；连接走 `POST /connect`。
+
 ## plugin-2. 查询面
 
 ### plugin-2.1 GET `/keys`
 
-成功 200：`{keys:[{id,name,masked,status}]}`。最多 100 条，不含明文 key。
+成功 200：`{keys:[{id,name,masked,status}]}`。最多 100 条，不含明文 key；任一条目带 `key` / `secret` / `plaintext` 字段时整包拒绝（502 `upstream_invalid_response`），不做字段过滤。
+
+错误：401 / 403 / 409 / 429 / 502。
 
 ### plugin-2.2 GET `/models`
 
-成功 200：`{items:[{name,protocol_faces,modality?,capabilities?,classification_name?}]}`。最多 500 条；`protocol_faces` 允许 `chat`、`responses`、`anthropic`、`image`、`tts`、`embedding`、`video`，未知值整包拒绝。目录展示不等于可连接。
+成功 200：`{items:[{name,protocol_faces,modality?,capabilities?,classification_name?}]}`。最多 500 条；`protocol_faces` 允许 `chat`、`responses`、`anthropic`、`image`、`tts`、`embedding`、`video`，出现未知值、超过 500 条或包体超限时整包拒绝。目录展示不等于可连接。
+
+错误：401 / 403 / 409 / 429 / 502。
 
 ### plugin-2.3 GET `/balance`
 
@@ -174,28 +193,36 @@
 | `observed_at` | string | ISO 8601 |
 | `penalty_input_threshold`、`penalty_multiplier` | string | 非法值由 UI 降级显示 |
 
+字段由网关余额契约定义，本节只列插件透传的字段名。
+
+错误：401 / 403 / 409 / 429 / 502。
+
 ### plugin-2.4 GET `/account-summary`
 
 成功 200：`{generation, summary:{...}}`。
 
 | 字段 | 类型 | 说明 |
 |---|---|---|
-| `generation` | string | 绑定代际 |
+| `generation` | string | 绑定世代 |
 | `summary.paid_balance` … `summary.total_remaining` | integer | 非负微度金额，≤ 2^53-1 |
 | `summary.plan_total` … `summary.plan_expires_at` | integer \| null | 四键同 null 或同非 null；`plan_expires_at` 为 0 非法 |
 | `summary.observed_at` | integer | ≥1 的安全整数 |
 
-错误：401 / 403 / 409 / 502 / 503 / 504；其中 403 / 503 的业务 code 由网关契约定义，插件透传。
+错误：401 / 403 / 409 / 429 / 502 / 503；其中 403 / 503 的业务 code 由网关契约定义，插件透传。
 
 ## plugin-3. 模型接入与规划
 
 ### plugin-3.1 POST `/apply-model`
 
-请求：`{model:string, switchSource:boolean}`。字段严格白名单，体上限 16 KiB。
+请求：`{model:string, switchSource:boolean}`，`model` ≤512。字段严格白名单，体上限 16 KiB。
 
 成功 200：`{status:"applied", model}`。
 
-服务端写 `api_key_custom`，并把 key 记入信封 `custom_keys`（≤8）；不写 ST 的 source 设置。明确完全未写 → 502 `custom_source_write_failed`；已写或结果不确定 → 502 `custom_source_write_partial`。
+服务端写 `api_key_custom`，并把 key 记入信封 `custom_keys`（≤8）；不写 ST 的 source 设置。写入结果：
+
+- 非冲突且可证明完全未写 → 502 `custom_source_write_failed`。
+- 已写或结果不确定 → 502 `custom_source_write_partial`。
+- 写入期间绑定世代变化：可证明完全未写 → 409 `not_connected`；否则按 `custom_source_write_partial`。
 
 错误：401 / 403 / 409 / 422 / 429 / 502。
 
@@ -215,23 +242,25 @@
 
 成功 200：`{text}`。
 
-数据面 key 失效时可刷新一次 key 后重试；查询面 401 或世代/凭据冲突返回 409，重试后仍失败按 502/504 返回。
+上游超时、连接失败或 5xx 重试一次；仍超时 → 504 `upstream_timeout`，其余 → 502。数据面 401 时刷新一次 key 后重试；刷新无法进行、刷新失败，或重试仍 401 → 502 `binding_invalidated`。无绑定、登录已失效，或刷新路径上世代冲突与查询面 401 → 409。
 
 错误：401 / 403 / 409 / 422 / 429 / 502 / 504。
 
 ## plugin-4. 限流
 
-按 `req.user.directories.root` 固定 60 秒窗口；查询面同时按登录凭据分桶。
+按 `req.user.directories.root` 固定 60 秒窗口；查询面同时按登录凭据分桶，任一桶达上限即 429。
 
 | 路由 | 上限 |
 |---|---|
-| `/keys`、`/models`、`/balance`、`/account-summary` | 60 次/分 |
+| `/keys`、`/models`、`/balance`、`/account-summary` | 四条合计 60 次/分（共用一个限流器） |
 | `/plan` | 6 次/分 |
 | `/apply-model` | 10 次/分 |
 | `/release-custom-key` | 30 次/分 |
 | 其余 | 无专用限流 |
 
-## memory-1. Token 估算接口（已定稿，未实现）
+memory-* 摘自 #4 的三篇设计稿（`docs/memory-retrieval.md`、`docs/long-term-state.md`、`docs/memory-assistant.md`），随 #4 合入。均为设计稿、未实现，不得暴露为 HTTP 路由；本节只列接口名与边界，完整 schema、权限与确认要求以设计稿为准。
+
+## memory-1. Token 估算接口（设计稿，未实现）
 
 | 接口 | 输入 | 输出 |
 |---|---|---|
@@ -240,42 +269,52 @@
 
 `messages` 至少含 `messageid`、`text`、`is_system`、`extra[symbols]`；记忆模块不自行实现第二套分词。
 
-## memory-2. 记忆检索工具（已定稿，未实现）
+## memory-2. 记忆检索工具（设计稿，未实现）
 
 | 工具 | 类型 | 参数 | 返回 |
 |---|---|---|---|
-| `read_summaries` | 读 | `offset?`、`limit?`（默认 30）、`order?`、`role?`、`tags?`、`people?`、`places?`、`messageid_from?`、`messageid_to?` | `{items:[Entry], next_offset, has_more, total}`；超限 `{error:"too_large", total_chars, max_chars:16000}` |
-| `read_hidden_floors` | 读 | `floors:number[]`（1–8）、`radius?`（0–2，默认 0） | `{items:[{messageid,role,npc?,text}], total_chars}`；超限同上 |
+| `read_summaries` | 读 | `offset?`、`limit?`（默认 30）、`order?`、`role?`、`tags?`、`people?`、`places?`、`messageid_from?`、`messageid_to?` | `{items:[{id,messageids,rev,sources:[{messageid,role,npc?}],s,t,p,l,e,ext}],next_offset,has_more,total}`；超限 `{error:"too_large", total_chars, max_chars:16000}` |
+| `read_hidden_floors` | 读 | `floors:number[]`（1–8）、`radius?`（0–2，默认 0） | `{items:[{messageid,role,npc?,text}],total_chars}`；超限同上 |
 
-只返回有效 Entry：`status:'ok'`、所有来源 `hiddenByMemory:true`、当前隐藏且 `messageid/hash/role/npc` 匹配。工具不做语义排序。
+两个工具只返回有效 Entry：`status:'ok'`、所有来源 `hiddenByMemory:true`、当前隐藏且 `messageid/hash/role/npc` 匹配。工具不做语义排序。
 
-## memory-3. 记忆助手工具（已定稿，未实现）
+`Entry` 是一条事件摘要：`id`、`batchId`、`sources[{messageid,hash,role,npc?,hiddenByMemory}]`、`rev`、`s/t/p/l/e`、`ext?`、`status:ok|stale|orphan`。`read_summaries` 返回的是它的投影，完整 Entry 由 `memory_get` 返回。
+
+## memory-3. 记忆助手工具（设计稿，未实现）
+
+助手只走网关 Agent/MCP，不进入酒馆聊天上下文，也不调用 ST `generateRaw`。下表只列工具与确认级别；权限、确认矩阵与撤销以 `memory-assistant.md` 为准。
 
 | 工具 | 类型 | 说明 |
 |---|---|---|
 | `memory_list` / `memory_search` / `memory_get` | 读 | 列表、检索（含 `stale/orphan`）、完整 Entry |
-| `memory_patch` | 写 | 改 `s/t/p/l/e/ext`，带 `expected_rev` |
-| `memory_delete` / `memory_restore` | 写（确认） | 删除事件并写墓碑 / 精确移除墓碑 |
-| `memory_resummarize` / `memory_rebuild_all` | 写（确认） | 单事件或区间重摘 / 全量重建，带 `snapshot_token` |
-| `summary_config_get` / `summary_config_patch` | 读 / 写 | 摘要配置；prompt 的 dry_run 不写配置 |
-| `state_get` / `state_patch` / `state_validate` / `state_analyze` | 读 / 写 | 长期状态；`state_analyze` 需确认 |
-| `profile_get` / `profile_patch` / `profile_resume_auto` / `profile_reset` | 读 / 写（确认） | 画像；直接改 `text` 同时写 `guidance` 并锁定 |
+| `memory_patch` | 写（确认） | 改 `s/t/p/l/e/ext`，带 `expected_rev`；系统字段只读 |
+| `memory_delete` / `memory_restore` | 写（二次确认） | 删除事件并写来源墓碑 / 精确移除墓碑 |
+| `memory_resummarize` | 写（二次确认） | 单事件或区间重摘；批量先 `dry_run` 返回 `snapshot_token` |
+| `memory_rebuild_all` | 写（二次确认） | `dry_run` 预览后重建有效条目 |
+| `summary_config_get` | 读 | 返回配置、schema 与 rev |
+| `summary_config_patch` | 写（确认） | 改开关、prompt、阈值与预算；prompt 的 dry_run 不写配置 |
+| `state_get` / `state_validate` | 读 | 状态与渲染文本 / 只校验不写 |
+| `state_patch` | 写（确认） | 按 schema 改核心字段、commit/rule 条目与 ext，带 `expected_rev` |
+| `state_analyze` | 写（确认） | 触发一次分析，只改核心字段 |
+| `profile_get` | 读 | 画像全文、条目、locked 与 `PROFILE_SCHEMA` |
+| `profile_patch` / `profile_resume_auto` / `profile_reset` | 写（确认） | 改 `text`/`guidance`/条目，带 `expected_updatedAt`；直接改 `text` 同时写 `guidance` 并锁定 |
 | `chat_context` / `read_hidden_floors` / `docs_search` | 读 | 助手上下文、隐藏原文、文档检索 |
-| `plugin_config` | 读写 | 只接受 `STATE_CONFIG_SCHEMA` 属性名；摘要配置走 `summary_config_*` |
+| `plugin_config` | 读 / 写（确认） | 只接受 `STATE_CONFIG_SCHEMA` 属性名；摘要配置走 `summary_config_*` |
 
-## memory-4. 长期状态与画像（已定稿，未实现）
+确认前不写数据、不调用模型。
+
+## memory-4. 长期状态与画像（设计稿，未实现）
 
 | 数据 | 说明 |
 |---|---|
-| `chat_metadata.apercus_state` | `blocks`、`cursors`、`scheduler`、`recentDiffs`、`previous`、`history`、`config` |
+| `chat_metadata.apercus_state` | `schema`、`blocks`、`cursors`、`scheduler`、`recentDiffs`、`previous`、`history`、`config` |
 | `StateBlock` | `rev/why/rel/commit/rule/arc/ext` |
 | `StateConfig` | `enabled/everyNReplies/maxCommit/maxRule/maxInjectChars/analysisWindow` |
 | `extension_settings.apercus_state_profile` | `schema/text/guidance/entries/locked/shallowCount/updatedAt` |
 
-写协议：助手写入带 `expected_rev` 或 `expected_updatedAt`；批量重摘先 `dry_run` 返回 `snapshot_token`，正式执行重新核对 rev 与来源 hash。完整 schema 见设计稿。
+写协议：助手写入带 `expected_rev` 或 `expected_updatedAt`；`memory_resummarize` 批量重摘先 `dry_run` 返回 `snapshot_token`，正式执行重新核对 rev 与来源 hash。完整 schema 见 `long-term-state.md`。
 
 ## plugin-5. 变更纪律
 
-- 新增或修改插件路由、字段、错误码时同步更新本文与测试。
-- 契约变更走独立 docs PR，并在 `api-changelog.md` 登记。
-- 记忆接口未实现前不得暴露为 HTTP 路由；网关能力未批准前不得新增网关字段或权限。
+- 新增或修改插件路由、字段、错误码：契约变更走独立 docs PR，先改本文并在 `api-changelog.md` 登记，合入后再改实现与测试。
+- 记忆接口未实现前不得暴露为 HTTP 路由；网关侧字段、错误码与权限以 Gateway 仓库为准，本仓库不新增、不重新定义。
