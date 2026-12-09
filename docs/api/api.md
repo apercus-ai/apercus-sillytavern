@@ -299,7 +299,7 @@ memory-* 摘自 #4 的三篇设计稿（`docs/memory-retrieval.md`、`docs/long-
 | `profile_get` | 读 | 画像全文、条目、locked 与 `PROFILE_SCHEMA` |
 | `profile_patch` / `profile_resume_auto` / `profile_reset` | 写（确认） | 改 `text`/`guidance`/条目，带 `expected_updatedAt`；直接改 `text` 同时写 `guidance` 并锁定 |
 | `chat_context` / `read_hidden_floors` / `docs_search` | 读 | 助手上下文、隐藏原文、文档检索 |
-| `plugin_config` | 读 / 写（确认） | 只接受 `STATE_CONFIG_SCHEMA` 属性名；摘要配置走 `summary_config_*` |
+| `plugin_config` | 读 / 写（确认） | 只接受 `STATE_CONFIG_SCHEMA` 属性名；写入带 `expected_rev`；摘要配置走 `summary_config_*` |
 
 确认前不写数据、不调用模型。
 
@@ -309,7 +309,7 @@ memory-* 摘自 #4 的三篇设计稿（`docs/memory-retrieval.md`、`docs/long-
 |---|---|
 | `chat_metadata.apercus_state` | `schema`、`blocks`、`cursors`、`scheduler`、`recentDiffs`、`previous`、`history`、`config` |
 | `StateBlock` | `rev/why/rel/commit/rule/arc/ext` |
-| `StateConfig` | `enabled/everyNReplies/maxCommit/maxRule/maxInjectChars/analysisWindow` |
+| `StateConfig` | `rev/enabled/everyNReplies/maxCommit/maxRule/maxInjectChars/analysisWindow` |
 | `extension_settings.apercus_state_profile` | `schema/text/guidance/entries/locked/shallowCount/updatedAt` |
 
 写协议：助手写入带 `expected_rev` 或 `expected_updatedAt`；`memory_resummarize` 批量重摘先 `dry_run` 返回 `snapshot_token`，正式执行重新核对 rev 与来源 hash。完整 schema 见 `long-term-state.md`。
