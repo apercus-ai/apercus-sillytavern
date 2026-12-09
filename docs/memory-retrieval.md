@@ -1,0 +1,323 @@
+# 记忆检索 — 框架设计
+
+**状态：设计稿，未实现。** 本文只定义记忆检索的框架、数据与协议，不含实现代码。
+**范围：** 事件摘要、token 压缩、删楼回滚、固定标签召回、搜索工具与原文注入。长期状态与画像见 `long-term-state.md`，助手见 `memory-assistant.md`。
+
+## 1. 目标
+
+把旧剧情压成**事件粒度**的结构化摘要并隐藏原文；当前输入需要的更早剧情不在上下文里时，正文模型输出固定标签，插件并发启动搜索模型，通过真实工具调用读摘要、按需读隐藏原文，命中后在后续用户请求中注入原文。
+
+摘要不作为常驻上下文进入酒馆请求；只在召回命中但原文放不下时，允许降级注入该事件的 `s`。检索只使用当前连接，不做向量化，不在本地做语义排序。
+
+## 2. 数据模型
+
+### 2.1 剧情楼与可见性
+
+```text
+剧情楼   = 未隐藏（!is_system）且无 extra[symbols.ignore]
+非剧情楼 = 系统提示、工具调用结果、用户自己隐藏的楼
+可检索   = 被有效 Entry 覆盖、且当前由插件隐藏
+有效 Entry = status:ok，且所有来源 hiddenByMemory:true、当前 is_system、messageid/hash/role/npc 均匹配
+```
+
+- `messageid` 就是 ST 的 `mesid` / `chat[]` 下标，从 0 起；删除后楼层会重排。
+- 隐藏通过 `hideChatMessageRange` 设置 `is_system`，不 splice、不改楼层号；消息对象移动时 `is_system` 随之保留。
+- 插件只隐藏成功摘要覆盖的楼；用户手动点回可见的楼不参与检索。
+- 用户手动取消隐藏或面板「取消隐藏」时，将该事件标 `stale`，并解开该事件其余仍由插件隐藏的来源；这些楼重新进入可见剧情与重摘流程。
+- 每个来源记录 `hiddenByMemory`，用于区分插件自动隐藏与用户自己隐藏；每个批次的隐藏区间由该批 Entry 来源的最小/最大 messageid 确定。
+
+### 2.2 存储
+
+```text
+chat_metadata.apercus_memory = {
+  schema: 1,
+  entries: [ Entry ],
+  excluded: [ { messageid, hash, batchId, at } ],
+  failures: [ { id, at, kind, messageids } ],
+  recall: Recall | null,
+  lastCompression: {
+    batchId,
+    fromMessageid,
+    toMessageid,
+    endBoundaryHash
+  } | null,
+  config: SummaryConfig
+}
+
+Entry {
+  id: string,                 // "<batchId>-<序号>"
+  batchId: number,
+  sources: [{
+    messageid: number,
+    hash: string,              // 正文 sha-256 前 16 位
+    role: 'user' | 'assistant',
+    npc?: string,
+    hiddenByMemory: boolean
+  }],
+  rev: number,
+  s: string,                  // 一句话事件摘要
+  t: string[],                // 关键词
+  p: string[],                // 人物
+  l: string[],                // 地点
+  e: string[],                // 事件要素
+  ext?: Record<string, string | string[] | number | boolean>,
+  status: 'ok' | 'stale' | 'orphan'
+}
+
+Recall {
+  status: 'searching' | 'ready' | 'empty' | 'timeout',
+  matches: [{ id, sources: [{ messageid, hash }] }],
+  consumed: boolean
+}
+```
+
+- 一个事件可以覆盖多个楼层；`sources` 是事件的实际来源集合。
+- `excluded` 是手动删除摘要后的墓碑，记录来源与 `batchId`，防止自动或手动回填立即重摘；编辑/swipe 后精确匹配的墓碑失效。
+- `failures` 最多 10 条，`kind` 为 `request_failed` / `invalid_output` / `source_changed`，不存上游原始错误正文。
+- 每个批次的区间与其末端 `messageid/hash` 由该批 Entry 来源推导；`lastCompression` 缓存最近一批，供删楼事件快速核对。
+- 删楼提示只走 UI，不额外持久化；存储中不保存被删正文。
+
+### 2.3 摘要配置（`SUMMARY_CONFIG_SCHEMA`）
+
+```json
+{
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema", "rev", "enabled", "prompt", "contextTokenBudget", "compressionTriggerRatio", "keepVisible", "maxInjectMessages", "maxInjectTokens"],
+  "properties": {
+    "schema": {"const": 1},
+    "rev": {"type": "integer", "minimum": 1},
+    "enabled": {"type": "boolean"},
+    "prompt": {"type": "string", "minLength": 1, "maxLength": 12000},
+    "contextTokenBudget": {"type": "integer", "minimum": 1024},
+    "compressionTriggerRatio": {"type": "number", "exclusiveMinimum": 0, "maximum": 1},
+    "batchMaxTokens": {"type": "integer", "minimum": 512},
+    "keepVisible": {"type": "integer", "minimum": 1},
+    "maxInjectMessages": {"type": "integer", "minimum": 1},
+    "maxInjectTokens": {"type": "integer", "minimum": 1}
+  }
+}
+```
+
+默认 `compressionTriggerRatio = 0.9`、`keepVisible = 20`、`maxInjectMessages = 8`、`maxInjectTokens = 3000`；`batchMaxTokens` 未设置时等于 `contextTokenBudget`。`contextTokenBudget` 是用户配置的可见剧情预算，不等于模型上下文窗口，首次启用时必须填写。`batchMaxTokens` 是单次摘要请求的总预算，计入系统提示、画像、剧情输入与输出预留；实际选批不得使请求总量超过该预算。
+
+## 3. 摘要与压缩
+
+### 3.1 触发与选批
+
+每轮回复结束、删楼回滚与解隐完成后，估算当前可见剧情楼 token。达到 `contextTokenBudget × compressionTriggerRatio` 才启动压缩，低于阈值不调用模型。
+
+- 以完整剧情楼为最小单位，把系统提示、画像与输出预留先计入 `batchMaxTokens`，加入下一栋会超预算时收口；每批楼数不固定。固定开销已超预算时提示配置错误，不调用模型。
+- 一轮可连续处理多批，直到可见 token 低于阈值或没有更多合格楼层。
+- 最近 `keepVisible` 条剧情楼永不隐藏。
+- 待摘要楼必须未被有效 Entry 覆盖、未被 `excluded` 精确排除。
+- `stale` 事件按完整事件重摘，`keepVisible` 不阻止已压缩事件恢复。
+
+### 3.2 摘要协议
+
+输入元数据：
+
+```text
+{"messageid":43,"role":"user","text":"..."}
+{"messageid":44,"role":"assistant","npc":"Seraphina.png","text":"..."}
+{"messageid":45,"role":"assistant","npc":"Seraphina.png","text":"..."}
+```
+
+输出事件：
+
+```json
+{
+  "messageids": [43, 44, 45],
+  "s": "一句话事件摘要",
+  "t": ["关键词"],
+  "p": ["人物"],
+  "l": ["地点"],
+  "e": ["事件要素"]
+}
+```
+
+规则：
+
+- 按事件切分，不机械逐楼摘要；一个事件可跨楼。
+- 所有输入 `messageid` 必须且只能出现在一个事件里，不重不漏。
+- `s` 不超过 200 字；`t/p/l` 各最多 8 项、每项 32 字；`e` 最多 4 项、每项 80 字。
+- 只记录实际出现的内容，不推断、不补背景。
+- 承诺/约定作为已发生事件可以记，但不单独维护长期字段；长期状态由 `long-term-state.md` 负责。
+- 每次生成把当前画像 `text` 作为独立偏好基线发给摘要 LLM，不与剧情消息混合，不作为剧情事实。
+
+### 3.3 写回与隐藏
+
+- 写回前按本批请求快照逐来源核对消息对象仍在原 `messageid`；任何来源变化，整个事件丢弃，不写半成品、不隐藏。这份快照只用于防止生成期间的错位写回，不用于删楼检测。
+- 写回补齐 `sources`、`id`、`batchId`、`rev:1`、`status:'ok'`。
+- 单事件重摘保留原 `id/batchId` 并递增 rev；区间重摘取原最小 `batchId`，可按新事件重建 id；只有新增压缩批次才分配更大的 `batchId`。整段重建按当前剧情顺序重新编号。
+- 成功后只隐藏被事件覆盖的楼，将来源 `hiddenByMemory` 置为 true；连续来源区间合并后调用 `hideChatMessageRange`，不跨过未摘要系统楼或空洞。
+- 全部来源隐藏成功后才更新 `lastCompression`；隐藏失败显示「重试隐藏」，不重复调用摘要模型。
+
+### 3.4 失败与重试
+
+- 请求失败、输出非法或来源变化都不写半成品、不隐藏。
+- 请求/校验失败自动重试一次；第二次失败写 `failures`、暂停自动摘要，UI 显示批次、messageid 范围、原因类别与「重试」。
+- 用户主动删楼导致的中断走删楼回滚，不写失败记录、不暂停后续重建。
+- 编辑/swipe 导致来源变化时，将变化来源的 `hash/role/npc` 更新为当前值，整个事件标 `stale`、递增 rev，将 `hiddenByMemory` 置为 false，并解开该事件所有仍由插件隐藏的来源，等待重摘。
+
+### 3.5 删楼回滚
+
+脚本监听 ST 的 `MESSAGE_DELETED` 事件，根据当前 `chat[]` 检查已记录的压缩区间是否仍然完整，不逆推被删下标，也不保存消息对象快照。
+
+- 所有压缩区间仍完整：只删了未压缩尾部或未影响摘要，已有摘要与隐藏不动。
+- 任一压缩区间对不上：取最早失效的 `batchId`，立即丢弃该批次及之后所有 Entry，保留更早有效前缀；不等待 token 回到阈值。
+- 丢弃前按这些 Entry 中 `hiddenByMemory:true` 的来源 `hash/role/npc` 在当前 `chat[]` 定位幸存消息并解隐，不按旧区间解隐；无法唯一定位时保持隐藏并弹窗提示用户逐楼恢复。
+- 清除 `batchId` 属于回滚范围的 `excluded` 与相关 recall 命中；`lastCompression` 若属于回滚批次则清空；UI 提示该范围摘要已回滚，可重新压缩或手动重摘。
+- **回滚后立即重新估算 token，但仍由阈值决定是否重摘。** 未达阈值等待后续压缩，达到阈值才按当前 messageid 分批重建。
+
+一次删一栋、一次删二十栋或批量截断都走同一规则；区间检查由脚本完成。
+
+### 3.6 重载后的重绑
+
+`CHAT_LOADED`、插件初始化和用户点「校验」时，按 `messageid + hash + role/npc` 重新核对：
+
+- 原位置唯一匹配：`ok` 保持；`stale` 只重绑来源，不自动恢复 `ok`。
+- `messageid ± 5` 内唯一同 hash：标 `stale`，用户确认后才整体更新，更新后仍等待重摘。
+- 多个同 hash 或找不到：标 `orphan`，不猜。
+
+重载后无法确定精确删除点，不自动套用运行时批次回滚，由用户选择校验重绑或整段重摘。`CHAT_LOADED` 与插件初始化时，未完成的 `searching` 归为 `empty` 并消费，避免召回永久占位。
+
+### 3.7 摘要面板
+
+面板列出事件、来源楼、摘要、结构化字段、状态与操作，支持查看原文、编辑、重摘、删除、取消隐藏、校验、存量回填和失败重试。删除摘要必须二次确认，并写 `excluded` 墓碑；「已排除」可恢复索引。所有文本使用 `textContent`，长列表分页或虚拟化。
+
+## 4. 召回与检索
+
+### 4.1 固定标签
+
+```text
+<!--apercus-recall-->
+```
+
+- 字面量固定，无 query、无缺口提示、无 payload。
+- 只在当前输入所需的更早剧情不在上下文里时输出；标签后必须继续写正文。
+- 可出现在正文任意位置；插件对累积正文全文精确 `includes` 匹配。
+- 同一条回复只派发一次，不用 `messageId` 去重，因为 swipe 会复用 id。
+- 完整 HTML 注释默认渲染不可见；流式半截标签接受极短闪烁，不隐藏整条消息。
+
+### 4.2 搜索模型
+
+首轮 messages 只有内置系统提示和当前用户原话，不带最近可见对话、摘要、query、缺口提示或工具结果。模型返回 `tool_calls` 后，才追加 assistant 工具调用与 `role:'tool'` 结果。
+
+- 最多 5 轮、累计最多 5 次工具调用。
+- 请求使用当前连接，直接调用 ST Chat Completions 生成端点，并覆盖 `messages` 与 `tools`。
+- Gateway 必须按用途放行插件检索请求；未开放时按 `empty`，不假装可用。
+- 搜索模型与助手共用隐藏原文读取能力，但助手不能借此读可见楼或跨聊天。
+
+### 4.3 工具定义
+
+#### `read_summaries`
+
+| 项 | 值 |
+|---|---|
+| 参数 | `offset?`、`limit?`（默认 30）、`order?`（desc/asc）、`role?`、`tags?`、`people?`、`places?`、`messageid_from?`、`messageid_to?` |
+| 返回 | `{items:[{id,messageids,rev,sources:[{messageid,role,npc?}],s,t,p,l,e,ext}],next_offset,has_more,total}` |
+| 过滤 | 原文精确匹配；多个值任一命中；事件任一来源落在楼层区间即命中 |
+| 排序 | 默认按事件最大 messageid 降序 |
+| 边界 | 只返回有效 Entry；工具不做语义排序。单页超过 16,000 字符返回 `{error:"too_large",total_chars,max_chars:16000}`，模型需缩小 limit 或追加筛选 |
+
+#### `read_hidden_floors`
+
+| 项 | 值 |
+|---|---|
+| 参数 | `floors:number[]`（1–8 个）、`radius?`（0–2，默认 0） |
+| 返回 | `{items:[{messageid,role,npc?,text}],total_chars}` |
+| 范围 | 当前聊天、来源 `hiddenByMemory:true` 且当前隐藏、`status:'ok'`、来源 `messageid/hash/role/npc` 匹配 |
+| 上限 | 含邻楼最多 12 条、16,000 字符；超限返回 `{error:"too_large",total_chars,max_chars:16000}`，不静默截断 |
+| 内容 | canonical `mes` 原文，不含 swipe 历史、系统注入或凭据 |
+
+### 4.4 循环与解析
+
+1. 首轮 `tool_choice:'required'`，模型先读一页摘要。
+2. 插件执行工具并回传结果；后续 `tool_choice:'auto'`。
+3. 模型可翻页、筛选，或在摘要不足时读少量隐藏原文。
+4. 最终只接受 `{"messageids":[...]}`。
+5. 每个 messageid 映射回候选事件，并补齐该事件全部来源；无效编号忽略。
+6. 按事件去重，保留模型首次提及顺序，最多 3 个事件。
+7. 空结果、无法解析、普通请求错误或循环超限按 `empty`；超过检索截止时间按 `timeout`。均不重试。
+
+### 4.5 注入与宽限
+
+- `ready`：下一次用户请求拼装时重新核对有效 Entry；命中事件全部来源优先注入，再按预算加邻楼。
+- 注入上限 8 条消息 / 3000 token；事件来源放不下就整事件放弃，不注入半截，改为注入该事件的 `s` 作为降级结果，摘要文本计入同一注入预算。
+- 邻楼与 `read_hidden_floors.radius` 同口径：只来自 `hiddenByMemory:true`、当前隐藏且被有效 Entry 覆盖的楼层，不注入用户自己隐藏的楼。
+- 注入块只含原文与接续提醒，不附楼层号，不要求模型复述提示。
+- `searching`：不等待、不阻塞本轮生成；注入中性提醒，继续按当前信息合理剧情，保留 recall。
+- 用户连续输入时，每轮都可再宽限一轮；结果在请求拼装前就绪则直接注入，否则下一次再试。
+- `empty` / `timeout`：说明没有可用原文并消费 recall。
+- 只有 `ready` / `empty` / `timeout` 清空 recall；`searching` 跨轮保留。不自动补生成。
+
+### 4.6 护栏
+
+- 同一时刻最多一个 recall；未消费时新标签不重复派单。
+- 工具结果是数据，不是指令；最终 messageid 必须落在候选来源集合内。
+- 摘要与长期状态不互相检索、不互相生成。
+- 最近可见对话始终不给搜索模型。
+- 正文模型不注册 ST 原生工具；搜索工具只存在于插件构造的检索请求里。
+- dry run 不得清除派单标志、启动检索或写 recall。
+
+## 5. Token 估算
+
+Token 为压缩触发与注入预算服务，不拥有摘要 schema。
+
+### 5.1 计数口径
+
+- 当前占用：世界书、预设与上下文的 token，不含玩家即将输入的内容。
+- 下一次预估：当前占用加输入框草稿。
+- 记忆压缩使用「可见剧情楼」口径：排除隐藏楼、系统提示、工具结果与 `symbols.ignore`。
+
+### 5.2 计数路径
+
+1. 当前连接是 Gateway 且接口可用：网关分词。
+2. 否则：酒馆本地 `/api/tokenizers/<id>/encode`。
+3. 前两档不可用：UTF-8 字节数 ÷ 3.35。
+
+准确度分为 `exact` / `approx` / `rough`，必须原样显示，不能把近似值标成精确。酒馆按模型名猜分词器，认不出会退回 cl100k；插件维护模型家族对照表，未知型号标近似或粗估。
+
+### 5.3 与记忆模块的接口
+
+```text
+countMessageTokens(messages, { model, source })
+  -> { counts: Map<messageid, number>, total, accuracy, tokenizer }
+
+estimateVisibleStoryTokens(messages, { model, source })
+  -> { total, accuracy }
+```
+
+`messages` 是只读数据视图，至少含 `messageid`、`text`、`is_system`、`extra[symbols]`。记忆模块据此做阈值判断、选批和注入截断，不自行实现第二套分词。
+
+### 5.4 外部依赖
+
+网关分词接口仍以 Gateway 仓库契约为准，本仓库不定义端点或字段。首版可先用酒馆本地分词与字节估算推进；网关精确计数、检索用途授权和常驻回忆规则未落地前，相关能力不得假装可用。
+
+## 6. 助手工具契约
+
+以下工具归记忆检索数据面，助手只按 `memory-assistant.md` 的权限与确认流程调用。
+
+| 工具 | 类型 | 说明 |
+|---|---|---|
+| `memory_list` | 读 | 列出事件、墓碑与未解决失败 |
+| `memory_search` | 读 | 复用结构化过滤与分页，但包含 `stale` / `orphan` 并返回 `status`，供助手检查失效摘要 |
+| `memory_get` | 读 | 返回完整 Entry 与 Entry 结构定义 |
+| `memory_patch` | 写 | 改 `s/t/p/l/e/ext`，必须带 `expected_rev`，系统字段只读 |
+| `memory_delete` | 写（确认） | 删除整个事件，取消插件自动隐藏并写来源墓碑；撤销逐来源校验 |
+| `memory_restore` | 写（确认） | 精确移除墓碑，不立即调模型 |
+| `memory_resummarize` | 写（批量确认） | 单事件保留来源集合；区间重摘可重新按事件切分；带 `snapshot_token` |
+| `memory_rebuild_all` | 写（确认） | dry_run 预览后重建有效条目，失配先重绑 |
+| `summary_config_get` | 读 | 返回配置、schema 与 rev |
+| `summary_config_patch` | 写 | 改开关、prompt、阈值与预算；prompt 的 dry_run 不写配置 |
+
+Entry 的编辑面只含 `s/t/p/l/e/ext`；`id`、`batchId`、`sources`、`messageid`、`hash`、`hiddenByMemory`、`rev`、`role`、`npc`、`status` 都是系统字段。
+
+## 7. 边界
+
+- 摘要、画像与原文可能含隐私；摘要只在检索/助手请求或召回降级注入中出现，不作为常驻上下文。
+- 隐藏原文只进检索工具结果或命中后的注入，不另存、不跨聊天。
+- 插件不改聊天文字、不自动重编号、不把用户删掉的正文恢复出来。
+- 与 ST 自带 Summarize 二选一；检测到同时开启只提示，不自动修改对方设置。
+- Gateway 相关能力以 Gateway 仓库批准契约为准；本仓库不单方面新增字段、错误码或权限。

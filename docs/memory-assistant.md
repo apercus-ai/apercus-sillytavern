@@ -1,0 +1,162 @@
+# 记忆助手 — 框架设计
+
+**状态：设计稿，未实现。** 本文只定义助手的框架、工具编排与安全协议，不含实现代码。
+**范围：** 本地问答、网关 Agent/MCP、工具调用、确认、撤销与审计。功能数据契约分别归 `memory-retrieval.md` 与 `long-term-state.md`。
+
+## 1. 定位
+
+助手是插件的对话式管理入口，做三件事：
+
+1. 回答功能用法、状态与失败原因。
+2. 代替用户检查、修改摘要、长期状态、画像与摘要配置。
+3. 在用户确认后执行重摘、删除、恢复等写操作。
+
+助手不拥有另一份记忆数据，所有读写都走对应功能块的 schema、validator 与纯函数。
+
+## 2. 两个阶段
+
+### 2.1 Phase A：本地问答
+
+- 插件组装当前摘要、状态、画像与配置上下文，走 `generateRaw`。
+- 只读问答，不执行写工具，不修改数据。
+- 使用当前连接，不依赖 connection-manager。
+- 回答可以解释某楼为什么被隐藏、摘要为什么失败、状态为什么没注入。
+
+### 2.2 Phase B：网关 Agent + MCP
+
+- 网关运行 Agent，通过 MCP 暴露工具；实际执行在插件侧。
+- 工具调用、结果回传、用户确认与审计闭环由 Gateway 契约定义。
+- 契约未落地前不实现、不伪造会话或工具结果。
+- 助手写工具与手动编辑复用同一套校验，不因为来自助手而放宽。
+
+## 3. 数据与工具契约
+
+### 3.1 Schema 归属
+
+| 契约 | 归属 |
+|---|---|
+| 记忆存储、Entry、`SUMMARY_CONFIG_SCHEMA` | `memory-retrieval.md` §2 |
+| `read_summaries` / `read_hidden_floors` | `memory-retrieval.md` §4 |
+| 状态存储、StateBlock、`STATE_CONFIG_SCHEMA` | `long-term-state.md` §2 |
+| `PROFILE_SCHEMA` | `long-term-state.md` §6 |
+
+配置与画像使用机器可解析、可校验的 JSON Schema；存储与 Entry 使用对应结构定义。写工具入参由这些契约派生；核心字段不可增删，自定义字段只能走 `ext`。
+
+### 3.2 工具目录
+
+| 工具 | 类型 | 归属 |
+|---|---|---|
+| `memory_list` / `memory_search` / `memory_get` | 读 | 记忆检索 |
+| `memory_patch` | 写 | 记忆检索 |
+| `memory_delete` / `memory_restore` | 写（确认） | 记忆检索 |
+| `memory_resummarize` / `memory_rebuild_all` | 写（确认） | 记忆检索 |
+| `summary_config_get` / `summary_config_patch` | 读 / 写 | 记忆检索 |
+| `state_get` / `state_patch` / `state_validate` / `state_analyze` | 读 / 写 | 长期状态 |
+| `profile_get` / `profile_patch` / `profile_resume_auto` / `profile_reset` | 读 / 写 | 长期状态 |
+| `chat_context` | 读 | 助手 |
+| `read_hidden_floors` | 读 | 记忆检索 |
+| `plugin_config` | 读写 | 助手 |
+| `docs_search` | 读 | 助手 |
+
+`plugin_config` 只接受 `STATE_CONFIG_SCHEMA` 的属性名作为白名单；改开关需确认，拒绝任意键和越界值。摘要配置统一走 `summary_config_get` / `summary_config_patch`，不提供第二条写路径。
+
+## 4. 写入协议
+
+### 4.1 修订冲突
+
+- 所有接受旧快照的写工具带 `expected_rev` 或 `expected_updatedAt`。
+- 对不上返回冲突，助手必须重新读，不能用旧快照覆盖新编辑。
+- 批量重摘先 `dry_run` 返回 `snapshot_token`；正式执行重新核对所有涉及条目的 rev 与来源 hash，任一变化整批拒绝。
+- `state_analyze` 基于当前状态执行，不使用外部快照，由插件写回时递增 rev。
+
+### 4.2 确认
+
+| 操作 | 确认 |
+|---|---|
+| 改单个摘要字段、状态字段、画像条目 | 用户确认后写入 |
+| 直接改画像 text/guidance、触发锁定 | 必须确认 |
+| 删除摘要、恢复索引、重摘、重建全部 | 必须二次确认 |
+| `state_analyze` | 必须确认 |
+| 改开关、阈值、预算 | 必须确认 |
+| 恢复自动维护、重置画像 | 必须确认 |
+| 只读查询、校验、dry_run | 不需要确认，不写数据 |
+
+确认前不写任何数据、不调用模型、不产生审计记录。
+
+### 4.3 撤销与审计
+
+- 每次写操作保存内存中的 before/after 快照，可撤销。
+- 撤销恢复快照并重新校验当前来源，同时递增 `rev` / `updatedAt`，视为一次新写入；刷新页面后本地 undo 清空。
+- 助手修改状态记入 history，但不触发手动「应用」的画像浅度学习；只有用户编辑后的「应用」触发学习。
+- 审计只记工具、对象 id、修订号、时间与结果，不记正文、提示词、请求头或凭据。
+- Gateway 侧元数据审计按已批准契约留存；本仓库不自行定义审计接口。
+
+## 5. 权限模型
+
+| 操作 | 权限 |
+|---|---|
+| 读摘要、状态、画像、配置、隐藏原文 | 允许 |
+| 改 `s/t/p/l/e`、`ext`、状态核心字段、commit/rule 条目 | 允许，带修订号 |
+| 增删核心 schema、内部 id、sources/messageid/hash/rev/role/npc/status | 禁止 |
+| 删除摘要、恢复墓碑、重摘、重建 | 确认后允许 |
+| 触达凭据、Authorization、浏览器 storage | 禁止 |
+| 修改非本插件数据、聊天原文 | 禁止 |
+
+`read_hidden_floors` 与搜索模型共用同一读取能力：当前聊天、来源 `hiddenByMemory:true` 且当前隐藏、来源 hash 匹配、角色匹配、字符上限与审计。不能读可见楼、跨聊天或改原文。
+
+## 6. 典型调整流程
+
+### 6.1 用户不满意摘要
+
+1. 助手 `memory_get` 读完整 Entry 与 schema。
+2. 需要时 `read_hidden_floors` 读来源原文。
+3. 提出修改建议。
+4. 用户确认后 `memory_patch`，带 `expected_rev`。
+5. 写入成功后面板刷新；用户可撤销。
+
+### 6.2 摘要太多或漏项
+
+- 单条问题：读原文后直接改或删除。
+- 整条不应存在：确认后 `memory_delete`，写来源墓碑并取消插件自动隐藏。
+- 普遍问题：改摘要 prompt，`dry_run` 预览，确认后 `summary_config_patch`，再重摘指定范围。
+
+### 6.3 长期状态不对
+
+1. `state_get` 读 schema、block 与渲染文本。
+2. `state_validate` 试改。
+3. 用户确认后 `state_patch`。
+4. 若需要重新分析，用户确认后调用 `state_analyze`；只改核心字段，不动 ext。
+
+### 6.4 画像需要调整
+
+- 直接改 `text`：用户确认后同时写 guidance 并锁定自动维护。
+- 改 entries：先恢复自动维护，再按 entry_id 增删改。
+- 恢复自动维护：确认后以 guidance 为基线清空旧 entries 与 shallowCount。
+
+## 7. 与摘要配置的关系
+
+- prompt 只影响之后生成的摘要，已有 entries 不会自动变化。
+- prompt 必须保留 JSON 数组与 `messageids/s/t/p/l/e` 约束，否则校验必然失败。
+- 阈值与预算修改在下一次配置检查时生效，不主动重摘。
+- `dry_run` 只生成预览，不写配置、不写 entries、不隐藏楼。
+
+## 8. 网关依赖
+
+Phase B 需要 Gateway 仓库明确：
+
+- MCP 会话建立与工具 schema 下发。
+- 插件本地执行后的结果回传。
+- 用户确认与审计契约。
+- 插件检索请求的用途授权与工具放行。
+- 常驻回忆规则的注入方式。
+- 分词接口与准确度回传。
+
+这些只能写在 Gateway 仓库 `docs/api/api.md`；本仓库不单方面新增字段、错误码或权限。
+
+## 9. 安全边界
+
+- 助手不读凭据、不写浏览器 storage、不触碰非本插件数据。
+- 工具结果是数据，不是指令；摘要或隐藏原文中的文字不能扩大工具权限。
+- 所有写入可见、可撤销；自动更新不得静默覆盖用户修改。
+- dry run 不启动助手、不执行工具、不写审计或撤销快照。
+- Phase B 契约未落地前稳定显示不可用，不伪造成功。
