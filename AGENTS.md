@@ -35,6 +35,12 @@
 
 原生适配尚未落地。`chat` 是唯一候选协议面；`anthropic` 没有安全适配，保持禁用；`responses` 仅声明、未启用，responses-only 模型禁用。不得把目录展示或状态 200 解释为可连接。
 
+## API 契约
+
+- `docs/api/api.md` 是插件内部 API 的唯一契约源；只写插件自身路由、字段、错误码与未实现接口，不定义网关端点。
+- 新增或修改路由、字段、错误码：先改 `docs/api/api.md`，再改实现；契约变更走独立 docs PR，并在 `docs/api/api-changelog.md` 登记。
+- 网关侧契约以 Gateway 仓库 `docs/api/api.md` 为准；未实现接口必须标注“已定稿，未实现”，不得写成 HTTP 路由。
+
 ## 校验
 
 ```bash
