@@ -12,6 +12,7 @@
 6. **node tests**：测试使用 `node --test`，只依赖 Node 原生能力（Node >= 20），不引入 npm 运行时依赖。测试使用隔离 stub/fixture，不代表真实 Pass 或真实 SillyTavern 验收。
 7. **未批准不得生产使用**：在网关授权/交付契约通过批准前，本插件不得用于生产环境。SillyTavern 只能部署在可信本机或置于访问认证之后。
 8. **不记录虚假支持版本**：只写实际核对过的版本。当前仅对照 SillyTavern 1.17.0 源码核对，未在运行中的 ST 加载验证；不得宣称支持 1.19.0 或其他未实测版本。
+9. **记忆模块持久化边界**：摘要/状态只写 `chat_metadata.apercus_memory` / `apercus_state`；画像只写 `extension_settings.apercus_state_profile`；不写其他 ST 设置或 secret；模型调用只经插件现有连接与固定上游。
 
 ## 固定目标
 

@@ -14,7 +14,7 @@
 ### 2.1 剧情楼与可见性
 
 ```text
-剧情楼   = 未隐藏（!is_system）且无 extra[symbols.ignore]
+剧情楼   = 未隐藏（!is_system）且运行时未被 extra[symbols.ignore] 标记
 非剧情楼 = 系统提示、工具调用结果、用户自己隐藏的楼
 可检索   = 被有效 Entry 覆盖、且当前由插件隐藏
 有效 Entry = status:ok，且所有来源 hiddenByMemory:true、当前 is_system、messageid/hash/role/npc 均匹配
@@ -23,7 +23,9 @@
 - `messageid` 就是 ST 的 `mesid` / `chat[]` 下标，从 0 起；删除后楼层会重排。
 - 隐藏通过 `hideChatMessageRange` 设置 `is_system`，不 splice、不改楼层号；消息对象移动时 `is_system` 随之保留。
 - 插件只隐藏成功摘要覆盖的楼；用户手动点回可见的楼不参与检索。
-- 用户手动取消隐藏或面板「取消隐藏」时，将该事件标 `stale`，并解开该事件其余仍由插件隐藏的来源；这些楼重新进入可见剧情与重摘流程。
+- 原生取消隐藏不发事件，不能依赖即时通知。每次压缩前、召回注入前、打开摘要面板时扫描有效 Entry；发现 `hiddenByMemory:true` 但当前可见的来源，即将该事件标 `stale`，并解开该事件其余仍由插件隐藏的来源。
+- 面板「取消隐藏」走同一条扫描/失效规则；这些楼重新进入可见剧情与重摘流程。
+- `symbols.ignore` 是 `Symbol.for('ignore')` 运行时标记，JSON 持久化会丢失，不得作为持久化可见性字段。
 - 每个来源记录 `hiddenByMemory`，用于区分插件自动隐藏与用户自己隐藏；每个批次的隐藏区间由该批 Entry 来源的最小/最大 messageid 确定。
 
 ### 2.2 存储
@@ -89,12 +91,12 @@ Recall {
     "rev": {"type": "integer", "minimum": 1},
     "enabled": {"type": "boolean"},
     "prompt": {"type": "string", "minLength": 1, "maxLength": 12000},
-    "contextTokenBudget": {"type": "integer", "minimum": 1024},
+    "contextTokenBudget": {"type": "integer", "minimum": 1024, "maximum": 262144},
     "compressionTriggerRatio": {"type": "number", "exclusiveMinimum": 0, "maximum": 1},
-    "batchMaxTokens": {"type": "integer", "minimum": 512},
-    "keepVisible": {"type": "integer", "minimum": 1},
-    "maxInjectMessages": {"type": "integer", "minimum": 1},
-    "maxInjectTokens": {"type": "integer", "minimum": 1}
+    "batchMaxTokens": {"type": "integer", "minimum": 512, "maximum": 262144},
+    "keepVisible": {"type": "integer", "minimum": 1, "maximum": 1000},
+    "maxInjectMessages": {"type": "integer", "minimum": 1, "maximum": 32},
+    "maxInjectTokens": {"type": "integer", "minimum": 1, "maximum": 32000}
   }
 }
 ```
@@ -105,7 +107,7 @@ Recall {
 
 ### 3.1 触发与选批
 
-每轮回复结束、删楼回滚与解隐完成后，估算当前可见剧情楼 token。达到 `contextTokenBudget × compressionTriggerRatio` 才启动压缩，低于阈值不调用模型。
+每轮回复结束、删楼回滚与解隐完成后，先扫描有效 Entry 的可见性（见 §2.1），再估算当前可见剧情楼 token。达到 `contextTokenBudget × compressionTriggerRatio` 才启动压缩，低于阈值不调用模型。
 
 - 以完整剧情楼为最小单位，把系统提示、画像与输出预留先计入 `batchMaxTokens`，加入下一栋会超预算时收口；每批楼数不固定。固定开销已超预算时提示配置错误，不调用模型。
 - 一轮可连续处理多批，直到可见 token 低于阈值或没有更多合格楼层。
@@ -174,13 +176,13 @@ Recall {
 
 ### 3.6 重载后的重绑
 
-`CHAT_LOADED`、插件初始化和用户点「校验」时，按 `messageid + hash + role/npc` 重新核对：
+`CHAT_LOADED`、`CHAT_CHANGED`、插件初始化和用户点「校验」时，按 `messageid + hash + role/npc` 重新核对：
 
 - 原位置唯一匹配：`ok` 保持；`stale` 只重绑来源，不自动恢复 `ok`。
 - `messageid ± 5` 内唯一同 hash：标 `stale`，用户确认后才整体更新，更新后仍等待重摘。
 - 多个同 hash 或找不到：标 `orphan`，不猜。
 
-重载后无法确定精确删除点，不自动套用运行时批次回滚，由用户选择校验重绑或整段重摘。`CHAT_LOADED` 与插件初始化时，未完成的 `searching` 归为 `empty` 并消费，避免召回永久占位。
+重载后无法确定精确删除点，不自动套用运行时批次回滚，由用户选择校验重绑或整段重摘。`CHAT_LOADED`、`CHAT_CHANGED` 与插件初始化时，未完成的 `searching` 归为 `empty` 并消费，避免召回永久占位。
 
 ### 3.7 摘要面板
 
@@ -197,6 +199,8 @@ Recall {
 - 字面量固定，无 query、无缺口提示、无 payload。
 - 只在当前输入所需的更早剧情不在上下文里时输出；标签后必须继续写正文。
 - 可出现在正文任意位置；插件对累积正文全文精确 `includes` 匹配。
+- 捕获标签后，从 `mes` 与 `display_text` 中删除全部精确标签并保存聊天；标签不得进入下一轮 prompt。只改 `display_text` 不算剥离，因为 prompt 取的是 `mes`。
+- 流式期间不隐藏整条消息；生成结束后统一剥离，并保持 `mes` 与 `display_text` 一致。
 - 同一条回复只派发一次，不用 `messageId` 去重，因为 swipe 会复用 id。
 - 完整 HTML 注释默认渲染不可见；流式半截标签接受极短闪烁，不隐藏整条消息。
 
@@ -206,7 +210,9 @@ Recall {
 
 - 最多 5 轮、累计最多 5 次工具调用。
 - 请求使用当前连接，直接调用 ST Chat Completions 生成端点，并覆盖 `messages` 与 `tools`。
-- Gateway 必须按用途放行插件检索请求；未开放时按 `empty`，不假装可用。
+- 必须显式取原始 JSON；不使用默认 `extractData=true` 的 `{content,reasoning}` 投影，否则 `tool_calls` 会被丢弃。
+- 搜索只走 chat completions 面，不启用 anthropic 面；不支持 `tool_choice:'required'` 的面不启用搜索，不在适配层猜转换。
+- Gateway 必须按用途放行插件检索请求；未开放或无工具权益时按 `empty`，不降级为全量摘要注入，也不假装可用。
 - 搜索模型与助手共用隐藏原文读取能力，但助手不能借此读可见楼或跨聊天。
 
 ### 4.3 工具定义
@@ -228,7 +234,7 @@ Recall {
 | 参数 | `floors:number[]`（1–8 个）、`radius?`（0–2，默认 0） |
 | 返回 | `{items:[{messageid,role,npc?,text}],total_chars}` |
 | 范围 | 当前聊天、来源 `hiddenByMemory:true` 且当前隐藏、`status:'ok'`、来源 `messageid/hash/role/npc` 匹配 |
-| 上限 | 含邻楼最多 12 条、16,000 字符；超限返回 `{error:"too_large",total_chars,max_chars:16000}`，不静默截断 |
+| 上限 | `floors` 1–8、`radius` 0–2；按 floors 顺序展开后含邻楼最多 12 条、16,000 字符。超过任一上限整体返回 `{error:"too_large",total_chars,max_chars:16000}`，不静默截断 |
 | 内容 | canonical `mes` 原文，不含 swipe 历史、系统注入或凭据 |
 
 ### 4.4 循环与解析
@@ -244,6 +250,7 @@ Recall {
 ### 4.5 注入与宽限
 
 - `ready`：下一次用户请求拼装时重新核对有效 Entry；命中事件全部来源优先注入，再按预算加邻楼。
+- 注入通道固定为 `setExtensionPrompt`，key `apercus_recall`：生成前设置、生成后清除；不写 `mes` / `display_text`、不落盘、不改 `chat_metadata`，也不与长期状态的 `apercus_state_<avatar>` 混用。
 - 注入上限 8 条消息 / 3000 token；事件来源放不下就整事件放弃，不注入半截，改为注入该事件的 `s` 作为降级结果，摘要文本计入同一注入预算。
 - 邻楼与 `read_hidden_floors.radius` 同口径：只来自 `hiddenByMemory:true`、当前隐藏且被有效 Entry 覆盖的楼层，不注入用户自己隐藏的楼。
 - 注入块只含原文与接续提醒，不附楼层号，不要求模型复述提示。
@@ -269,12 +276,12 @@ Token 为压缩触发与注入预算服务，不拥有摘要 schema。
 
 - 当前占用：世界书、预设与上下文的 token，不含玩家即将输入的内容。
 - 下一次预估：当前占用加输入框草稿。
-- 记忆压缩使用「可见剧情楼」口径：排除隐藏楼、系统提示、工具结果与 `symbols.ignore`。
+- 记忆压缩使用「可见剧情楼」口径：排除隐藏楼、系统提示、工具结果与运行时 `symbols.ignore` 标记（不持久化）。
 
 ### 5.2 计数路径
 
 1. 当前连接是 Gateway 且接口可用：网关分词。
-2. 否则：酒馆本地 `/api/tokenizers/<id>/encode`。
+2. 否则：酒馆本地 tokenizer 端点（按 family 的 `/api/tokenizers/<family>/encode`，或 `/api/tokenizers/openai/count`）。
 3. 前两档不可用：UTF-8 字节数 ÷ 3.35。
 
 准确度分为 `exact` / `approx` / `rough`，必须原样显示，不能把近似值标成精确。酒馆按模型名猜分词器，认不出会退回 cl100k；插件维护模型家族对照表，未知型号标近似或粗估。
@@ -294,6 +301,15 @@ estimateVisibleStoryTokens(messages, { model, source })
 ### 5.4 外部依赖
 
 网关分词接口仍以 Gateway 仓库契约为准，本仓库不定义端点或字段。首版可先用酒馆本地分词与字节估算推进；网关精确计数、检索用途授权和常驻回忆规则未落地前，相关能力不得假装可用。
+
+### 5.5 调用与成本边界
+
+- 压缩：每批 1 次摘要请求；失败自动重试 1 次，单批最多 2 次。单轮可连续处理多批，直到低于阈值；批次数由 token 预算决定，不设固定楼数。
+- 召回：每次 recall 最多 5 轮生成请求、5 次工具调用，不重试；最坏 5 次请求。
+- 状态：每个角色每次触发 1 次分析请求；画像浅度/深度各 1 次。
+- 检索依赖网关工具调用权益；无权益时按 `empty`，不降级为全量摘要注入，也不伪造成功。
+- 超预算或额度不足：压缩暂停并保留失败；召回 `empty`；状态不推进 cursor。
+- 面板显示调用次数与 token 估算；不新增自动扩容或隐性重试。
 
 ## 6. 助手工具契约
 
@@ -321,3 +337,10 @@ Entry 的编辑面只含 `s/t/p/l/e/ext`；`id`、`batchId`、`sources`、`messa
 - 插件不改聊天文字、不自动重编号、不把用户删掉的正文恢复出来。
 - 与 ST 自带 Summarize 二选一；检测到同时开启只提示，不自动修改对方设置。
 - Gateway 相关能力以 Gateway 仓库批准契约为准；本仓库不单方面新增字段、错误码或权限。
+
+## 8. 实现归属与验证
+
+- UI 侧负责标签捕获与剥离、`setExtensionPrompt` 注入、ST 事件监听、摘要面板与手动操作。
+- 服务端侧负责凭据、固定上游与 secret 边界；网关字段不得扩散到 UI 或文档。
+- 纯函数、validator 与状态机用 `node --test` + fixture 验证；新增 `ui/token/`、`ui/memory/` 时同步扩展 `npm run check`。
+- 测试不接真实 ST/网关；实现批需同步 AGENTS.md 的硬边界：两个 `chat_metadata` 命名空间、`extension_settings` 画像与四类模型调用。

@@ -17,7 +17,7 @@
 chat_metadata.apercus_state = {
   schema: 1,
   blocks: { "<avatar>": StateBlock },
-  cursors: { "<avatar>": number },       // 0 起 floor，初始 -1
+  cursors: { "<avatar>": number },       // 下一条待分析消息下标，初始 0
   scheduler: { replyCount, lastPeriodic, chatLength },
   recentDiffs: [ { at, npc, changes: [ { path, before, after } ] } ],
   previous: { "<avatar>": StateBlock } | null,
@@ -143,7 +143,7 @@ chat_metadata.apercus_state = {
 
 ### 3.1 在场
 
-在场角色来自可见窗口中的非用户、非系统、未被 `symbols.ignore` 排除的消息：群聊使用消息的 `original_avatar`；单聊消息没有该字段时回退到当前角色头像。无法归属角色的消息不参与状态注入。
+在场角色来自可见窗口中的非用户、非系统、未被 `symbols.ignore` 排除的消息：群聊使用消息的 `original_avatar`；单聊消息没有该字段时回退到当前角色头像。无法归属角色的消息不参与状态注入。`symbols.ignore` 是 `Symbol.for('ignore')` 运行时标记，JSON 持久化会丢失，不得作为持久化可见性字段。
 
 窗口起点取 `chat_metadata.lastInContextMessageId`，缺省为 0。该值是估算，但作为“多久以前算离开场景”的边界够用。隐藏消息不发事件，因此在每次 filter 调用时现算，不缓存。
 
@@ -174,7 +174,7 @@ chat_metadata.apercus_state = {
 - 输出：核心字段覆盖式更新；`ext` 不被自动分析覆盖。
 - 成功后有核心变化写回新 block、递增 rev、生成 why；无变化也推进 cursor。`since` 记录建立时的楼层，不因后续删楼重写。
 - 失败不推进 cursor，下次重试；用户正在编辑时不自动覆盖。
-- 监听到 `MESSAGE_DELETED` 时，用 `scheduler.chatLength` 与当前 `chat.length` 的差值得到删除数量，各角色 cursor 回退该数量，最低到 0；允许重复分析，但不跳过删楼前尚未处理的消息。随后更新 `chatLength`；重载后无法确定删除数量时将 cursor 归 0。
+- 监听到 `MESSAGE_DELETED` 时，用 `scheduler.chatLength` 与当前 `chat.length` 的差值得到删除数量，各角色 cursor 回退该数量，最低到 0；0 表示从首楼开始，不表示首楼已分析。允许重复分析，但不跳过删楼前尚未处理的消息。随后更新 `chatLength`；重载后无法确定删除数量时将 cursor 归 0。
 - `scheduler` 记录回复数、上次定期触发位置与当前 `chatLength`；聊天加载、初始化、回复结束和删楼后都更新，避免重复分析并支持删楼游标回退。
 
 ## 5. 校验与手动编辑

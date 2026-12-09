@@ -54,6 +54,14 @@
 
 `plugin_config` 只接受 `STATE_CONFIG_SCHEMA` 的属性名作为白名单；改开关需确认，拒绝任意键和越界值。摘要配置统一走 `summary_config_get` / `summary_config_patch`，不提供第二条写路径。
 
+三个助手自有工具的入参与返回：
+
+| 工具 | 入参 | 返回 | 边界 |
+|---|---|---|---|
+| `chat_context` | `{from?,to?,max_chars?}` | `{items:[{messageid,role,text}],truncated}` | 只读当前聊天可见楼；隐藏楼走 `read_hidden_floors` |
+| `docs_search` | `{query,limit?}` | `{items:[{path,title,snippet}]}` | 只读本地 `docs/`；不访问网关 |
+| `plugin_config` | `{patch?:StateConfig}` | `{config,rev}` | 只接受 `STATE_CONFIG_SCHEMA` 属性名；摘要配置走 `summary_config_*` |
+
 ## 4. 写入协议
 
 ### 4.1 修订冲突
