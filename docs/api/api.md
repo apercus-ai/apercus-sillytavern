@@ -55,7 +55,7 @@
 | 403 | `host_not_allowed` | Host 不在允许清单 |
 | 403 | `origin_forbidden` | 跨源写请求、跨站查询，或 `/connect/status` 不满足专用同源 |
 | 409 | `not_connected` | 无绑定、登录失效或连接冲突 |
-| 409 | `binding_changed` | 绑定世代变化；查询面 401 遇连接在途或复读失败也返回 |
+| 409 | `binding_changed` | 绑定世代变化；查询面 401 遇 logout 在飞、连接在途或复读失败也返回 |
 | 409 | `logout_in_flight` | 退出登录进行中；仅 `/account-summary` |
 | 422 | `invalid_request` | 请求体字段或体积不合法 |
 | 429 | `rate_limited` | 按用户的固定窗口限流；查询面另按登录凭据分桶 |
@@ -140,7 +140,7 @@
 | `username?` | string | `authorized` 时可选 |
 | `write_retry?` | object | `{attempt,max:4}`，写库重试时出现 |
 
-服务端至少间隔 5 秒轮询；`authorized` / `invalid` 为终态。
+服务端至少间隔 5 秒轮询；`authorized` / `invalid` 为终态。无会话、无记录或存在失效标记（含 logout 在飞）时返回 `invalid`。
 
 错误：401 / 403 / 502。
 
