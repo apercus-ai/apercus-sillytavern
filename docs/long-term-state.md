@@ -27,9 +27,10 @@ chat_metadata.apercus_state = {
 }
 ```
 
-- 键是角色头像文件名；监听 `CHARACTER_RENAMED`，同步迁移 `blocks`、`cursors`、`previous` 及历史记录中的角色键，改名不丢状态。
+- 键是角色头像文件名；`CHARACTER_RENAMED` 触发时同步迁移当前聊天的 `blocks`、`cursors`、`previous` 及历史记录中的角色键。
+- 其它已关闭的聊天不在改名那一刻迁移：打开聊天时按可见消息的 `original_avatar` 归一旧键，找不到对应角色的旧键提示用户迁移或丢弃（口径待拍板）。
 - `recentDiffs` 最多 3 条，只存手动「应用」时的状态字段改前/改后值。
-- `history` 最多 20 条，只记状态变化元数据；纯「保存」不写这两类记录。
+- `history` 最多 20 条，只记状态变化元数据：`kind` 是写入来源（`apply` / `assistant` / `analyze`），`from` / `to` 是写前 / 写后的 `rev`；纯「保存」不写这两类记录。
 - `previous` 只保留打开本次编辑时的一版快照，用于撤销与 diff。
 
 ### 2.2 核心字段
@@ -38,7 +39,7 @@ chat_metadata.apercus_state = {
 {
   "type": "object",
   "additionalProperties": false,
-  "required": ["rev", "why", "rel", "commit", "rule", "arc"],
+  "required": ["rev", "why", "whyFrom", "rel", "commit", "rule", "arc"],
   "properties": {
     "rev": {"type": "integer", "minimum": 1, "readOnly": true},
     "why": {"type": "string", "minLength": 1, "maxLength": 80},
@@ -125,7 +126,7 @@ chat_metadata.apercus_state = {
 - `arc.stage` 是角色当前所处的阶段；`arc.moments` 是把角色推到这个阶段的关键时刻，按时间先后排列，每条一句话，写“发生了什么 → 改变了什么”。
 - 无核心变化时保留旧 block、旧 why 和旧 rev，只推进 cursor。
 - `since` 与 `whyFrom` 使用 1 起消息序号，即 `messageid + 1`；摘要工具使用 0 起 messageid，不能混用。
-- `rev` 由插件写回时递增；分析模型输出 schema 不含 `rev`。
+- `rev` 由插件写回时递增；分析模型输出 schema 为 §2.2 去掉 `rev` 与 `ext`。
 - 助手可按 schema 修改核心字段的值，增删 `commit` / `rule` 条目、`arc.moments` 与 `ext` 字段；不能增删核心字段本身。
 
 ### 2.3 配置（`STATE_CONFIG_SCHEMA`）
@@ -157,7 +158,7 @@ chat_metadata.apercus_state = {
 
 在场角色来自可见窗口中的非用户、非系统、未被 `symbols.ignore` 排除的消息：群聊使用消息的 `original_avatar`；单聊消息没有该字段时回退到当前角色头像。无法归属角色的消息不参与状态注入。`symbols.ignore` 是 `Symbol.for('ignore')` 运行时标记，JSON 持久化会丢失，不得作为持久化可见性字段。
 
-窗口起点取 `chat_metadata.lastInContextMessageId`，缺省为 0。该值是估算，但作为“多久以前算离开场景”的边界够用。隐藏消息不发事件，因此在每次 filter 调用时现算，不缓存。
+窗口起点不能直接取 `chat_metadata.lastInContextMessageId`：ST 1.19.0 记录的是上下文末尾附近的下标，不是起点。改为从末尾按 `contextTokenBudget` 回溯累计 token 估算起点，口径待拍板。隐藏消息不发事件，因此在每次 filter 调用时现算，不缓存。
 
 ### 3.2 注入
 
@@ -178,7 +179,7 @@ chat_metadata.apercus_state = {
 - 单角色块受 `maxInjectChars` 限制；超限按上述顺序保留，`ext` 最先省略，不注入半条约定或规则。
 - 状态块内容必须对用户完全可见可改，不得注入未展示内容。
 
-## 4. 分析流程
+## 4. 分析流程（待拍板）
 
 - 每个角色独立维护 cursor 与 busy 状态。
 - 触发方式：定期、手动；摘要 pipeline 不等待状态分析，互不失败传播。
@@ -186,7 +187,7 @@ chat_metadata.apercus_state = {
 - 输出：核心字段覆盖式更新；`ext` 不被自动分析覆盖。`arc.moments` 由模型带着旧节点一起输出，超过 5 条时插件保留最近的 5 条。
 - 成功后有核心变化写回新 block、递增 rev、生成 `why` 与 `whyFrom`；无变化也推进 cursor。`since` 与 `whyFrom` 记录建立时的楼层，不因后续删楼重写；面板反查不到对应摘要事件时不显示起因。
 - 失败不推进 cursor，下次重试；用户正在编辑时不自动覆盖。
-- 监听到 `MESSAGE_DELETED` 时，用 `scheduler.chatLength` 与当前 `chat.length` 的差值得到删除数量，各角色 cursor 回退该数量，最低到 0；0 表示从首楼开始，不表示首楼已分析。允许重复分析，但不跳过删楼前尚未处理的消息。随后更新 `chatLength`；重载后无法确定删除数量时将 cursor 归 0。
+- 监听到 `MESSAGE_DELETED` 时，用 `scheduler.chatLength` 与当前 `chat.length` 的差值得到删除数量，各角色 cursor 回退该数量，最低到 0；0 表示从首楼开始，不表示首楼已分析。允许重复分析，但不跳过删楼前尚未处理的消息。随后更新 `chatLength`；删楼后楼层会重排，各 block 的 `whyFrom` 一并清空，避免指到别的事件；重载后无法确定删除数量时将 cursor 归 0。
 - `scheduler` 记录回复数、上次定期触发位置与当前 `chatLength`；聊天加载、初始化、回复结束和删楼后都更新，避免重复分析并支持删楼游标回退。
 
 ## 5. 校验与手动编辑

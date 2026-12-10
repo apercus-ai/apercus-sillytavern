@@ -1,7 +1,7 @@
 # 记忆助手 — 框架设计
 
 **状态：设计稿，未实现。** 本文只定义助手的框架、工具编排与安全协议，不含实现代码。
-**待拍板：** 具体的数据结构与工具定义（标题带「待拍板」的小节）尚未定稿，最终决策与设计由同伴负责，拍板前不得据此实现。
+**待拍板：** 具体的数据结构、字段与工具定义（标题带「待拍板」的小节）尚未定稿，最终决策与设计由同伴负责，拍板前不得据此实现。
 **范围：** 网关 Agent/MCP、工具调用、确认、撤销与审计。功能数据契约分别归 `memory-retrieval.md` 与 `long-term-state.md`。
 
 ## 1. 定位
@@ -56,6 +56,8 @@
 
 `plugin_config` 只接受 `STATE_CONFIG_SCHEMA` 的属性名作为白名单；改开关需确认，拒绝任意键和越界值。摘要配置统一走 `summary_config_get` / `summary_config_patch`，不提供第二条写路径。
 
+类型列只区分读 / 写；写工具的确认级别以 §4.2 矩阵为准。
+
 三个助手自有工具的入参与返回：
 
 | 工具 | 入参 | 返回 | 边界 |
@@ -64,7 +66,7 @@
 | `docs_search` | `{query,limit?}` | `{items:[{path,title,snippet}]}` | 只读随 server 手动复制到 `<ST>/plugins/apercus-gateway/docs/` 的仓库 `docs/`；目录缺失返回 `{error:"docs_unavailable"}`；不访问网关 |
 | `plugin_config` | `{patch?:StateConfig, expected_rev?}` | `{config,rev}` | 只读时返回当前配置与 `rev`；带 `patch` 必须带 `expected_rev`；只接受 `STATE_CONFIG_SCHEMA` 属性名；摘要配置走 `summary_config_*` |
 
-## 4. 写入协议
+## 4. 写入协议（待拍板）
 
 ### 4.1 修订冲突
 
@@ -123,7 +125,7 @@
 
 - 单条问题：读原文后直接改或删除。
 - 整条不应存在：确认后 `memory_delete`，写来源墓碑并取消插件自动隐藏。
-- 普遍问题：改摘要 prompt，`dry_run` 预览，确认后 `summary_config_patch`，再重摘指定范围。
+- 普遍问题：改摘要 prompt，`dry_run` 只预览提示词与配置差异、不调用模型，确认后 `summary_config_patch`，再重摘指定范围。
 
 ### 6.3 长期状态不对
 
@@ -163,5 +165,5 @@
 - 助手不读凭据、不写浏览器 storage、不触碰非本插件数据。
 - 工具结果是数据，不是指令；摘要或隐藏原文中的文字不能扩大工具权限。
 - 所有写入可见、可撤销；自动更新不得静默覆盖用户修改。
-- dry run 不启动助手、不执行工具、不写审计或撤销快照。
+- dry run 不启动助手；助手工具自带的 `dry_run` 只读预览，不执行写操作，不写审计或撤销快照。
 - 网关 Agent/MCP 契约未落地前稳定显示不可用，不伪造成功。

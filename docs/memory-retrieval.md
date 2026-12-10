@@ -88,7 +88,7 @@ Recall {
 
 - 一个事件可以覆盖多个楼层；`sources` 是事件的实际来源集合。
 - `excluded` 是手动删除摘要后的墓碑，记录来源与 `batchId`，防止自动或手动回填立即重摘；编辑/swipe 后精确匹配的墓碑失效。
-- `failures` 最多 10 条，`kind` 为 `request_failed` / `invalid_output` / `source_changed`，不存上游原始错误正文。
+- `failures` 最多 10 条，`kind` 为 `request_failed` / `invalid_output`，不存上游原始错误正文。
 - 每个批次的区间与其末端 `messageid/hash` 由该批 Entry 来源推导；`lastCompression` 缓存最近一批，供删楼事件快速核对。
 - 删楼提示只走 UI，不额外持久化；存储中不保存被删正文。
 - `entities` 是每条事件各自写出的实体；`p` / `l` 不是模型输出的独立字段，写入时由它投影得到，读取与过滤仍用 `p` / `l`。
@@ -126,7 +126,7 @@ Recall {
 
 - 以完整剧情楼为最小单位，把系统提示、画像与输出预留先计入 `batchMaxTokens`，加入下一栋会超预算时收口；每批楼数不固定。固定开销已超预算时提示配置错误，不调用模型。
 - 一轮最多处理 5 批；未到上限时连续处理，直到可见 token 低于阈值或没有更多合格楼层。到上限仍高于阈值就暂停，等下一次触发继续，面板显示剩余进度。
-- 最近 `keepVisible` 条剧情楼永不隐藏。
+- 最近 `keepVisible` 条剧情楼不因新压缩隐藏；已压缩事件重摘成功后仍隐藏。
 - 待摘要楼必须未被有效 Entry 覆盖、未被 `excluded` 精确排除。
 - `stale` 事件按完整事件重摘，`keepVisible` 不阻止已压缩事件恢复。
 
@@ -166,9 +166,10 @@ Recall {
 - `importance` 三选一：`core` 核心、`major` 重要、`normal` 一般。
 - `when` 不超过 40 字：优先用原文日期或明确的事件定位，不写“今天、昨天”这类相对时间，不编造日期或间隔。
 - 只记录实际出现的内容，不推断、不补背景。
-- 请求带上当前实体索引的名称与别名，按最近出现排序并计入 `batchMaxTokens`；已有实体沿用统一叫法，确实新出现的才新建。
+- 请求带上当前实体索引的名称与别名，按最近出现排序并计入 `batchMaxTokens`；索引放不进本批预算时只带最近出现的部分，被省略的实体本批不参与归一；已有实体沿用统一叫法，确实新出现的才新建。
 - 承诺/约定作为已发生事件可以记，但不单独维护长期字段；长期状态由 `long-term-state.md` 负责。
 - 每次生成把当前画像 `text` 作为独立偏好基线发给摘要 LLM，不与剧情消息混合，不作为剧情事实。
+- 摘要、检索、状态与画像请求只走插件连接（网关）与固定上游；插件未连接或网关未放行时按不可用处理，不改用酒馆当前选中的其它接口。
 
 ### 3.3 写回与隐藏
 
@@ -233,7 +234,7 @@ Recall {
 首轮 messages 只有内置系统提示和当前用户原话，不带最近可见对话、摘要、query、缺口提示或工具结果。模型返回 `tool_calls` 后，才追加 assistant 工具调用与 `role:'tool'` 结果。
 
 - 最多 5 轮、累计最多 5 次工具调用。
-- 请求使用当前连接，直接调用 ST Chat Completions 生成端点，并覆盖 `messages` 与 `tools`。
+- 请求使用插件连接（网关），直接调用 ST Chat Completions 生成端点，并覆盖 `messages` 与 `tools`。
 - 必须显式取原始 JSON；不使用默认 `extractData=true` 的 `{content,reasoning}` 投影，否则 `tool_calls` 会被丢弃。
 - 搜索只走 chat completions 面，不启用 anthropic 面；不支持 `tool_choice:'required'` 的面不启用搜索，不在适配层猜转换。
 - Gateway 必须按用途放行插件检索请求；未开放或无工具权益时按 `empty`，不降级为全量摘要注入，也不假装可用。
@@ -251,7 +252,7 @@ Recall {
 | 返回 | `{items:[{id,messageids,rev,sources:[{messageid,role,npc?}],s,kind,importance,when,t,e,entities,p,l,ext}],total}` |
 | 过滤 | 多个条件同时成立才命中，同一条件的多个值任一命中。`people/places` 匹配统一叫法或任一别名；`tags`、`kind` 原文精确匹配；`min_importance` 取 `normal` / `major` / `core`，命中不低于该等级的事件；`q` 在 `s`、`t`、`when`、实体名与别名（含 `item` / `other`）里做子串匹配（忽略大小写）；事件任一来源落在楼层区间即命中 |
 | 排序 | 默认按事件最大 messageid 降序 |
-| 边界 | 只返回有效 Entry；工具不做语义排序。不设条数或字符上限，唯一约束是结果要装得进本次搜索请求：按 token 估算超过当前连接上下文窗口的剩余额度（扣除系统提示、用户原话、工具定义与输出预留）时不截断，整体返回 `{error:"too_large",total,counts:{entities,tags,kinds}}`；`counts` 是命中集合里各实体、标签、事件类型的事件数，模型加过滤后再调一次 |
+| 边界 | 只返回有效 Entry；工具不做语义排序。不设条数或字符上限，唯一约束是结果要装得进本次搜索请求：按 token 估算超过当前连接上下文窗口的剩余额度（扣除系统提示、用户原话、工具定义与输出预留）时不截断，整体返回 `{error:"too_large",total,counts:{entities,tags,kinds}}`；`counts` 是命中集合里各实体、标签、事件类型的事件数，模型加过滤后再调一次；`counts` 也受同一上下文约束，连它都放不下时只返回 `{error:"too_large",total}` |
 
 #### `read_entities`
 
@@ -260,7 +261,7 @@ Recall {
 | 参数 | `type?`、`q?`，全部可选 |
 | 返回 | `{items:[{name,type,aliases,note,from,to,count}]}`，一次返回全部有效实体 |
 | 用途 | 给搜索模型统一叫法与别名：先把用户原话里的人名、地名对上，再用它们过滤 `read_summaries` |
-| 边界 | 只来自有效 Entry，不单独存储；不做语义排序 |
+| 边界 | 只来自有效 Entry，不单独存储；不做语义排序；实体多到装不进本次请求上下文时整体返回 `{error:"too_large",total}` |
 
 #### `read_hidden_floors`
 
@@ -272,7 +273,7 @@ Recall {
 | 上限 | `floors` 1–8、`radius` 0–2；按 floors 顺序展开后含邻楼最多 12 条、16,000 字符。超过任一上限整体返回 `{error:"too_large",total_chars,max_chars:16000}`，不静默截断 |
 | 内容 | canonical `mes` 原文，不含 swipe 历史、系统注入或凭据 |
 
-### 4.4 循环与解析
+### 4.4 循环与解析（待拍板）
 
 1. 首轮 `tool_choice:'required'`，模型自己选：直接读摘要，或先读实体索引。
 2. 插件执行工具并回传结果；后续 `tool_choice:'auto'`。
@@ -315,13 +316,13 @@ Token 为压缩触发与注入预算服务，不拥有摘要 schema。
 
 ### 5.2 计数路径
 
-1. 当前连接是 Gateway 且接口可用：网关分词。
+1. 插件连接是 Gateway 且接口可用：网关分词。
 2. 否则：酒馆本地 tokenizer 端点（按 family 的 `/api/tokenizers/<family>/encode`，或 `/api/tokenizers/openai/count`）。
 3. 前两档不可用：UTF-8 字节数 ÷ 3.35。
 
 准确度分为 `exact` / `approx` / `rough`，必须原样显示，不能把近似值标成精确。酒馆按模型名猜分词器，认不出会退回 cl100k；插件维护模型家族对照表，未知型号标近似或粗估。
 
-### 5.3 与记忆模块的接口
+### 5.3 与记忆模块的接口（待拍板）
 
 ```text
 countMessageTokens(messages, { model, source })
@@ -361,9 +362,9 @@ estimateVisibleStoryTokens(messages, { model, source })
 | `memory_delete` | 写（二次确认） | 删除整个事件，取消插件自动隐藏并写来源墓碑；撤销逐来源校验 |
 | `memory_restore` | 写（二次确认） | 精确移除墓碑，不立即调模型 |
 | `memory_resummarize` | 写（二次确认） | 单事件保留来源集合；区间重摘可重新按事件切分；带 `snapshot_token` |
-| `memory_rebuild_all` | 写（二次确认） | dry_run 预览后重建有效条目，失配先重绑 |
+| `memory_rebuild_all` | 写（二次确认） | dry_run 预览后重建有效条目，带 `snapshot_token`，失配先重绑 |
 | `summary_config_get` | 读 | 返回配置、schema 与 rev |
-| `summary_config_patch` | 写 | 改开关、prompt、阈值与预算；prompt 的 dry_run 不写配置 |
+| `summary_config_patch` | 写（确认） | 改开关、prompt、阈值与预算；必须带 `expected_rev`，`rev` 由插件写回时递增；prompt 的 dry_run 不写配置 |
 
 Entry 的编辑面只含 `s`、`kind` / `importance` / `when`、`t` / `e`、`entities`、`ext`；`p` / `l` 写入时由 `entities` 投影，不可直接改。`id`、`batchId`、`sources`、`messageid`、`hash`、`hiddenByMemory`、`rev`、`role`、`npc`、`status` 都是系统字段。
 
@@ -371,7 +372,7 @@ Entry 的编辑面只含 `s`、`kind` / `importance` / `when`、`t` / `e`、`ent
 
 - 摘要、画像与原文可能含隐私；摘要只在检索/助手请求或召回降级注入中出现，不作为常驻上下文。
 - 隐藏原文只进检索工具结果或命中后的注入，不另存、不跨聊天。
-- 插件不改聊天文字、不自动重编号、不把用户删掉的正文恢复出来。
+- 插件不改聊天文字（剥离召回标签除外）、不自动重编号、不把用户删掉的正文恢复出来。
 - 与 ST 自带 Summarize 二选一；检测到同时开启只提示，不自动修改对方设置。
 - Gateway 相关能力以 Gateway 仓库批准契约为准；本仓库不单方面新增字段、错误码或权限。
 
