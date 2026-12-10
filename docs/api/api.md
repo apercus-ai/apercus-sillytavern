@@ -273,12 +273,13 @@ memory-* 摘自 #4 的三篇设计稿（`docs/memory-retrieval.md`、`docs/long-
 
 | 工具 | 类型 | 参数 | 返回 |
 |---|---|---|---|
-| `read_summaries` | 读 | `offset?`、`limit?`（默认 30）、`order?`、`role?`、`tags?`、`people?`、`places?`、`messageid_from?`、`messageid_to?` | `{items:[{id,messageids,rev,sources:[{messageid,role,npc?}],s,t,p,l,e,ext}],next_offset,has_more,total}`；超限 `{error:"too_large", total_chars, max_chars:16000}` |
-| `read_hidden_floors` | 读 | `floors:number[]`（1–8）、`radius?`（0–2，默认 0） | `{items:[{messageid,role,npc?,text}],total_chars}`；超限同上 |
+| `read_summaries` | 读 | 全部可选、模型自选：`people?`、`places?`、`tags?`、`role?`、`q?`、`messageid_from?`、`messageid_to?`、`order?` | `{items:[{id,messageids,rev,sources:[{messageid,role,npc?}],s,t,p,l,e,ext}],total}`；不分页，一次返回全部命中；装不进本次搜索请求的上下文时 `{error:"too_large", total, counts:{entities,tags}}` |
+| `read_entities` | 读 | 全部可选：`type?`、`q?` | `{items:[{name,type,aliases,note,from,to,count}]}`；一次返回全部有效实体 |
+| `read_hidden_floors` | 读 | `floors:number[]`（1–8）、`radius?`（0–2，默认 0） | `{items:[{messageid,role,npc?,text}],total_chars}`；超限 `{error:"too_large", total_chars, max_chars:16000}` |
 
-两个工具只返回有效 Entry：`status:'ok'`、所有来源 `hiddenByMemory:true`、当前隐藏且 `messageid/hash/role/npc` 匹配。工具不做语义排序。
+三个工具只基于有效 Entry：`status:'ok'`、所有来源 `hiddenByMemory:true`、当前隐藏且 `messageid/hash/role/npc` 匹配。工具不做语义排序。
 
-`Entry` 是一条事件摘要：`id`、`batchId`、`sources[{messageid,hash,role,npc?,hiddenByMemory}]`、`rev`、`s/t/p/l/e`、`ext?`、`status:ok|stale|orphan`。`read_summaries` 返回的是它的投影，完整 Entry 由 `memory_get` 返回。
+`Entry` 是一条事件摘要：`id`、`batchId`、`sources[{messageid,hash,role,npc?,hiddenByMemory}]`、`rev`、`s/t/e`、`entities[{name,type,aliases?,note?}]`、`p/l`（由 `entities` 投影）、`ext?`、`status:ok|stale|orphan`。实体索引由有效 Entry 折叠得出，不单独存储。`read_summaries` 返回投影，完整 Entry 由 `memory_get` 返回。
 
 ## memory-3. 记忆助手工具（设计稿，未实现）
 
@@ -287,7 +288,7 @@ memory-* 摘自 #4 的三篇设计稿（`docs/memory-retrieval.md`、`docs/long-
 | 工具 | 类型 | 说明 |
 |---|---|---|
 | `memory_list` / `memory_search` / `memory_get` | 读 | 列表、检索（含 `stale/orphan`）、完整 Entry |
-| `memory_patch` | 写（确认） | 改 `s/t/p/l/e/ext`，带 `expected_rev`；系统字段只读 |
+| `memory_patch` | 写（确认） | 改 `s/t/e/ext/entities`，带 `expected_rev`；系统字段只读，`p/l` 由 `entities` 投影 |
 | `memory_delete` / `memory_restore` | 写（二次确认） | 删除事件并写来源墓碑 / 精确移除墓碑 |
 | `memory_resummarize` | 写（二次确认） | 单事件或区间重摘；批量先 `dry_run` 返回 `snapshot_token` |
 | `memory_rebuild_all` | 写（二次确认） | `dry_run` 预览后重建有效条目 |
@@ -298,7 +299,7 @@ memory-* 摘自 #4 的三篇设计稿（`docs/memory-retrieval.md`、`docs/long-
 | `state_analyze` | 写（确认） | 触发一次分析，只改核心字段 |
 | `profile_get` | 读 | 画像全文、条目、locked 与 `PROFILE_SCHEMA` |
 | `profile_patch` / `profile_resume_auto` / `profile_reset` | 写（确认） | 改 `text`/`guidance`/条目，带 `expected_updatedAt`；直接改 `text` 同时写 `guidance` 并锁定 |
-| `chat_context` / `read_hidden_floors` / `docs_search` | 读 | 助手上下文、隐藏原文、文档检索 |
+| `chat_context` / `read_entities` / `read_hidden_floors` / `docs_search` | 读 | 助手上下文、实体索引、隐藏原文、文档检索 |
 | `plugin_config` | 读 / 写（确认） | 只接受 `STATE_CONFIG_SCHEMA` 属性名；写入带 `expected_rev`；摘要配置走 `summary_config_*` |
 
 确认前不写数据、不调用模型。
