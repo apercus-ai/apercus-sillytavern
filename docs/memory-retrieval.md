@@ -28,6 +28,8 @@
 - 面板「取消隐藏」走同一条扫描/失效规则；这些楼重新进入可见剧情与重摘流程。
 - `symbols.ignore` 是 `Symbol.for('ignore')` 运行时标记，JSON 持久化会丢失，不得作为持久化可见性字段。
 - 每个来源记录 `hiddenByMemory`，用于区分插件自动隐藏与用户自己隐藏；每个批次的隐藏区间由该批 Entry 来源的最小/最大 messageid 确定。
+- 单聊消息没有 `original_avatar` 时 `sources.npc` 留空；群聊写 `original_avatar`。写回、核对与 `read_hidden_floors` 使用同一规则。
+- `CHARACTER_RENAMED` 时把当前聊天 Entry 的 `sources[].npc` 从旧头像迁到新头像，并递增 `apercus_memory.epoch`；其它聊天打开时按 `original_avatar` 归一旧键（待拍板）。单聊 `npc` 为空，不受影响。
 
 ### 2.2 存储（待拍板）
 
@@ -38,7 +40,7 @@ chat_metadata.apercus_memory = {
   nextBatchId: number,        // 下一个可用批次号，初始 1，单调递增、不复用
   entries: [ Entry ],
   excluded: [ { messageid, hash, batchId, at } ],
-  failures: [ { id, at, kind, messageids } ],
+  failures: [ { id, at, kind, messageids, hashes } ],
   recall: Recall | null,
   lastCompression: {
     batchId,
@@ -90,11 +92,11 @@ Recall {
 }
 ```
 
-- `searching`：派单后到搜索结束，跨轮保留、不重复派单。结果落地时只接受当前 recall 且 `requestId` / `epoch` 与派单时一致的结果；不一致只丢弃该结果，不触碰当前 recall。一致时有命中 → `ready`，无命中 → `empty`，超时 → `timeout`。`ready` 在下一次请求拼装时注入，注入后置 `consumed:true`；`empty` / `timeout` 说明后置 `consumed:true`。`consumed:true` 的记录保留到下一次派单或请求结束，供面板显示；新标签可替换 `consumed:true` 的旧 recall。聊天切换/加载或删楼回滚时，在途 `searching` 转 `empty` 并置 `consumed:true`，旧 `requestId` 的结果一律丢弃。
+- `searching`：派单后到搜索结束，跨轮保留、不重复派单。结果落地时只接受当前 recall、`status:'searching'` 且 `requestId` / `epoch` 与派单时一致的结果；不一致或已进入终态只丢弃该结果，不触碰当前 recall。60 秒超时计时只在 `searching` 时生效，超时后到达的结果一律丢弃。一致时有命中 → `ready`，无命中 → `empty`，超时 → `timeout`。`ready` 在下一次带新用户消息的请求（`normal`）拼装时注入，注入后置 `consumed:true`；`swipe` / `continue` / `regenerate` 不消费，留到下一次用户消息。`empty` / `timeout` 说明后置 `consumed:true`。`consumed:true` 的记录保留到下一次派单或请求结束，供面板显示；新标签可替换 `consumed:true` 的旧 recall。聊天切换/加载或删楼回滚时，所有未消费的 recall（`searching` / `ready` / `empty` / `timeout`）一律转 `empty` 并置 `consumed:true`，旧 `requestId` 的结果一律丢弃。
 
 - 一个事件可以覆盖多个楼层；`sources` 是事件的实际来源集合。
 - `excluded` 是手动删除摘要后的墓碑，记录来源与 `batchId`，防止自动或手动回填立即重摘；编辑/swipe 后来源 hash 变化时删除对应墓碑（不是忽略）；`memory_rebuild_all` 与存量回填必须跳过 `excluded` 精确匹配的来源。
-- `failures` 最多 10 条，`kind` 为 `request_failed` / `invalid_output`，不存上游原始错误正文。
+- `failures` 最多 10 条，`kind` 为 `request_failed` / `invalid_output`，不存上游原始错误正文；`hashes` 与 `messageids` 一一对应，用于重试前核对楼层未变。
 - 每个批次的区间与其末端 `messageid/hash` 由该批 Entry 来源推导；`lastCompression` 缓存来源区间在剧情中最靠后的一批，供删楼事件快速核对（不按 `batchId` 数值取“最近”）。
 - 删楼提示只走 UI，不额外持久化；存储中不保存被删正文。
 - `entities` 是每条事件各自写出的实体；`p` / `l` 不是模型输出的独立字段，写入时由它投影得到，读取与过滤仍用 `p` / `l`。
@@ -130,10 +132,10 @@ Recall {
 
 每轮回复结束、删楼回滚与解隐完成后，先扫描有效 Entry 的可见性（见 §2.1），再估算当前可见剧情楼 token。达到 `contextTokenBudget × compressionTriggerRatio` 才启动压缩，低于阈值不调用模型。
 
-- 以完整剧情楼为最小单位，把系统提示、画像与输出预留先计入 `batchMaxTokens`，加入下一栋会超预算时收口；每批楼数不固定。固定开销已超预算时提示配置错误，不调用模型。
+- 以完整剧情楼为最小单位，把系统提示、画像与输出预留先计入 `batchMaxTokens`，加入下一栋会超预算时收口；每批楼数不固定。输出预留固定按 2048 token 计（取值待拍板），不按 schema 动态估算。固定开销已超预算时提示配置错误，不调用模型。
 - 一轮最多处理 5 批；未到上限时连续处理，直到可见 token 低于阈值或没有更多合格楼层。到上限仍高于阈值就暂停，等下一次触发继续，面板显示剩余进度。
 - 最近 `keepVisible` 条剧情楼不因新压缩隐藏；已压缩事件重摘成功后仍隐藏。
-- 待摘要楼必须未被任一 Entry 的来源覆盖（含隐藏未完成的 Entry；`stale` 事件走专用重摘）、未被 `excluded` 精确排除，且不包含最近 `keepVisible` 条未覆盖剧情楼；stale 重摘不受 `keepVisible` 限制。单栋未覆盖楼超过 `batchMaxTokens - 固定开销` 时跳过该楼、不阻塞后续选批，面板提示调整预算，不得每轮收出空批。
+- 自动批次按 `messageid` 升序从最旧合格楼开始，跨过已覆盖、`excluded` 与最近 `keepVisible` 条未覆盖楼，不要求连续；每批按该顺序取楼直到预算收口。`stale` 事件按来源最小 messageid 升序优先，其次才是未覆盖楼。单栋未覆盖楼超过 `batchMaxTokens - 固定开销` 时跳过该楼、不阻塞后续选批，面板提示调整预算，不得每轮收出空批。
 - `stale` 事件按完整事件重摘：每个 stale 事件单独成批，走单事件重摘语义（保留 `id/batchId`、`rev` +1），优先于未覆盖楼，不与其他楼合并；`keepVisible` 不阻止已压缩事件恢复。单个 stale 事件自身超过 `batchMaxTokens` 时跳过该事件、不阻塞其他选批，面板提示调整预算或手动重摘。
 
 ### 3.2 摘要协议（待拍板）
@@ -171,7 +173,7 @@ Recall {
 - 所有输入 `messageid` 必须且只能出现在一个事件里，不重不漏。
 - 顶层是 JSON 数组，元素是事件对象；不允许多层嵌套。
 - 上游支持 `response_format: json_schema` 时，把事件与实体的 schema 一并下发；不支持或拒绝数组根时在 prompt 内嵌同一份 schema，靠本地校验与一次重试兜底。
-- 事件的输出 schema（`SUMMARY_EVENT_SCHEMA`）由插件内置，按本节字段与上限以及 §2.2 的 `entities` 定义生成；根是事件数组。支持结构化输出时通过 `response_format` 下发，否则由插件内嵌到请求的系统提示，不取自用户可改的 `prompt`；上游 `response_format` 只接受对象根或拒绝数组根时，按不支持结构化输出处理，改走 prompt 内嵌同一 schema + 本地校验，不做对象包装。
+- 事件的输出 schema（`SUMMARY_EVENT_SCHEMA`）由插件内置，按本节字段与上限以及 §2.2 的 `entities` 定义生成；根是事件数组。支持结构化输出时通过 `response_format` 下发，否则由插件内嵌到请求的系统提示，不取自用户可改的 `prompt`；上游 `response_format` 只接受对象根或拒绝数组根时，按不支持结构化输出处理，改走 prompt 内嵌同一 schema + 本地校验，不做对象包装；数组根被拒占用本批唯一一次自动重试（fallback 请求即重试），再失败写 `failures`、不追加。能力探测结果按连接缓存。
 - `s` 不超过 200 字；`t` 最多 8 项、每项 32 字；`e` 最多 4 项、每项 80 字；`entities` 每事件最多 8 个，`name` 不超过 32 字，`aliases` 最多 4 个、每个不超过 32 字，`note` 不超过 40 字。
 - `kind` 五选一：`state_change` 状态变化、`promise` 约定承诺、`reveal` 信息揭示、`habit` 偏好习惯、`experience` 具体经历；归不进前四类的记 `experience`。
 - `importance` 三选一：`core` 核心、`major` 重要、`normal` 一般。
@@ -187,14 +189,15 @@ Recall {
 - 写回前按本批请求快照逐来源核对消息对象仍在原 `messageid`；任何来源变化，整个事件丢弃，不写半成品、不隐藏。这份快照只用于防止生成期间的错位写回，不用于删楼检测。写回时的来源变化只丢弃该事件，不写 `failures`、不暂停，这些楼留在待摘要集合等下一次选批；删楼导致的来源变化按 §3.5 处理，不走本条。
 - 写回补齐 `sources`、`id`、`batchId`、`status:'ok'`，并由 `entities` 投影 `p` / `l`。新建 Entry 的 `rev` 为 1；`id` 不变的既有 Entry（面板编辑、`memory_patch`、单事件重摘）在旧值上 +1。`memory_patch` 只改可编辑字段并 `rev` +1，不改变 `status`；重摘写回才重置 `status:'ok'`。区间重摘与整段重建分配新 `batchId`、产生新 `id`，其事件一律按新建 Entry，`rev` 为 1；不复用旧 `id`，旧 recall 命中按 §3.5 / §4.5 清除。
 - 单事件重摘保留原 `id/batchId`；区间重摘与整段重建分配时取当前 `nextBatchId`，随后 +1，作为新 `batchId`，可按新事件重建 id，并清空引用旧 id 的 recall 命中；`nextBatchId` 初始为 1；仅当字段缺失时，加载旧数据取所有已分配值（含 `excluded` 与 `lastCompression`）的最大值 +1，且不低于已存值；不因回滚或删除回退、不复用。`batchId` 只用于 id 前缀、唯一性与墓碑归属，回滚范围按来源区间在剧情中的位置判定，不按 `batchId` 数值排序。
+- 区间重摘以连续 `source messageid` 范围为界：任何来源落入该区间的旧 Entry 整体替换；替换前解开旧 Entry 的全部隐藏来源，新事件隐藏成功后只隐藏新来源，未被覆盖的来源回到可见；区间内 `excluded` 来源跳过。新事件全部生成、校验、隐藏成功后一次性替换旧集，任一步失败保留旧集并回报。`memory_rebuild_all` 只重建 `status:'ok'` 的 Entry，`stale` / `orphan` 不参与。旧 recall 命中被清除后，仍有命中保持 `ready`（未消费），无命中转 `empty` 并置 `consumed:true`；已消费的记录不再注入。
 - 成功后只隐藏被事件覆盖的楼；连续来源区间合并后调用 `hideChatMessageRange`，不跨过未摘要系统楼或空洞。调用后逐来源读回 `chat[id].is_system`：只把读回为 true 的来源 `hiddenByMemory` 置为 true，未成功或读回失败的来源保持 false。隐藏未全部成功的 Entry 仍视为已覆盖、不参与选批（避免失败楼被重新摘要成第二个 Entry），显示「重试隐藏」；重试只补隐藏仍为 false 的来源，全部成功后才更新 `lastCompression` 并成为有效 Entry。扫描时对 `status:'ok'`、hash/role/npc 匹配、`is_system:true` 但 `hiddenByMemory:false` 的来源补标，覆盖崩溃/重载后的中间态；只把 `hiddenByMemory:true` 且当前可见的来源按 §2.1 标 stale，不会误伤待重试的来源。
 - 全部来源隐藏成功后才更新 `lastCompression`；隐藏失败显示「重试隐藏」，不重复调用摘要模型。
 
 ### 3.4 失败与重试
 
 - 请求失败、输出非法或来源变化都不写半成品、不隐藏。
-- 请求/校验失败自动重试一次，重试按当前内容重新快照同一批楼；第二次失败写 `failures`、暂停自动摘要（全局暂停，直到该条重试成功或被回滚清除），UI 显示批次、messageid 范围、原因类别与「重试」。重试成功删除该条 `failures` 并恢复自动摘要；`failures` 满 10 条淘汰最旧。只有自动压缩批次写 `failures`；stale 重摘、手动回填与助手重摘失败只回报错误，不写 `failures`、不暂停。
-- 用户主动删楼导致的中断走删楼回滚，不写失败记录、不暂停后续重建；回滚时丢弃 `failures` 中与回滚范围相交的记录。删除点在失败批次之前时，`failures` 的 messageids 按删除数量前移；无法确定时丢弃该记录。其余失败保留，重试按当前 `chat[]` 重新快照记录里的 messageid。
+- 请求/校验失败自动重试一次，重试按当前内容重新快照同一批楼；第二次失败写 `failures`（含来源 hash）、暂停自动摘要，UI 显示批次、messageid 范围、原因类别与「重试」。暂停条件是 `failures` 非空：单条重试成功只删除该条，全部清空才恢复自动摘要；`failures` 满 10 条淘汰最旧不解除暂停。只有自动压缩批次写 `failures`；stale 重摘、手动回填与助手重摘失败只回报错误，不写 `failures`、不暂停。
+- 用户主动删楼导致的中断走删楼回滚，不写失败记录、不暂停后续重建；回滚时丢弃 `failures` 中与回滚范围相交的记录。删除点在失败批次之前时，`failures` 的 messageids 按删除数量前移；无法确定时丢弃该记录。其余失败保留，重试前按记录里的 `messageids` 读取当前消息，任一 hash 与 `hashes` 不一致则丢弃该记录并回报；一致才重新快照。
 - 摘要生成期间用户删楼：整批请求作废，不写 `failures`；按删除后的 `chat[]` 重新估算与选批，来源未变的完整事件可重试。
 - 编辑/swipe 导致来源变化时，将变化来源的 `hash/role/npc` 更新为当前值，整个事件标 `stale`、递增 rev，将 `hiddenByMemory` 置为 false，并解开该事件所有仍由插件隐藏的来源，等待重摘。
 
@@ -222,7 +225,7 @@ Recall {
 
 ### 3.7 摘要面板
 
-面板列出事件、来源楼、摘要、结构化字段、状态与操作，支持查看原文、编辑、重摘、删除、取消隐藏、校验、存量回填和失败重试。删除摘要必须二次确认，并写 `excluded` 墓碑；「已排除」可恢复索引。所有文本使用 `textContent`，长列表分页或虚拟化。
+面板列出事件、来源楼、摘要、结构化字段、状态与操作，支持查看原文、编辑、重摘、删除、取消隐藏、校验、存量回填和失败重试。删除摘要必须二次确认，并写 `excluded` 墓碑；「已排除」可恢复索引。所有文本使用 `textContent`，长列表分页或虚拟化。存量回填复用 §3.1 选批规则，去掉阈值门槛但保留 `keepVisible`、5 批上限、`excluded` 跳过与 `failures` 暂停；只处理未覆盖楼，与 `memory_rebuild_all`（重建有效 Entry）区分。
 
 ## 4. 召回与检索
 
@@ -235,7 +238,7 @@ Recall {
 - 字面量固定，无 query、无缺口提示、无 payload。
 - 只在当前输入所需的更早剧情不在上下文里时输出；标签后必须继续写正文。
 - 可出现在正文任意位置；插件对累积正文全文精确 `includes` 匹配。第一次出现完整标签即派单，不等生成结束；派单标志按每次生成实例（`GENERATION_STARTED` 重置），swipe / continue 算新生成。
-- 剥离挂在 ST 最终写入之后：流式生成在 `MESSAGE_RECEIVED` / `CHARACTER_MESSAGE_RENDERED`（此时 `mes` 与 swipe 已写入并 `syncMesToSwipe`）执行，从 `mes` 与 `extra.display_text` 中删除全部精确标签，再调用 ST 导出的 `syncMesToSwipe(messageId)` 把剥离后的正文同步回 `swipes[swipe_id]` 与 `swipe_info[swipe_id].extra`，最后保存聊天；标签不得进入下一轮 prompt。`GENERATION_ENDED` / `GENERATION_STOPPED` 可能早于最终写入（点停止时 ST 先发事件、后由 `onFinishStreaming` 重写 `mes`），不能只挂在这两个事件；若未收到 `MESSAGE_RECEIVED` 或下一次请求拼装前发现残留，再扫最近一条并剥离。`CHAT_LOADED` 与插件初始化时扫描残留标签并同样剥离。中止或失败可能留下未闭合前缀：从正文末尾最后一个 `<!--apercus` 起、未出现 `-->` 且长度不超过完整标签的尾段一并删除；`CHAT_LOADED` 与初始化扫描同规则。只改 `extra.display_text` 不算剥离，因为 prompt 取的是 `mes`。
+- 剥离挂在 ST 最终写入之后：流式生成在 `MESSAGE_RECEIVED` / `CHARACTER_MESSAGE_RENDERED`（此时 `mes` 与 swipe 已写入并 `syncMesToSwipe`）执行，从 `mes` 与 `extra.display_text` 中删除全部精确标签，再调用 ST 导出的 `syncMesToSwipe(messageId)` 把剥离后的正文同步回 `swipes[swipe_id]` 与 `swipe_info[swipe_id].extra`，最后保存聊天；标签不得进入下一轮 prompt。`GENERATION_ENDED` / `GENERATION_STOPPED` 可能早于最终写入（点停止时 ST 先发事件、后由 `onFinishStreaming` 重写 `mes`），不能只挂在这两个事件；若未收到 `MESSAGE_RECEIVED` 或下一次请求拼装前发现残留，再扫最近一条并剥离。`CHAT_LOADED` 与插件初始化时扫描残留标签并同样剥离；遍历每条消息的 `swipes[]` 与 `swipe_info[].extra`，不只当前 swipe。中止或失败可能留下未闭合前缀：从正文末尾最后一个 `<!--apercus` 起、未出现 `-->` 且长度不超过完整标签的尾段一并删除；`CHAT_LOADED` 与初始化扫描同规则。只改 `extra.display_text` 不算剥离，因为 prompt 取的是 `mes`。
 - swipe 副本必须一并剥离：ST 生成时把全文写入 `swipes[swipe_id]`；删除 swipe 与回退分支不执行 `syncMesToSwipe` 就直接 `syncSwipeToMes`，会把带标签的文本装回 `mes`，只改 `mes` 会被绕过。
 - 流式期间不隐藏整条消息，剥离不改写正文；剥离统一放在最终写入之后（`MESSAGE_RECEIVED`），并保持 `mes` 与 `extra.display_text` 一致。
 - 同一次生成只派发一次，不用 `messageId` 去重，因为 swipe 会复用 id。
@@ -297,8 +300,8 @@ Recall {
 
 ### 4.5 注入与宽限
 
-- `ready`：下一次用户请求拼装时重新核对有效 Entry；命中事件全部来源优先注入，再按预算加邻楼：每个来源前后各 1 楼（取值待拍板）、按距离升序整楼准入。
-- 注入通道固定为 `setExtensionPrompt`，key `apercus_recall`，位置 `IN_CHAT`、role `system`、depth 4（取值待拍板），排在状态块之前：只在用户发起的生成类型（`normal` / `swipe` / `regenerate` / `continue`）中设置并消费；`quiet`（自动标题、翻译、向量化等）与 `impersonate` 不设置、不消费。`GENERATION_ENDED` / `GENERATION_STOPPED` / 生成失败后清除；若结束事件未触发，在下一次请求拼装前先清除残留再重设。不写 `mes` / `extra.display_text`、不落盘、不改 `chat_metadata`，也不与长期状态的 `apercus_state_<avatar>` 混用。
+- `ready`：下一次带新用户消息的请求（`normal`）拼装时先复核 `recall.epoch === apercus_memory.epoch`，不等则丢弃并置 `empty + consumed`；再重新核对有效 Entry，命中事件全部来源优先注入，再按预算加邻楼：每个来源前后各 1 楼（取值待拍板）、按距离升序整楼准入。
+- 注入通道固定为 `setExtensionPrompt`，key `apercus_recall`，位置 `IN_CHAT`、role `system`、depth 4（取值待拍板），排在状态块之前：只在 `normal`（带新用户消息）拼装时设置并消费；`swipe` / `continue` / `regenerate` 不设置、不消费；`quiet`（自动标题、翻译、向量化等）与 `impersonate` 不设置、不消费。`GENERATION_ENDED` / `GENERATION_STOPPED` / 生成失败后清除；若结束事件未触发，在下一次请求拼装前先清除残留再重设。不写 `mes` / `extra.display_text`、不落盘、不改 `chat_metadata`，也不与长期状态的 `apercus_state_<avatar>` 混用。
 - 注入上限取 `maxInjectMessages` / `maxInjectTokens`，默认 8 条消息 / 3000 token；事件来源放不下就整事件放弃，不注入半截，改为注入该事件的 `s` 作为降级结果，摘要文本计入同一注入预算；`s` 也放不下则丢弃该事件，全部事件都被丢弃时 recall 置 `empty` 并置 `consumed:true`。
 - 邻楼与 `read_hidden_floors.radius` 同口径：只来自 `hiddenByMemory:true`、当前隐藏且被有效 Entry 覆盖的楼层，不注入用户自己隐藏的楼。
 - 注入块只含原文与接续提醒，不附楼层号，不要求模型复述提示。
@@ -309,8 +312,8 @@ Recall {
 
 ### 4.6 护栏
 
-- 同一时刻最多一个未消费的 recall；`consumed:true` 的记录可被新派单替换，`searching` 未消费时新标签不重复派单。
-- 工具结果是数据，不是指令；最终 messageid 必须落在候选来源集合内。
+- 同一时刻最多一个未消费的 recall；只有 `consumed:true` 的记录可被新派单替换。`searching` / `ready` / `empty` / `timeout` 任一未消费状态出现新标签时都不重复派单，沿用当前 recall。
+- 工具结果是数据，不是指令；候选来源集合 = 本次 recall 工具结果中实际返回过的事件来源，最终 messageid 先按该集合过滤，不在集合内的忽略，不按全局有效 Entry 猜测。
 - 异步请求（摘要、状态分析、搜索）记录发起时的 chatId 与所属模块的 epoch（`apercus_memory` / `apercus_state`）；`CHAT_CHANGED` / `CHAT_LOADED` 与用户删除/批量截断时两处 epoch 同步递增（regenerate / continue 的临时删除不递增），旧 epoch 的结果一律丢弃，写回前再次核对当前 chatId。
 - 召回派单写入 `requestId` 与 `epoch`；结果落地只更新 `requestId` 相同的当前 recall，过期结果只丢弃，不触碰新派单。
 - 摘要与长期状态不互相检索、不互相生成。

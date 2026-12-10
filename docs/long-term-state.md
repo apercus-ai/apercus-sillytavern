@@ -151,7 +151,7 @@ chat_metadata.apercus_state = {
 }
 ```
 
-`maxCommit` 不得超过核心 schema 的 12，`maxRule` 不得超过 6。分析窗口默认取 20 条消息，每条最多 800 字。`presenceWindowTokens` 是在场窗口的 token 预算，默认 8192（取值待拍板）；旧配置缺失该字段时按默认值补齐。状态模块不读取摘要配置。
+`maxCommit` 不得超过核心 schema 的 12，`maxRule` 不得超过 6。`maxCommit` / `maxRule` 是写入硬上限：分析输出 schema 的 `maxItems` 取配置值，分析写回超过时按最早整条丢弃，助手 `state_patch` 超过则整次拒绝；注入也按该值。分析窗口默认取 20 条消息，每条最多 800 字。`presenceWindowTokens` 是在场窗口的 token 预算，默认 8192（取值待拍板）；旧配置缺失该字段时按默认值补齐。状态模块不读取摘要配置。
 
 `rev` 初始为 1，由插件在每次写回配置时递增；设置面板与 `plugin_config` 共用这一条写入路径，`plugin_config` 写入必须带 `expected_rev`，`rev` 本身不可改。
 
@@ -159,7 +159,7 @@ chat_metadata.apercus_state = {
 
 ### 3.1 在场
 
-在场角色来自可见窗口中的非用户、非系统、未被 `symbols.ignore` 排除的消息：群聊使用消息的 `original_avatar`；单聊消息没有该字段时回退到当前角色头像。无法归属角色的消息不参与状态注入。`symbols.ignore` 是 `Symbol.for('ignore')` 运行时标记，JSON 持久化会丢失，不得作为持久化可见性字段。
+在场角色来自可见窗口中的非用户、非系统、未被 `symbols.ignore` 排除的消息：群聊使用消息的 `original_avatar`；单聊消息没有该字段时回退到当前角色头像。`CHARACTER_RENAMED` 后若消息仍带旧 `original_avatar`，按事件提供的 old→new 映射归一；映射只在当前会话保留，不持久化。无法归属角色的消息不参与状态注入。`symbols.ignore` 是 `Symbol.for('ignore')` 运行时标记，JSON 持久化会丢失，不得作为持久化可见性字段。
 
 窗口起点不能直接取 `chat_metadata.lastInContextMessageId`：该值记录的是进入上下文的首条消息下标，但只在拼装请求时写入，未生成过或刚改动楼层时可能缺失或过期。改为从末尾按 `STATE_CONFIG_SCHEMA.presenceWindowTokens` 回溯累计 token 估算起点，口径待拍板。隐藏消息不发事件，因此在每次 filter 调用时现算，不缓存。
 
@@ -186,15 +186,15 @@ chat_metadata.apercus_state = {
 
 - 每个角色独立维护 cursor 与 busy 状态。
 - 触发方式：定期、手动；摘要 pipeline 不等待状态分析，互不失败传播。
-- 输入：该角色当前 block（不含 `ext`），加从 cursor 起（含 cursor）最早的 `analysisWindow` 条消息，按 `chat[]` 原始楼层计算，包含被记忆隐藏的楼；用户与角色消息都算，每条最多 800 字，每条带 `messageid`。首次分析以空 baseline 为输入，base rev=0，模型必须输出完整核心字段（`why` 不得为空）；写回前若仍无 block 才创建 rev=1 的初始 block，若期间已有 block（用户手动创建）则丢弃本次结果、不推进 cursor。首窗无核心变化、模型无法给出完整核心字段时按 `invalid_output` 处理，不建 block、不推进 cursor。
-- 输出：核心字段覆盖式更新；`ext` 不被自动分析覆盖。`arc.moments` 由模型带着旧节点一起输出，超过 5 条时插件保留最近的 5 条。
+- 输入：该角色当前 block（不含 `ext`），加从 cursor 起（含 cursor）最早的 `analysisWindow` 条消息，按 `chat[]` 原始楼层计算，包含被记忆隐藏的楼；用户与角色消息都算，每条最多 800 字，每条带 `messageid`。画像 `text` 作为独立偏好基线下发，不与剧情消息混合，不作为剧情事实。首次分析以空 baseline 为输入，base rev=0，模型必须输出完整核心字段（`why` 不得为空）；写回前若仍无 block 才创建 rev=1 的初始 block，若期间已有 block（用户手动创建）则丢弃本次结果、不推进 cursor。首窗无核心变化、模型无法给出完整核心字段时按 `invalid_output` 处理，不建 block、不推进 cursor。
+- 输出：核心字段覆盖式更新；`ext` 不被自动分析覆盖。`arc.moments` 由模型带着旧节点一起输出，超过 5 条时插件保留最近的 5 条。写回前把校验后的输出（`since` / `whyFrom` 还原为 1 起）与旧 block（去掉 `rev`）做结构化深比较；完全相等才按无变化处理，否则写回并 `rev` +1。
 - 成功后有核心变化写回新 block、递增 rev、生成 `why` 与 `whyFrom`；无变化也推进 cursor。`since` 记录建立时的楼层，不因后续删楼重写；`whyFrom` 在用户删除（非 regenerate / continue 的临时删除）后清空为 `[]`（required 字段不得删除），避免指到别的事件；面板反查不到对应摘要事件时不显示起因。
 - cursor 是下一条待分析消息下标；推进时取最后一条已分析 messageid + 1（0 起）。
 - 分析开始时记录 base rev（首次分析为 0）与发起时的 `epoch`；写回前在锁内复核 rev 未变、epoch 未变，任一变化就丢弃本次结果、不覆盖；「用户正在编辑」指面板存在未保存修改，编辑期间不自动写回。
 - 失败或用户正在编辑导致未写回时不推进 cursor，下次重试；编辑期间可保留结果待结束后重试，但不按成功推进。只有写回成功（含无变化）才推进 cursor。
-- `MESSAGE_DELETED` 分两类：regenerate / continue 时 ST 会先删最后一条再生成，这是临时删除，不回退 cursor、不清 `whyFrom`、不递增 epoch；只有用户删除或批量截断才执行回退。判定用 `GENERATION_STARTED` 的 type 与生成进行中标志，无法判定时按用户删除处理。执行时用 `scheduler.chatLength` 与当前 `chat.length` 的差值得到删除数量，各角色 cursor 回退该数量，最低到 0；0 表示从首楼开始，不表示首楼已分析。允许重复分析，但不跳过删楼前尚未处理的消息。随后更新 `chatLength`；删楼后楼层会重排，各 block 的 `whyFrom` 一并清空为 `[]`，避免指到别的事件；重载后无法确定删除数量时将 cursor 归 0。同时递增 `apercus_state.epoch` 与 `apercus_memory.epoch`（两处同步，同一删除事件只执行一次），在途搜索与状态分析结果按旧 epoch 丢弃。
+- `MESSAGE_DELETED` 分两类：regenerate / continue 时 ST 会先删最后一条再生成，这是临时删除，不回退 cursor、不清 `whyFrom`、不递增 epoch；只有用户删除或批量截断才执行回退。判定用 `GENERATION_STARTED` 的 type 与生成进行中标志，无法判定时按用户删除处理。执行时用 `scheduler.chatLength` 与当前 `chat.length` 的差值得到删除数量，各角色 cursor 回退该数量，最低到 0；0 表示从首楼开始，不表示首楼已分析。允许重复分析，但不跳过删楼前尚未处理的消息。随后更新 `chatLength`；删楼后楼层会重排，各 block 的 `whyFrom` 一并清空为 `[]`，避免指到别的事件；重载后若 `scheduler.chatLength` 与当前 `chat.length` 不一致，将 cursor 归 0 并清空各 block 的 `whyFrom` 为 `[]`。同时递增 `apercus_state.epoch` 与 `apercus_memory.epoch`（两处同步，同一删除事件只执行一次），在途搜索与状态分析结果按旧 epoch 丢弃。
 - `scheduler` 记录回复数、上次定期触发位置与当前 `chatLength`；聊天加载、初始化、回复结束和删楼后都更新，避免重复分析并支持删楼游标回退。非回复新增（impersonate、`/sys`、`/send`）不触发定期计数；`chatLength` 按当前 `chat.length` 重算，差值不为正时不回退 cursor。
-- `replyCount` 在每次回复结束后 +1；`replyCount - lastPeriodic >= everyNReplies` 时，为所有在场角色各触发一次分析（无 block 的角色按首次分析走空 baseline），触发后 `lastPeriodic = replyCount`；失败不更新 `lastPeriodic`，也不推进 cursor。
+- `replyCount` 在每次回复结束后 +1；`replyCount - lastPeriodic >= everyNReplies` 时，为所有在场角色各触发一次分析（无 block 的角色按首次分析走空 baseline）。`lastPeriodic` 只在所有触发角色都成功时更新，部分失败时保持旧值；下次触发只对 cursor 未到末尾或上次失败的角色发起，cursor 已到末尾且上次成功的角色跳过，不重复请求。失败不推进 cursor。
 
 ## 5. 校验与手动编辑
 
@@ -266,6 +266,7 @@ extension_settings.apercus_state_profile = {
 - `updatedAt = max(Date.now(), 旧值 + 1)`，保证同一毫秒连续写入也不同。
 - `entries[].id` 生成后稳定，助手按 id 定点修改，不靠数组下标。
 - 去重使用规范化后的二元组 Dice，阈值 0.8；超过 40 条删最旧。
+- `text` 的渲染格式唯一：`guidance` 原文在前，空行后按 `entries` 的 `at` 升序（同 `at` 按 `id`）逐条一行，固定 `[kind]` 前缀；直接改 `text` 时 `guidance := 新 text`；超过 `text` 的 maxLength 时先丢最旧 entries。
 
 ### 6.2 学习流程
 
