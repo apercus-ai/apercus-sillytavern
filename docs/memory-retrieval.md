@@ -357,11 +357,11 @@ estimateVisibleStoryTokens(messages, { model, source })
 | `memory_search` | 读 | 复用结构化过滤，但包含 `stale` / `orphan` 并返回 `status`，供助手检查失效摘要 |
 | `memory_get` | 读 | 返回完整 Entry 与 Entry 结构定义 |
 | `read_entities` | 读 | 实体索引，与搜索模型共用同一读取 |
-| `memory_patch` | 写 | 改 `s`、`kind` / `importance` / `when`、`t` / `e`、`entities`、`ext`，必须带 `expected_rev`，系统字段只读 |
-| `memory_delete` | 写（确认） | 删除整个事件，取消插件自动隐藏并写来源墓碑；撤销逐来源校验 |
-| `memory_restore` | 写（确认） | 精确移除墓碑，不立即调模型 |
-| `memory_resummarize` | 写（批量确认） | 单事件保留来源集合；区间重摘可重新按事件切分；带 `snapshot_token` |
-| `memory_rebuild_all` | 写（确认） | dry_run 预览后重建有效条目，失配先重绑 |
+| `memory_patch` | 写（确认） | 改 `s`、`kind` / `importance` / `when`、`t` / `e`、`entities`、`ext`，必须带 `expected_rev`，系统字段只读 |
+| `memory_delete` | 写（二次确认） | 删除整个事件，取消插件自动隐藏并写来源墓碑；撤销逐来源校验 |
+| `memory_restore` | 写（二次确认） | 精确移除墓碑，不立即调模型 |
+| `memory_resummarize` | 写（二次确认） | 单事件保留来源集合；区间重摘可重新按事件切分；带 `snapshot_token` |
+| `memory_rebuild_all` | 写（二次确认） | dry_run 预览后重建有效条目，失配先重绑 |
 | `summary_config_get` | 读 | 返回配置、schema 与 rev |
 | `summary_config_patch` | 写 | 改开关、prompt、阈值与预算；prompt 的 dry_run 不写配置 |
 

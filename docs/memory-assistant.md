@@ -43,8 +43,8 @@
 |---|---|---|
 | `memory_list` / `memory_search` / `memory_get` | 读 | 记忆检索 |
 | `memory_patch` | 写 | 记忆检索 |
-| `memory_delete` / `memory_restore` | 写（确认） | 记忆检索 |
-| `memory_resummarize` / `memory_rebuild_all` | 写（确认） | 记忆检索 |
+| `memory_delete` / `memory_restore` | 写（二次确认） | 记忆检索 |
+| `memory_resummarize` / `memory_rebuild_all` | 写（二次确认） | 记忆检索 |
 | `summary_config_get` / `summary_config_patch` | 读 / 写 | 记忆检索 |
 | `state_get` / `state_patch` / `state_validate` / `state_analyze` | 读 / 写 | 长期状态 |
 | `profile_get` / `profile_patch` / `profile_resume_auto` / `profile_reset` | 读 / 写 | 长期状态 |
