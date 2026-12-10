@@ -56,7 +56,7 @@ Entry {
   batchId: number,
   sources: [{
     messageid: number,
-    hash: string,              // 正文 sha-256 前 16 位
+    hash: string,              // 正文 sha-256 前 16 位；计算前先删除全部 <!--apercus-recall--> 标签
     role: 'user' | 'assistant',
     npc?: string,
     hiddenByMemory: boolean
@@ -96,6 +96,7 @@ Recall {
 
 - 一个事件可以覆盖多个楼层；`sources` 是事件的实际来源集合。
 - `excluded` 是手动删除摘要后的墓碑，记录来源与 `batchId`，防止自动或手动回填立即重摘；编辑/swipe 后来源 hash 变化时删除对应墓碑（不是忽略）；`memory_rebuild_all` 与存量回填必须跳过 `excluded` 精确匹配的来源。
+- 本文所有 `hash` 字段（来源、`excluded`、`failures`、`lastCompression`）统一按删除全部 `<!--apercus-recall-->` 标签后的正文计算；剥离召回标签不改变 hash，不触发重定位、`stale` 或回滚。
 - `failures` 最多 10 条，`kind` 为 `request_failed` / `invalid_output`，不存上游原始错误正文；`hashes` 与 `messageids` 一一对应，用于重试前核对楼层未变。
 - 每个批次的区间与其末端 `messageid/hash` 由该批 Entry 来源推导；`lastCompression` 缓存来源区间在剧情中最靠后的一批，供删楼事件快速核对（不按 `batchId` 数值取“最近”）。
 - 删楼提示只走 UI，不额外持久化；存储中不保存被删正文。
