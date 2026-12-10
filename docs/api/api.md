@@ -1,6 +1,6 @@
 # 插件 API 接口规格
 
-> v0.1。12 条路由按 #3 的实现登记。memory-* 是 #4 三篇设计稿的接口摘要，均为设计稿、未实现。变更记录：[api-changelog.md](api-changelog.md)。
+> v0.1。12 条路由按 #3 的实现登记。memory-* 是 #4 三篇设计稿的接口摘要，均为设计稿、未实现，具体字段待拍板。变更记录：[api-changelog.md](api-changelog.md)。
 > 本文只写插件内部契约；网关侧端点、字段、错误码与权限不在本仓库重新定义，以 Gateway 仓库 `docs/api/api.md` 为准。
 
 ## general-1. 范围与全局约定
@@ -267,6 +267,8 @@
 
 memory-1 到 memory-4 摘自 #4 引入的三篇设计稿（`docs/memory-retrieval.md`、`docs/long-term-state.md`、`docs/memory-assistant.md`）。均为设计稿、未实现，不得暴露为 HTTP 路由；这里只列接口名与边界，完整 schema、权限与确认要求以设计稿为准。
 
+设计稿里具体的数据结构、字段与工具定义标为「待拍板」，由同伴做最终决策；拍板前本节的字段清单可能变化，不得据此实现。
+
 ## memory-1. Token 估算接口（设计稿，未实现）
 
 | 接口 | 输入 | 输出 |
@@ -280,13 +282,13 @@ memory-1 到 memory-4 摘自 #4 引入的三篇设计稿（`docs/memory-retrieva
 
 | 工具 | 类型 | 参数 | 返回 |
 |---|---|---|---|
-| `read_summaries` | 读 | 全部可选、模型自选：`people?`、`places?`、`tags?`、`role?`、`q?`、`messageid_from?`、`messageid_to?`、`order?` | `{items:[{id,messageids,rev,sources:[{messageid,role,npc?}],s,t,p,l,e,ext}],total}`；不分页，一次返回全部命中；装不进本次搜索请求的上下文时 `{error:"too_large", total, counts:{entities,tags}}` |
+| `read_summaries` | 读 | 全部可选、模型自选：`people?`、`places?`、`tags?`、`kind?`、`min_importance?`、`role?`、`q?`、`messageid_from?`、`messageid_to?`、`order?` | `{items:[{id,messageids,rev,sources:[{messageid,role,npc?}],s,kind,importance,when,t,e,entities,p,l,ext}],total}`；不分页，一次返回全部命中；装不进本次搜索请求的上下文时 `{error:"too_large", total, counts:{entities,tags,kinds}}` |
 | `read_entities` | 读 | 全部可选：`type?`、`q?` | `{items:[{name,type,aliases,note,from,to,count}]}`；一次返回全部有效实体 |
 | `read_hidden_floors` | 读 | `floors:number[]`（1–8）、`radius?`（0–2，默认 0） | `{items:[{messageid,role,npc?,text}],total_chars}`；超限 `{error:"too_large", total_chars, max_chars:16000}` |
 
 三个工具只基于有效 Entry：`status:'ok'`、所有来源 `hiddenByMemory:true`、当前隐藏且 `messageid/hash/role/npc` 匹配。工具不做语义排序。
 
-`Entry` 是一条事件摘要：`id`、`batchId`、`sources[{messageid,hash,role,npc?,hiddenByMemory}]`、`rev`、`s/t/e`、`entities[{name,type,aliases?,note?}]`、`p/l`（由 `entities` 投影）、`ext?`、`status:ok|stale|orphan`。实体索引由有效 Entry 折叠得出，不单独存储。`read_summaries` 返回投影，完整 Entry 由 `memory_get` 返回。
+`Entry` 是一条事件摘要：`id`、`batchId`、`sources[{messageid,hash,role,npc?,hiddenByMemory}]`、`rev`、`s`、`kind`（`state_change|promise|reveal|habit|experience`）、`importance`（`core|major|normal`）、`when`（剧情内时间标签）、`t/e`、`entities[{name,type,aliases?,note?}]`（`type` 为 `person|place|item|other`）、`p/l`（由 `entities` 投影）、`ext?`、`status:ok|stale|orphan`。实体索引由有效 Entry 折叠得出，不单独存储。`read_summaries` 返回投影，完整 Entry 由 `memory_get` 返回。
 
 ## memory-3. 记忆助手工具（设计稿，未实现）
 
@@ -295,7 +297,7 @@ memory-1 到 memory-4 摘自 #4 引入的三篇设计稿（`docs/memory-retrieva
 | 工具 | 类型 | 说明 |
 |---|---|---|
 | `memory_list` / `memory_search` / `memory_get` | 读 | 列表、检索（含 `stale/orphan`）、完整 Entry |
-| `memory_patch` | 写（确认） | 改 `s/t/e/ext/entities`，带 `expected_rev`；系统字段只读，`p/l` 由 `entities` 投影 |
+| `memory_patch` | 写（确认） | 改 `s`、`kind` / `importance` / `when`、`t` / `e`、`entities`、`ext`，带 `expected_rev`；系统字段只读，`p/l` 由 `entities` 投影 |
 | `memory_delete` / `memory_restore` | 写（二次确认） | 删除事件并写来源墓碑 / 精确移除墓碑 |
 | `memory_resummarize` | 写（二次确认） | 单事件或区间重摘；批量先 `dry_run` 返回 `snapshot_token` |
 | `memory_rebuild_all` | 写（二次确认） | `dry_run` 预览后重建有效条目 |
@@ -317,7 +319,7 @@ memory-1 到 memory-4 摘自 #4 引入的三篇设计稿（`docs/memory-retrieva
 | 数据 | 说明 |
 |---|---|
 | `chat_metadata.apercus_state` | `schema`、`blocks`、`cursors`、`scheduler`、`recentDiffs`、`previous`、`history`、`config` |
-| `StateBlock` | `rev/why/rel/commit/rule/arc/ext` |
+| `StateBlock` | `rev/why/whyFrom/rel/commit/rule/facts/arc/ext` |
 | `StateConfig` | `rev/enabled/everyNReplies/maxCommit/maxRule/maxInjectChars/analysisWindow` |
 | `extension_settings.apercus_state_profile` | `schema/text/guidance/entries/locked/shallowCount/updatedAt` |
 
