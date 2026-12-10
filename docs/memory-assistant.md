@@ -34,6 +34,7 @@
 | `read_summaries` / `read_entities` / `read_hidden_floors` | `memory-retrieval.md` §4 |
 | 状态存储、StateBlock、`STATE_CONFIG_SCHEMA` | `long-term-state.md` §2 |
 | `PROFILE_SCHEMA` | `long-term-state.md` §6 |
+| `SUMMARY_EVENT_SCHEMA`（摘要输出） | `memory-retrieval.md` §3.2；由插件内置，不取自用户可改的 `prompt` |
 
 配置与画像使用机器可解析、可校验的 JSON Schema；存储与 Entry 使用对应结构定义。写工具入参由这些契约派生；核心字段不可增删，自定义字段只能走 `ext`。
 
@@ -56,7 +57,7 @@
 
 `plugin_config` 只接受 `STATE_CONFIG_SCHEMA` 的属性名作为白名单；改开关需确认，拒绝任意键和越界值。摘要配置统一走 `summary_config_get` / `summary_config_patch`，不提供第二条写路径。
 
-类型列只区分读 / 写，不作为确认依据；所有写工具执行前都按 §4.2 矩阵确认。
+类型列标注仅供参考，确认级别以 §4.2 矩阵为准；所有写工具执行前都按该矩阵确认。
 
 三个助手自有工具的入参与返回：
 
@@ -75,7 +76,7 @@
 - 对不上返回冲突，助手必须重新读，不能用旧快照覆盖新编辑。
 - 批量重摘先 `dry_run` 返回 `snapshot_token`；正式执行重新核对所有涉及条目的 rev 与来源 hash，任一变化整批拒绝。
 - `state_analyze` 基于当前状态执行，不使用外部快照，由插件写回时递增 rev。
-- `dry_run` 是 `memory_resummarize` / `memory_rebuild_all` / `summary_config_patch` 的入参；`dry_run` 返回 `snapshot_token`（摘要与配置），正式调用带回它。
+- `dry_run` 是 `memory_resummarize` / `memory_rebuild_all` / `summary_config_patch` 的入参；`dry_run` 返回 `snapshot_token`（摘要与配置），正式调用带回它。`summary_config_patch` 同时带 `expected_rev`：token 校验预览快照，`expected_rev` 校验当前修订，两者分别拒绝。
 
 ### 4.2 确认
 
@@ -144,7 +145,7 @@
 ## 7. 与摘要配置的关系
 
 - prompt 只影响之后生成的摘要，已有 entries 不会自动变化。
-- prompt 必须保留 JSON 数组与 `messageids/s/kind/importance/when/t/e/entities` 约束，否则校验必然失败。
+- 插件在每次摘要请求里强制加入 `SUMMARY_EVENT_SCHEMA`（JSON 数组与 `messageids/s/kind/importance/when/t/e/entities` 约束，定义见 `memory-retrieval.md` §3.2）；用户可改的 `prompt` 只能补充内容要求，不能移除这些约束或改变顶层数组形状，否则校验必然失败。
 - 阈值与预算修改在下一次配置检查时生效，不主动重摘。
 - `dry_run` 只生成预览，不写配置、不写 entries、不隐藏楼。
 
