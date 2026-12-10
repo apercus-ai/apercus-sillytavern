@@ -57,7 +57,7 @@
 | 403 | `host_not_allowed` | Host 不在允许清单 |
 | 403 | `origin_forbidden` | 跨源写请求、跨站查询，或 `/connect/status` 不满足专用同源 |
 | 409 | `not_connected` | 无绑定、登录失效或连接冲突；登录失效的 `message` 固定为「登录已失效或已撤销，请重新连接 Apercus 网关。」，409 客户端按该文本识别登录失效。`GET /status` 200 的 invalid 响应也使用该 message，但终态/暂态只看 `reason` |
-| 409 | `binding_changed` | 服务端绑定状态 epoch 变化；`/keys`、`/models`、`/balance`、`/account-summary` 的 401 遇 logout 在飞、连接在途或复读失败也返回；`/account-summary` 回填后仍无可用代际时也返回 |
+| 409 | `binding_changed` | 服务端绑定状态 epoch 变化，或服务端无法确认绑定仍属本请求；`/keys`、`/models`、`/balance`、`/account-summary` 的 401 遇 logout 在飞、连接在途或复读失败也返回；`/account-summary` 回填后仍无可用代际时也返回 |
 | 409 | `logout_in_flight` | 退出登录进行中；仅 `/account-summary` |
 | 422 | `invalid_request` | 请求体字段或体积不合法；或 `/apply-model` 写入前发现 ST Custom URL 不等于 `https://api.apercus.ai/v1`。可读 settings 始终产生字符串，缺失或非字符串 `custom_url` 按空串处理；settings 不可读时放行 |
 | 429 | `rate_limited` | 按用户的固定窗口限流；查询面另按登录凭据分桶 |
