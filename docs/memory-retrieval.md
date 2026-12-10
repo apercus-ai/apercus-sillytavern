@@ -135,8 +135,8 @@ Recall {
 - 以完整剧情楼为最小单位，把系统提示、画像与输出预留先计入 `batchMaxTokens`，加入下一栋会超预算时收口；每批楼数不固定。输出预留固定按 2048 token 计（取值待拍板），不按 schema 动态估算。固定开销已超预算时提示配置错误，不调用模型。
 - 一轮最多处理 5 批；未到上限时连续处理，直到可见 token 低于阈值或没有更多合格楼层。到上限仍高于阈值就暂停，等下一次触发继续，面板显示剩余进度。
 - 最近 `keepVisible` 条剧情楼不因新压缩隐藏；已压缩事件重摘成功后仍隐藏。
-- 自动批次按 `messageid` 升序从最旧合格楼开始，跨过已覆盖、`excluded` 与最近 `keepVisible` 条未覆盖楼，不要求连续；每批按该顺序取楼直到预算收口。`stale` 事件按来源最小 messageid 升序优先，其次才是未覆盖楼。单栋未覆盖楼超过 `batchMaxTokens - 固定开销` 时跳过该楼、不阻塞后续选批，面板提示调整预算，不得每轮收出空批。
-- `stale` 事件按完整事件重摘：每个 stale 事件单独成批，走单事件重摘语义（保留 `id/batchId`、`rev` +1），优先于未覆盖楼，不与其他楼合并；`keepVisible` 不阻止已压缩事件恢复。单个 stale 事件自身超过 `batchMaxTokens` 时跳过该事件、不阻塞其他选批，面板提示调整预算或手动重摘。
+- 自动批次按 `messageid` 升序从最旧合格楼开始，跨过已覆盖、`excluded` 与最近 `keepVisible` 条未覆盖楼，不要求连续；每批按该顺序取楼直到预算收口。`stale` 事件按来源最小 messageid 升序优先，其次才是未覆盖楼；仅当本次扫描确认其全部来源仍在记录坐标且 hash/role/npc 匹配时才进入自动重摘，坐标失配的 stale 只能等用户确认重绑或手动重摘。单栋未覆盖楼超过 `batchMaxTokens - 固定开销` 时跳过该楼、不阻塞后续选批，面板提示调整预算，不得每轮收出空批。
+- `stale` 事件按完整事件重摘：每个符合上条坐标条件的 stale 事件单独成批，走单事件重摘语义（保留 `id/batchId`、`rev` +1），优先于未覆盖楼，不与其他楼合并；`keepVisible` 不阻止已压缩事件恢复。单个 stale 事件自身超过 `batchMaxTokens` 时跳过该事件、不阻塞其他选批，面板提示调整预算或手动重摘。
 
 ### 3.2 摘要协议（待拍板）
 
@@ -203,12 +203,12 @@ Recall {
 
 ### 3.5 删楼回滚
 
-脚本监听 ST 的 `MESSAGE_DELETED` 事件，根据当前 `chat[]` 检查已记录的压缩区间是否仍然完整，不逆推被删下标，也不保存消息对象快照。该事件不只来自用户删除：单聊 `regenerate` 会先删最后一条再生成（尾楼为用户消息时不删），群聊重生成会先删尾部 AI 消息再以 `normal` 生成，模型只返回 `tool_calls` 时 ST 也会清理占位消息并发出该事件（`continue` 不删楼）。事件到达时先快照本次删除后的 `chat.length` 并置待核对标志；若当前没有生成在途，立即按第一条核对，不等下一次请求（待核对期间新追加的楼会使长度差失效，且待核对标记不落盘，页面重载后只走 §3.6）。若生成在途，只在本次生成的 `GENERATION_ENDED` / `GENERATION_STOPPED` 后、回复结束更新 `chatLength` 之前用事件时快照长度核对。此期间不按生成类型分流，不由长度单独判定，所有破坏性回退都以来源 hash 核对结果为准。
+脚本监听 ST 的 `MESSAGE_DELETED` 事件，根据当前 `chat[]` 检查已记录的压缩区间是否仍然完整，不逆推被删下标，也不保存消息对象快照。该事件不只来自用户删除：单聊 `regenerate` 会先删最后一条再生成（尾楼为用户消息时不删），群聊重生成会先删尾部 AI 消息再以 `normal` 生成，模型只返回 `tool_calls` 时 ST 也会清理占位消息并发出该事件（`continue` 不删楼）。事件到达时立即按来源 hash 核对，不等下一次请求：单聊/群聊重生成删的是未压缩尾楼，来源仍完整就只保留摘要；用户 idle 删除也当场回滚，不把提示延迟到下一次发送；页面重载只走 §3.6 的保守重绑。所有破坏性回滚都以来源 hash 核对结果为准，不由长度或生成类型单独判定。
 
-- 所有压缩区间仍完整（只检查 `status:'ok'` 的 Entry，`stale` / `orphan` 不参与完整性判定）：逐来源先查记录位置是否原样匹配（`messageid/hash/role/npc` 全等），命中即保留，不再搜索其他位置——重复文本命中的副本只算插入，不构成歧义；只有记录位置失配的来源才在当前 `chat[]` 全量按 `hash/role/npc` 搜索，删除使坐标前移、插入使坐标后移。同批失配来源要求位移一致；区间内部插入（插入点两侧来源位移不同）不在本条自动重绑范围，该区间标 `stale` 待用户确认，不直接回滚。全部来源按上述规则定位后才把新 `messageid` 写回 Entry、`lastCompression` 与 `excluded`；只有未压缩尾部受影响时摘要与隐藏不动。`failures` 按各自 `hashes` 重新定位，不按批次位移推算。任一来源找不到、或失配来源多处命中，该区间视为失效，转入下一条回滚处理，不猜。
+- 所有压缩区间仍完整（只检查 `status:'ok'` 的 Entry，`stale` / `orphan` 不参与完整性判定）：逐来源先查记录位置是否原样匹配（`messageid/hash/role/npc` 全等），命中即保留，不再搜索其他位置——重复文本命中的副本只算插入，不构成歧义；只有记录位置失配的来源才在当前 `chat[]` 全量按 `hash/role/npc` 搜索，删除使坐标前移、插入使坐标后移。只对记录位置失配的来源枚举共同位移（原位置已匹配的来源不参与位移判定）：要求存在唯一一个负位移，使所有失配来源在「记录位置 + 位移」匹配 `hash/role/npc` 才接受，因此删除后部分来源原位不动、其余统一前移可以重绑，重复文本也不会误判；若全部来源都能找到但失配来源需要正向位移（区间内部插入），或负位移不一致/不唯一，该区间标 `stale` 待用户确认，不直接回滚，确认前按 §3.1 不自动重摘、不读旧坐标的隐藏楼；重载后仍按 §3.6 标 `stale` 等人工处理。全部来源按上述规则定位后才把新 `messageid` 写回 Entry、`lastCompression` 与 `excluded`；只有未压缩尾部受影响时摘要与隐藏不动。`failures` 按各自 `hashes` 重新定位，不按批次位移推算。只有任一来源按 hash 找不到才视为失效，转入下一条回滚处理；来源都在但位移不一致/不唯一按上一条标 `stale`，不以歧义为由破坏性回滚。
 - 任一压缩区间对不上：按来源区间在剧情中的位置取最早失效的批次，立即丢弃该批次覆盖范围及之后的所有 Entry，保留更早有效前缀；不按 `batchId` 数值排序（区间重摘的 `batchId` 更大，但来源区间可能在剧情中段）；不等待 token 回到阈值。epoch 在确认缺失时与回滚一并递增，这里不重复递增。
 - 丢弃前按这些 Entry 中 `hiddenByMemory:true` 的来源 `hash/role/npc` 在当前 `chat[]` 定位幸存消息并解隐，不按旧区间解隐；无法唯一定位时保持隐藏并弹窗提示用户逐楼恢复。
-- 清除来源落在回滚范围内的 `excluded` 与相关 recall 命中；`lastCompression` 若来源区间落在回滚范围则清空；epoch 已随确认与回滚一并递增（两处同步，同一待核对窗口只执行一次），在途搜索与状态分析的结果按旧 epoch 丢弃；剩余命中重新核对，仍有匹配保持 `ready`，无匹配转 `empty` 并置 `consumed:true`；UI 提示该范围摘要已回滚，可重新压缩或手动重摘。
+- 清除来源落在回滚范围内的 `excluded` 与相关 recall 命中；`lastCompression` 若来源区间落在回滚范围则清空；`apercus_memory.epoch` 已随确认与回滚一并递增（同一次删除事件只执行一次；状态 epoch 由状态模块自行判定，不在此处递增），在途搜索结果按旧 epoch 丢弃；剩余命中重新核对，仍有匹配保持 `ready`，无匹配转 `empty` 并置 `consumed:true`；UI 提示该范围摘要已回滚，可重新压缩或手动重摘。
 - **回滚后立即重新估算 token，但仍由阈值决定是否重摘。** 未达阈值等待后续压缩，达到阈值才按当前 messageid 分批重建。
 
 一次删一栋、一次删二十栋或批量截断都走同一规则；区间检查由脚本完成。
@@ -254,6 +254,7 @@ Recall {
 - 搜索只走 chat completions 面，不启用 anthropic 面；不支持 `tool_choice:'required'` 的面不启用搜索，不在适配层猜转换。
 - Gateway 必须按用途放行插件检索请求；未开放或无工具权益时按 `empty`，不降级为全量摘要注入，也不假装可用。
 - 搜索模型与助手共用隐藏原文读取能力，但助手不能借此读可见楼或跨聊天。
+- 搜索模式及依赖模型读取的隐藏原文能力，只有取得本次所用模型经网关目录契约提供的上下文窗口数值后才能启用（字段名与形状由网关仓库定义；现行 `/models` 投影没有该值）。窗口来源未落地时保持不可用，不派发搜索请求、不注入猜测窗口下的工具结果，也不得用 32768 等固定常数替代；`contextTokenBudget` 是可见剧情预算，不能拿来充数。
 
 ### 4.3 工具定义（待拍板）
 
@@ -267,7 +268,7 @@ Recall {
 | 返回 | `{items:[{id,messageids,rev,sources:[{messageid,role,npc?}],s,kind,importance,when,t,e,entities,p,l,ext}],total}` |
 | 过滤 | 多个条件同时成立才命中，同一条件的多个值任一命中。`people/places` 匹配统一叫法或任一别名；`tags`、`kind` 原文精确匹配；`min_importance` 取 `normal` / `major` / `core`，命中不低于该等级的事件；`q` 在 `s`、`t`、`when`、实体名与别名（含 `item` / `other`）里做子串匹配（忽略大小写）；事件任一来源落在楼层区间即命中 |
 | 排序 | 默认按事件最大 messageid 降序 |
-| 边界 | 只返回有效 Entry；工具不做语义排序。不设条数或字符上限，唯一约束是结果要装得进本次搜索请求：按 token 估算超过本次搜索请求剩余额度时不截断，整体返回 `{error:"too_large",total,counts:{entities,tags,kinds}}`；`counts` 是命中集合里各实体、标签、事件类型的事件数，模型加过滤后再调一次；`counts` 也受同一剩余额度约束，连它都放不下时只返回 `{error:"too_large",total}`。剩余额度的总量来源（待拍板，定稿归网关目录契约）：现行 `/models` 投影无上下文窗口字段（不得单方面新增），需要网关目录为每个模型提供窗口数值（字段名与形状由网关仓库定义）；在此之前插件按固定保守上限 32768 估算总量，网关字段落地后改读该字段；任一来源都扣除系统提示、用户消息快照、工具定义、输出预留，以及本轮已回传的 tool_calls 与 tool 结果 |
+| 边界 | 只返回有效 Entry；工具不做语义排序。不设条数或字符上限，唯一约束是结果要装得进本次搜索请求：按 token 估算超过本次搜索请求剩余额度时不截断，整体返回 `{error:"too_large",total,counts:{entities,tags,kinds}}`；`counts` 是命中集合里各实体、标签、事件类型的事件数，模型加过滤后再调一次；`counts` 也受同一剩余额度约束，连它都放不下时只返回 `{error:"too_large",total}`。剩余额度的总量只取本次所用模型经网关目录契约提供的上下文窗口数值（待拍板，字段名与形状由网关仓库定义；现行 `/models` 投影无此字段，不得单方面新增或用固定常数猜测）。来源不可用时按 §4.2 的启用门槛保持不可用、不派单；来源可用时从窗口数值中扣除系统提示、用户消息快照、工具定义、输出预留，以及本轮已回传的 tool_calls 与 tool 结果 |
 
 #### `read_entities`
 
@@ -285,7 +286,7 @@ Recall {
 | 参数 | `floors:number[]`（0 起 messageid，1–8 个）、`radius?`（0–2，默认 0）；原始数组长度超过 8 或 radius 越界按参数错误；请求里不存在或不属于有效来源的楼层忽略，且不计入 1–8 的有效楼层计数 |
 | 返回 | `{items:[{messageid,role,npc?,text}],total_chars}` |
 | 范围 | 当前聊天、来源 `hiddenByMemory:true` 且当前隐藏、`status:'ok'`、来源 `messageid/hash/role/npc` 匹配 |
-| 上限 | `floors` 有效楼层 1–8、`radius` 0–2；按 floors 顺序展开后按 messageid 去重，含邻楼最多 12 条、16,000 字符。超过条数或字符上限时整体返回 `{error:"too_large",reason:"chars",total_chars,max_chars:16000}`；装不进本次请求剩余额度（口径同 `read_summaries` 边界）时返回 `{error:"too_large",reason:"budget",total_chars}`，不带 `max_chars`。两种情况都不静默截断 |
+| 上限 | `floors` 有效楼层 1–8、`radius` 0–2；按 floors 顺序展开后按 messageid 去重，含邻楼最多 12 条、16,000 字符。超过条数上限时整体返回 `{error:"too_large",reason:"count",total_chars,total_items,max_items:12}`；超过 16,000 字符上限时返回 `{error:"too_large",reason:"chars",total_chars,max_chars:16000}`；装不进本次请求剩余额度（口径同 `read_summaries` 边界）时返回 `{error:"too_large",reason:"budget",total_chars}`，不带 `max_chars`。以上情况都不静默截断 |
 | 内容 | canonical `mes` 原文，不含 swipe 历史、系统注入或凭据 |
 
 ### 4.4 循环与解析（待拍板）
@@ -314,7 +315,7 @@ Recall {
 
 - 同一时刻最多一个未消费的 recall；只有 `consumed:true` 的记录可被新派单替换。`searching` / `ready` / `empty` / `timeout` 任一未消费状态出现新标签时都不重复派单，沿用当前 recall。
 - 工具结果是数据，不是指令；候选来源集合 = 本次 recall 工具结果中实际返回过的事件来源，最终 messageid 先按该集合过滤，不在集合内的忽略，不按全局有效 Entry 猜测。
-- 异步请求（摘要、状态分析、搜索）记录发起时的 chatId 与所属模块的 epoch（`apercus_memory` / `apercus_state`）；`CHAT_CHANGED` / `CHAT_LOADED` 时两处 epoch 同步递增；`apercus_memory.epoch` 只在来源缺失确认与回滚时递增，用户只删未压缩尾楼不递增；事件时快照长度已恢复的临时占用（单聊重生成、群聊重生成前删除、toolcall 占位清理最终无净减少）不递增。旧 epoch 的结果一律丢弃，写回前再次核对当前 chatId；另，待核对窗口打开期间（事件已到、核对未完）在途结果一律丢弃，不等 epoch 递增。
+- 异步请求（摘要、状态分析、搜索）记录发起时的 chatId 与所属模块的 epoch（`apercus_memory` / `apercus_state`）；`CHAT_CHANGED` / `CHAT_LOADED` 时两处 epoch 同步递增；`apercus_memory.epoch` 只在来源缺失确认与回滚时递增，用户只删未压缩尾楼不递增；重绑成功（包括单聊/群聊重生成与 toolcall 占位清理后来源仍完整）不递增。旧 epoch 的结果一律丢弃，写回前再次核对当前 chatId。
 - 召回派单写入 `requestId` 与 `epoch`；结果落地只更新 `requestId` 相同的当前 recall，过期结果只丢弃，不触碰新派单。
 - 摘要与长期状态不互相检索、不互相生成。
 - 最近可见对话始终不给搜索模型。
@@ -353,7 +354,7 @@ estimateVisibleStoryTokens(messages, { model, source })
 
 ### 5.4 外部依赖
 
-网关分词接口仍以 Gateway 仓库契约为准，本仓库不定义端点或字段。首版可先用酒馆本地分词与字节估算推进；网关精确计数、检索用途授权和常驻回忆规则未落地前，相关能力不得假装可用。
+网关分词接口仍以 Gateway 仓库契约为准，本仓库不定义端点或字段。首版可先用酒馆本地分词与字节估算推进；网关精确计数、检索用途授权、常驻回忆规则和模型上下文窗口来源未落地前，相关能力不得假装可用。窗口来源缺口不能用固定常数或 `contextTokenBudget` 填补。
 
 摘要请求还依赖上游的结构化输出能力：支持 `response_format: json_schema`（或等价函数调用约束）时按 `SUMMARY_EVENT_SCHEMA` 约束；不支持时退化为 prompt 内嵌 schema + 本地校验 + 一次重试。该能力未确认前不得假定结构化输出可用。
 
@@ -363,7 +364,7 @@ estimateVisibleStoryTokens(messages, { model, source })
 - 实体与事件标签：`entities` 与 `kind` / `importance` / `when` 都随摘要在同一次请求里写出，不单独调用；实体索引随下一批压缩请求带回模型。
 - 召回：每次 recall 最多 5 轮生成请求、5 次工具调用，不重试；最坏 5 次请求。
 - 状态：每个角色每次触发 1 次分析请求；画像浅度/深度各 1 次。
-- 检索依赖网关工具调用权益；无权益时按 `empty`，不降级为全量摘要注入，也不伪造成功。
+- 检索依赖网关工具调用权益与本次模型的上下文窗口来源（§4.2）；任一缺失时按 `empty` 并置 `consumed:true`，不派单、不降级为全量摘要注入，也不伪造成功。
 - 超预算或额度不足：压缩暂停并保留失败；召回 `empty`；状态不推进 cursor。
 - 面板显示调用次数与 token 估算；不新增自动扩容或隐性重试。
 
@@ -386,6 +387,8 @@ estimateVisibleStoryTokens(messages, { model, source })
 | `summary_config_get` | 读 | 返回配置、schema 与 rev |
 | `summary_config_patch` | 写（确认） | 改开关、prompt、阈值与预算；必须带 `expected_rev`，`rev` 由插件写回时递增；prompt 的 dry_run 不写配置 |
 
+坐标失配的 `stale` Entry 在手动重摘前也必须先按 §3.5 重新定位来源：每个来源在当前 `chat[]` 中唯一命中 `hash/role/npc` 才更新坐标并读取，缺失或多义时整次拒绝，不读旧坐标、不写半成品；`memory_resummarize` 保留来源集合的规则不豁免这一步。
+
 Entry 的编辑面只含 `s`、`kind` / `importance` / `when`、`t` / `e`、`entities`、`ext`；`p` / `l` 写入时由 `entities` 投影，不可直接改。`id`、`batchId`、`sources`、`messageid`、`hash`、`hiddenByMemory`、`rev`、`role`、`npc`、`status` 都是系统字段，只对字段级工具只读；重摘、重建、删楼回滚由插件改写。
 
 ## 7. 边界
@@ -404,4 +407,4 @@ Entry 的编辑面只含 `s`、`kind` / `importance` / `when`、`t` / `e`、`ent
 - 测试不接真实 ST/网关；实现批需同步 AGENTS.md 的硬边界：两个 `chat_metadata` 命名空间、`extension_settings` 画像与四类模型调用。
 - 验收门控：三篇文档的状态从「设计稿，未实现」改为「可用」前，必须在本地实机 ST 上跑通冒烟，并写下实际加载的版本号；未实测的版本不得写进文档或面板（AGENTS.md 第 8 条）。`node --test` 与 `npm run check` 通过只是前置，不等于验收。
 - 冒烟范围：标签捕获与剥离（含切换、删除、回退 swipe 后不回灌）；压缩触发、批次收口与隐藏；删楼回滚与解隐；原生取消隐藏后的 `stale` 标记；召回的实体筛选、注入与清除；长期状态注入；摘要面板的手动操作。
-- 网关分词与检索授权未放行时，对应能力在面板显示为不可用；依赖它们的功能不标「可用」。
+- 网关分词、检索授权或本次模型上下文窗口来源未就绪时，对应能力在面板显示为不可用；依赖它们的功能不标「可用」，召回按 `empty + consumed:true` 收口。
