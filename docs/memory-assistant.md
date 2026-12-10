@@ -30,7 +30,7 @@
 | 契约 | 归属 |
 |---|---|
 | 记忆存储、Entry、`SUMMARY_CONFIG_SCHEMA` | `memory-retrieval.md` §2 |
-| `read_summaries` / `read_hidden_floors` | `memory-retrieval.md` §4 |
+| `read_summaries` / `read_entities` / `read_hidden_floors` | `memory-retrieval.md` §4 |
 | 状态存储、StateBlock、`STATE_CONFIG_SCHEMA` | `long-term-state.md` §2 |
 | `PROFILE_SCHEMA` | `long-term-state.md` §6 |
 
@@ -49,6 +49,7 @@
 | `profile_get` / `profile_patch` / `profile_resume_auto` / `profile_reset` | 读 / 写 | 长期状态 |
 | `chat_context` | 读 | 助手 |
 | `read_hidden_floors` | 读 | 记忆检索 |
+| `read_entities` | 读 | 记忆检索 |
 | `plugin_config` | 读写 | 助手 |
 | `docs_search` | 读 | 助手 |
 
@@ -99,7 +100,7 @@
 | 操作 | 权限 |
 |---|---|
 | 读摘要、状态、画像、配置、隐藏原文 | 允许 |
-| 改 `s/t/p/l/e`、`ext`、状态核心字段、commit/rule 条目 | 允许，带修订号 |
+| 改 `s/t/e`、`entities`、`ext`、状态核心字段、commit/rule 条目 | 允许，带修订号 |
 | 增删核心 schema、内部 id、sources/messageid/hash/rev/role/npc/status | 禁止 |
 | 删除摘要、恢复墓碑、重摘、重建 | 确认后允许 |
 | 触达凭据、Authorization、浏览器 storage | 禁止 |
@@ -139,7 +140,7 @@
 ## 7. 与摘要配置的关系
 
 - prompt 只影响之后生成的摘要，已有 entries 不会自动变化。
-- prompt 必须保留 JSON 数组与 `messageids/s/t/p/l/e` 约束，否则校验必然失败。
+- prompt 必须保留 JSON 数组与 `messageids/s/t/e/entities` 约束，否则校验必然失败。
 - 阈值与预算修改在下一次配置检查时生效，不主动重摘。
 - `dry_run` 只生成预览，不写配置、不写 entries、不隐藏楼。
 

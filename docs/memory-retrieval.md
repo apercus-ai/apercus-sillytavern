@@ -59,9 +59,15 @@ Entry {
   rev: number,
   s: string,                  // 一句话事件摘要
   t: string[],                // 关键词
-  p: string[],                // 人物
-  l: string[],                // 地点
   e: string[],                // 事件要素
+  entities: [{
+    name: string,              // 统一叫法
+    type: 'person' | 'place' | 'item' | 'org' | 'other',
+    aliases?: string[],        // 别名、昵称、头衔、译名
+    note?: string              // 一句话说明，只写原文出现过的
+  }],
+  p: string[],                // 人物，由 entities 中 type:person 的 name 投影
+  l: string[],                // 地点，由 entities 中 type:place 的 name 投影
   ext?: Record<string, string | string[] | number | boolean>,
   status: 'ok' | 'stale' | 'orphan'
 }
@@ -78,6 +84,8 @@ Recall {
 - `failures` 最多 10 条，`kind` 为 `request_failed` / `invalid_output` / `source_changed`，不存上游原始错误正文。
 - 每个批次的区间与其末端 `messageid/hash` 由该批 Entry 来源推导；`lastCompression` 缓存最近一批，供删楼事件快速核对。
 - 删楼提示只走 UI，不额外持久化；存储中不保存被删正文。
+- `entities` 是每条事件各自写出的实体；`p` / `l` 不是模型输出的独立字段，写入时由它投影得到，读取与过滤仍用 `p` / `l`。
+- 实体索引不单独存储，读取时由有效 Entry 的 `entities` 折叠：同名合并，别名归到统一叫法下，记类型、别名、首次与末次 `messageid`、出现的事件数。Entry 被回滚、删除或标 `stale/orphan` 后索引随之变化，不需要单独回滚。
 
 ### 2.3 摘要配置（`SUMMARY_CONFIG_SCHEMA`）
 
@@ -132,9 +140,10 @@ Recall {
   "messageids": [43, 44, 45],
   "s": "一句话事件摘要",
   "t": ["关键词"],
-  "p": ["人物"],
-  "l": ["地点"],
-  "e": ["事件要素"]
+  "e": ["事件要素"],
+  "entities": [
+    {"name": "Seraphina", "type": "person", "aliases": ["塞拉菲娜"], "note": "铁匠铺老板"}
+  ]
 }
 ```
 
@@ -142,15 +151,16 @@ Recall {
 
 - 按事件切分，不机械逐楼摘要；一个事件可跨楼。
 - 所有输入 `messageid` 必须且只能出现在一个事件里，不重不漏。
-- `s` 不超过 200 字；`t/p/l` 各最多 8 项、每项 32 字；`e` 最多 4 项、每项 80 字。
+- `s` 不超过 200 字；`t` 最多 8 项、每项 32 字；`e` 最多 4 项、每项 80 字；`entities` 每事件最多 8 个，`name` 不超过 32 字，`aliases` 最多 4 个、每个不超过 32 字，`note` 不超过 40 字。
 - 只记录实际出现的内容，不推断、不补背景。
+- 请求带上当前实体索引的名称与别名，按最近出现排序并计入 `batchMaxTokens`；已有实体沿用统一叫法，确实新出现的才新建。
 - 承诺/约定作为已发生事件可以记，但不单独维护长期字段；长期状态由 `long-term-state.md` 负责。
 - 每次生成把当前画像 `text` 作为独立偏好基线发给摘要 LLM，不与剧情消息混合，不作为剧情事实。
 
 ### 3.3 写回与隐藏
 
 - 写回前按本批请求快照逐来源核对消息对象仍在原 `messageid`；任何来源变化，整个事件丢弃，不写半成品、不隐藏。这份快照只用于防止生成期间的错位写回，不用于删楼检测。
-- 写回补齐 `sources`、`id`、`batchId`、`rev:1`、`status:'ok'`。
+- 写回补齐 `sources`、`id`、`batchId`、`rev:1`、`status:'ok'`，并由 `entities` 投影 `p` / `l`；手动编辑与重摘走同一规则。
 - 单事件重摘保留原 `id/batchId` 并递增 rev；区间重摘取原最小 `batchId`，可按新事件重建 id；只有新增压缩批次才分配更大的 `batchId`。整段重建按当前剧情顺序重新编号。
 - 成功后只隐藏被事件覆盖的楼，将来源 `hiddenByMemory` 置为 true；连续来源区间合并后调用 `hideChatMessageRange`，不跨过未摘要系统楼或空洞。
 - 全部来源隐藏成功后才更新 `lastCompression`；隐藏失败显示「重试隐藏」，不重复调用摘要模型。
@@ -220,13 +230,24 @@ Recall {
 
 #### `read_summaries`
 
+不分页，一次返回全部命中事件；过滤条件全部可选，由模型自选组合。
+
 | 项 | 值 |
 |---|---|
-| 参数 | `offset?`、`limit?`（默认 30）、`order?`（desc/asc）、`role?`、`tags?`、`people?`、`places?`、`messageid_from?`、`messageid_to?` |
-| 返回 | `{items:[{id,messageids,rev,sources:[{messageid,role,npc?}],s,t,p,l,e,ext}],next_offset,has_more,total}` |
-| 过滤 | 原文精确匹配；多个值任一命中；事件任一来源落在楼层区间即命中 |
+| 参数 | `people?`、`places?`、`tags?`、`role?`、`q?`、`messageid_from?`、`messageid_to?`、`order?`（desc/asc） |
+| 返回 | `{items:[{id,messageids,rev,sources:[{messageid,role,npc?}],s,t,p,l,e,ext}],total}` |
+| 过滤 | 多个条件同时成立才命中，同一条件的多个值任一命中。`people/places` 匹配统一叫法或任一别名；`tags` 原文精确匹配；`q` 在 `s`、`t`、实体名与别名里做子串匹配（忽略大小写）；事件任一来源落在楼层区间即命中 |
 | 排序 | 默认按事件最大 messageid 降序 |
-| 边界 | 只返回有效 Entry；工具不做语义排序。单页超过 16,000 字符返回 `{error:"too_large",total_chars,max_chars:16000}`，模型需缩小 limit 或追加筛选 |
+| 边界 | 只返回有效 Entry；工具不做语义排序。不设条数或字符上限，唯一约束是结果要装得进本次搜索请求：按 token 估算超过当前连接上下文窗口的剩余额度（扣除系统提示、用户原话、工具定义与输出预留）时不截断，整体返回 `{error:"too_large",total,counts:{entities,tags}}`；`counts` 是命中集合里各实体、标签的事件数，模型加过滤后再调一次 |
+
+#### `read_entities`
+
+| 项 | 值 |
+|---|---|
+| 参数 | `type?`、`q?`，全部可选 |
+| 返回 | `{items:[{name,type,aliases,note,from,to,count}]}`，一次返回全部有效实体 |
+| 用途 | 给搜索模型统一叫法与别名：先把用户原话里的人名、地名对上，再用它们过滤 `read_summaries` |
+| 边界 | 只来自有效 Entry，不单独存储；不做语义排序 |
 
 #### `read_hidden_floors`
 
@@ -240,9 +261,9 @@ Recall {
 
 ### 4.4 循环与解析
 
-1. 首轮 `tool_choice:'required'`，模型先读一页摘要。
+1. 首轮 `tool_choice:'required'`，模型自己选：直接读摘要，或先读实体索引。
 2. 插件执行工具并回传结果；后续 `tool_choice:'auto'`。
-3. 模型可翻页、筛选，或在摘要不足时读少量隐藏原文。
+3. 模型可按实体、标签、楼层区间筛选，或在摘要不足时读少量隐藏原文。
 4. 最终只接受 `{"messageids":[...]}`。
 5. 每个 messageid 映射回候选事件，并补齐该事件全部来源；无效编号忽略。
 6. 按事件去重，保留模型首次提及顺序，最多 3 个事件。
@@ -306,6 +327,7 @@ estimateVisibleStoryTokens(messages, { model, source })
 ### 5.5 调用与成本边界
 
 - 压缩：每批 1 次摘要请求；失败自动重试 1 次，单批最多 2 次。每轮最多 5 批，即每轮最多 10 次请求；到上限仍高于阈值时暂停，下一次触发继续。批次数由 token 预算决定，不设固定楼数。
+- 实体：随摘要在同一次请求里写出，不单独调用；索引随下一批压缩请求带回模型。
 - 召回：每次 recall 最多 5 轮生成请求、5 次工具调用，不重试；最坏 5 次请求。
 - 状态：每个角色每次触发 1 次分析请求；画像浅度/深度各 1 次。
 - 检索依赖网关工具调用权益；无权益时按 `empty`，不降级为全量摘要注入，也不伪造成功。
@@ -319,9 +341,10 @@ estimateVisibleStoryTokens(messages, { model, source })
 | 工具 | 类型 | 说明 |
 |---|---|---|
 | `memory_list` | 读 | 列出事件、墓碑与未解决失败 |
-| `memory_search` | 读 | 复用结构化过滤与分页，但包含 `stale` / `orphan` 并返回 `status`，供助手检查失效摘要 |
+| `memory_search` | 读 | 复用结构化过滤，但包含 `stale` / `orphan` 并返回 `status`，供助手检查失效摘要 |
 | `memory_get` | 读 | 返回完整 Entry 与 Entry 结构定义 |
-| `memory_patch` | 写 | 改 `s/t/p/l/e/ext`，必须带 `expected_rev`，系统字段只读 |
+| `read_entities` | 读 | 实体索引，与搜索模型共用同一读取 |
+| `memory_patch` | 写 | 改 `s/t/e/ext/entities`，必须带 `expected_rev`，系统字段只读 |
 | `memory_delete` | 写（确认） | 删除整个事件，取消插件自动隐藏并写来源墓碑；撤销逐来源校验 |
 | `memory_restore` | 写（确认） | 精确移除墓碑，不立即调模型 |
 | `memory_resummarize` | 写（批量确认） | 单事件保留来源集合；区间重摘可重新按事件切分；带 `snapshot_token` |
@@ -329,7 +352,7 @@ estimateVisibleStoryTokens(messages, { model, source })
 | `summary_config_get` | 读 | 返回配置、schema 与 rev |
 | `summary_config_patch` | 写 | 改开关、prompt、阈值与预算；prompt 的 dry_run 不写配置 |
 
-Entry 的编辑面只含 `s/t/p/l/e/ext`；`id`、`batchId`、`sources`、`messageid`、`hash`、`hiddenByMemory`、`rev`、`role`、`npc`、`status` 都是系统字段。
+Entry 的编辑面只含 `s/t/e/ext/entities`；`p` / `l` 写入时由 `entities` 投影，不可直接改。`id`、`batchId`、`sources`、`messageid`、`hash`、`hiddenByMemory`、`rev`、`role`、`npc`、`status` 都是系统字段。
 
 ## 7. 边界
 
@@ -346,5 +369,5 @@ Entry 的编辑面只含 `s/t/p/l/e/ext`；`id`、`batchId`、`sources`、`messa
 - 纯函数、validator 与状态机用 `node --test` + fixture 验证；新增 `ui/token/`、`ui/memory/` 时同步扩展 `npm run check`。
 - 测试不接真实 ST/网关；实现批需同步 AGENTS.md 的硬边界：两个 `chat_metadata` 命名空间、`extension_settings` 画像与四类模型调用。
 - 验收门控：三篇文档的状态从「设计稿，未实现」改为「可用」前，必须在本地实机 ST 上跑通冒烟，并写下实际加载的版本号；未实测的版本不得写进文档或面板（AGENTS.md 第 8 条）。`node --test` 与 `npm run check` 通过只是前置，不等于验收。
-- 冒烟范围：标签捕获与剥离（含切换、删除、回退 swipe 后不回灌）；压缩触发、批次收口与隐藏；删楼回滚与解隐；原生取消隐藏后的 `stale` 标记；召回注入与清除；长期状态注入；摘要面板的手动操作。
+- 冒烟范围：标签捕获与剥离（含切换、删除、回退 swipe 后不回灌）；压缩触发、批次收口与隐藏；删楼回滚与解隐；原生取消隐藏后的 `stale` 标记；召回的实体筛选、注入与清除；长期状态注入；摘要面板的手动操作。
 - 网关分词与检索授权未放行时，对应能力在面板显示为不可用；依赖它们的功能不标「可用」。
