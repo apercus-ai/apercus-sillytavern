@@ -283,8 +283,8 @@ memory-1 到 memory-4 摘自 #4 引入的三篇设计稿（`docs/memory-retrieva
 | 工具 | 类型 | 参数 | 返回 |
 |---|---|---|---|
 | `read_summaries` | 读 | 全部可选、模型自选：`people?`、`places?`、`tags?`、`kind?`、`min_importance?`、`role?`、`q?`、`messageid_from?`、`messageid_to?`、`order?` | `{items:[{id,messageids,rev,sources:[{messageid,role,npc?}],s,kind,importance,when,t,e,entities,p,l,ext}],total}`；不分页，一次返回全部命中；装不进本次搜索请求的上下文时 `{error:"too_large", total, counts:{entities,tags,kinds}}` |
-| `read_entities` | 读 | 全部可选：`type?`、`q?` | `{items:[{name,type,aliases,note,from,to,count}]}`；一次返回全部有效实体 |
-| `read_hidden_floors` | 读 | `floors:number[]`（1–8）、`radius?`（0–2，默认 0） | `{items:[{messageid,role,npc?,text}],total_chars}`；超限 `{error:"too_large", total_chars, max_chars:16000}` |
+| `read_entities` | 读 | 全部可选：`type?`、`q?` | `{items:[{name,type,aliases,note,from,to,count}]}`；一次返回全部有效实体；装不进本次请求上下文时 `{error:"too_large",total}` |
+| `read_hidden_floors` | 读 | `floors:number[]`（0 起 messageid，1–8）、`radius?`（0–2，默认 0） | `{items:[{messageid,role,npc?,text}],total_chars}`；超限 `{error:"too_large", total_chars, max_chars:16000}` |
 
 三个工具只基于有效 Entry：`status:'ok'`、所有来源 `hiddenByMemory:true`、当前隐藏且 `messageid/hash/role/npc` 匹配。工具不做语义排序。
 
@@ -300,15 +300,15 @@ memory-1 到 memory-4 摘自 #4 引入的三篇设计稿（`docs/memory-retrieva
 | `memory_patch` | 写（确认） | 改 `s`、`kind` / `importance` / `when`、`t` / `e`、`entities`、`ext`，带 `expected_rev`；系统字段只读，`p/l` 由 `entities` 投影 |
 | `memory_delete` / `memory_restore` | 写（二次确认） | 删除事件并写来源墓碑 / 精确移除墓碑 |
 | `memory_resummarize` | 写（二次确认） | 单事件或区间重摘；批量先 `dry_run` 返回 `snapshot_token` |
-| `memory_rebuild_all` | 写（二次确认） | `dry_run` 预览后重建有效条目 |
+| `memory_rebuild_all` | 写（二次确认） | `dry_run` 预览后重建有效条目，带 `snapshot_token` |
 | `summary_config_get` | 读 | 返回配置、schema 与 rev |
-| `summary_config_patch` | 写（确认） | 改开关、prompt、阈值与预算；prompt 的 dry_run 不写配置 |
+| `summary_config_patch` | 写（确认） | 改开关、prompt、阈值与预算；带 `expected_rev`；prompt 的 dry_run 不写配置 |
 | `state_get` / `state_validate` | 读 | 状态与渲染文本 / 只校验不写 |
 | `state_patch` | 写（确认） | 按 schema 改核心字段、commit/rule 条目与 ext，带 `expected_rev` |
 | `state_analyze` | 写（确认） | 触发一次分析，只改核心字段 |
 | `profile_get` | 读 | 画像全文、条目、locked 与 `PROFILE_SCHEMA` |
 | `profile_patch` | 写（确认） | 改 `text`/`guidance`/条目，带 `expected_updatedAt`；直接改 `text` 同时写 `guidance` 并锁定 |
-| `profile_resume_auto` / `profile_reset` | 写（确认） | 恢复自动维护 / 重置画像 |
+| `profile_resume_auto` / `profile_reset` | 写（确认） | 恢复自动维护 / 重置画像；带 `expected_updatedAt` |
 | `chat_context` / `read_entities` / `read_hidden_floors` / `docs_search` | 读 | 助手上下文、实体索引、隐藏原文、文档检索 |
 | `plugin_config` | 读 / 写（确认） | 只接受 `STATE_CONFIG_SCHEMA` 属性名；写入带 `expected_rev`；摘要配置走 `summary_config_*` |
 
@@ -319,7 +319,7 @@ memory-1 到 memory-4 摘自 #4 引入的三篇设计稿（`docs/memory-retrieva
 | 数据 | 说明 |
 |---|---|
 | `chat_metadata.apercus_state` | `schema`、`blocks`、`cursors`、`scheduler`、`recentDiffs`、`previous`、`history`、`config` |
-| `StateBlock` | `rev/why/whyFrom/rel/commit/rule/facts/arc/ext` |
+| `StateBlock` | `rev/why/whyFrom/rel/commit/rule/arc/ext` |
 | `StateConfig` | `rev/enabled/everyNReplies/maxCommit/maxRule/maxInjectChars/analysisWindow` |
 | `extension_settings.apercus_state_profile` | `schema/text/guidance/entries/locked/shallowCount/updatedAt` |
 
@@ -327,5 +327,5 @@ memory-1 到 memory-4 摘自 #4 引入的三篇设计稿（`docs/memory-retrieva
 
 ## plugin-5. 变更纪律
 
-- 新增或修改插件路由、字段、错误码：契约变更走独立 docs PR，先改本文并在 `api-changelog.md` 登记，合入后再改实现与测试。
+- 新增或修改插件路由、字段、错误码，或限流、同源、写副作用等行为语义：契约变更走独立 docs PR，先改本文并在 `api-changelog.md` 登记，合入后再改实现与测试。
 - 记忆接口未实现前不得暴露为 HTTP 路由；网关侧字段、错误码与权限以 Gateway 仓库为准，本仓库不新增、不重新定义。
