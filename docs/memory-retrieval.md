@@ -166,6 +166,7 @@ Recall {
 - 按事件切分，不机械逐楼摘要；一个事件可跨楼。
 - 所有输入 `messageid` 必须且只能出现在一个事件里，不重不漏。
 - 顶层是 JSON 数组，元素是事件对象；不允许多层嵌套。
+- 上游支持 `response_format: json_schema`（或等价的函数调用约束）时，把事件与实体的 schema 一并下发；不支持时在 prompt 内嵌同一份 schema，靠本地校验与一次重试兜底。
 - `s` 不超过 200 字；`t` 最多 8 项、每项 32 字；`e` 最多 4 项、每项 80 字；`entities` 每事件最多 8 个，`name` 不超过 32 字，`aliases` 最多 4 个、每个不超过 32 字，`note` 不超过 40 字。
 - `kind` 五选一：`state_change` 状态变化、`promise` 约定承诺、`reveal` 信息揭示、`habit` 偏好习惯、`experience` 具体经历；归不进前四类的记 `experience`。
 - `importance` 三选一：`core` 核心、`major` 重要、`normal` 一般。
