@@ -27,7 +27,7 @@ chat_metadata.apercus_state = {
 }
 ```
 
-- 键是角色头像文件名；`CHARACTER_RENAMED` 触发时同步迁移当前聊天的 `blocks`、`cursors`、`previous` 及历史记录中的角色键。
+- 键是角色头像文件名；`CHARACTER_RENAMED` 触发时同步迁移当前聊天的 `blocks`、`cursors`、`previous`、`recentDiffs` 及历史记录中的角色键。
 - 其它已关闭的聊天不在改名那一刻迁移：打开聊天时按可见消息的 `original_avatar` 归一旧键，找不到对应角色的旧键提示用户迁移或丢弃（口径待拍板）。
 - `recentDiffs` 最多 3 条，只存手动「应用」时的状态字段改前/改后值。
 - `history` 最多 20 条，只记状态变化元数据：`kind` 是写入来源（`apply` / `assistant` / `analyze`），`from` / `to` 是写前 / 写后的 `rev`；纯「保存」不写这两类记录。
@@ -125,7 +125,7 @@ chat_metadata.apercus_state = {
 - `whyFrom` 是引起这次核心变化的来源楼层，最多 2 个，与 `since` 同为 1 起序号；只用于面板按楼层反查摘要事件（减 1 得到 messageid），不参与注入过滤，分析请求也不读摘要。
 - `arc.stage` 是角色当前所处的阶段；`arc.moments` 是把角色推到这个阶段的关键时刻，按时间先后排列，每条一句话，写“发生了什么 → 改变了什么”。
 - 无核心变化时保留旧 block、旧 why 和旧 rev，只推进 cursor。
-- `since` 与 `whyFrom` 使用 1 起消息序号，即 `messageid + 1`；摘要工具使用 0 起 messageid，不能混用。
+- `since` 与 `whyFrom` 使用 1 起消息序号，即 `messageid + 1`；摘要工具使用 0 起 messageid，不能混用。分析模型输出 0 起 messageid，插件写回时对所有 `since` / `whyFrom` 统一 +1。
 - `rev` 由插件写回时递增；分析模型输出 schema 为 §2.2 去掉 `rev` 与 `ext`。
 - 助手可按 schema 修改核心字段的值，增删 `commit` / `rule` 条目、`arc.moments` 与 `ext` 字段；不能增删核心字段本身。
 
@@ -162,7 +162,7 @@ chat_metadata.apercus_state = {
 
 ### 3.2 注入
 
-每个在场角色一条扩展注入，key 为 `apercus_state_<avatar>`，`filter` 返回该角色当前是否在场。角色离开场景时不注入，重新出现时自动恢复。
+每个在场角色一条扩展注入，key 为 `apercus_state_<avatar>`，位置 `IN_CHAT`、role `system`、depth 4（取值待拍板），排在 recall 块之后；`filter` 返回该角色当前是否在场。角色离开场景时不注入，重新出现时自动恢复。
 
 渲染顺序：
 
@@ -176,19 +176,22 @@ chat_metadata.apercus_state = {
 过滤规则：
 
 - `since` 只记录状态建立时的来源楼层，不用于注入过滤；避免删楼后旧坐标误过滤。在场角色的状态块按预算完整注入，面板仍显示全部来源。
-- 单角色块受 `maxInjectChars` 限制；超限按上述顺序保留，`ext` 最先省略，不注入半条约定或规则。
+- 单角色块受 `maxInjectChars` 限制；超限按上述顺序保留，`ext` 最先省略，仍超时再按 `arc.moments`、`commit`、`rule` 从最早整条删除；`why`、`rel` 与在场判定不省略，不注入半条约定或规则。
 - 状态块内容必须对用户完全可见可改，不得注入未展示内容。
 
 ## 4. 分析流程（待拍板）
 
 - 每个角色独立维护 cursor 与 busy 状态。
 - 触发方式：定期、手动；摘要 pipeline 不等待状态分析，互不失败传播。
-- 输入：该角色当前 block（不含 `ext`），加 cursor 之后最早的 `analysisWindow` 条消息，按 `chat[]` 原始楼层计算，包含被记忆隐藏的楼；用户与角色消息都算，每条最多 800 字，每条带 `messageid`。
+- 输入：该角色当前 block（不含 `ext`），加从 cursor 起（含 cursor）最早的 `analysisWindow` 条消息，按 `chat[]` 原始楼层计算，包含被记忆隐藏的楼；用户与角色消息都算，每条最多 800 字，每条带 `messageid`。首次分析以空 baseline 为输入，模型输出完整核心字段，新 block 写回时 rev=1。
 - 输出：核心字段覆盖式更新；`ext` 不被自动分析覆盖。`arc.moments` 由模型带着旧节点一起输出，超过 5 条时插件保留最近的 5 条。
 - 成功后有核心变化写回新 block、递增 rev、生成 `why` 与 `whyFrom`；无变化也推进 cursor。`since` 与 `whyFrom` 记录建立时的楼层，不因后续删楼重写；面板反查不到对应摘要事件时不显示起因。
+- cursor 是下一条待分析消息下标；推进时取最后一条已分析 messageid + 1（0 起）。
+- 分析开始时记录 base rev；写回前在锁内复核 rev 未变，变了就丢弃本次结果、不覆盖；「用户正在编辑」指面板存在未保存修改，编辑期间不自动写回。
 - 失败不推进 cursor，下次重试；用户正在编辑时不自动覆盖。
 - 监听到 `MESSAGE_DELETED` 时，用 `scheduler.chatLength` 与当前 `chat.length` 的差值得到删除数量，各角色 cursor 回退该数量，最低到 0；0 表示从首楼开始，不表示首楼已分析。允许重复分析，但不跳过删楼前尚未处理的消息。随后更新 `chatLength`；删楼后楼层会重排，各 block 的 `whyFrom` 一并清空，避免指到别的事件；重载后无法确定删除数量时将 cursor 归 0。
 - `scheduler` 记录回复数、上次定期触发位置与当前 `chatLength`；聊天加载、初始化、回复结束和删楼后都更新，避免重复分析并支持删楼游标回退。
+- `replyCount` 在每次回复结束后 +1；`replyCount - lastPeriodic >= everyNReplies` 时，为所有已有 block 的角色各触发一次分析，触发后 `lastPeriodic = replyCount`；失败不更新 `lastPeriodic`，也不推进 cursor。
 
 ## 5. 校验与手动编辑
 
@@ -267,7 +270,7 @@ extension_settings.apercus_state_profile = {
 
 - 输入：本次表单与 previous 的字段级 diff，不带整块、不带剧情。
 - 输出：最多 2 条 preference、1 条 mistake，每条不超过 80 字。
-- 合并进 entries 并重新渲染 text。
+- 合并进 entries 并重新渲染 text。浅度失败不递增 shallowCount，下一次「应用」重试；深度失败后在下一次「应用」或手动触发时重试。
 
 **深度**：累计 3 次浅度或用户手动触发。
 
@@ -281,7 +284,7 @@ extension_settings.apercus_state_profile = {
 - 用户或助手直接修改 `text` 时，同时写 `guidance` 并置 `locked:true`，停止自动维护。
 - 锁定后以 `text` 为准，entries 只作历史线索；助手要改 entries 必须先恢复自动维护。
 - 未锁定时，助手改 entry 后按 `guidance + entries` 重新渲染 text。
-- 「恢复自动维护」确认后，以当前 guidance 为基线，清空旧 entries 与 shallowCount，解除锁定。
+- 「恢复自动维护」确认后，以当前 guidance 与现有 entries 为基线重新渲染 `text`，清空 shallowCount，解除锁定；entries 不随恢复清空。
 - 锁定画像不跑自动浅度/深度分析。
 
 ### 6.4 使用边界
@@ -300,8 +303,8 @@ extension_settings.apercus_state_profile = {
 | `state_analyze` | 写 | 触发一次分析，只改核心字段，不动 ext |
 | `profile_get` | 读 | 返回画像全文、条目、locked 与 `PROFILE_SCHEMA` |
 | `profile_patch` | 写 | 改 text/guidance 或按 entry_id 增删改条目；带 `expected_updatedAt` |
-| `profile_resume_auto` | 写（确认） | 以 guidance 为基线清空旧 entries 与 shallowCount，解除锁定 |
-| `profile_reset` | 写（确认） | 清空 text/guidance/entries 与 shallowCount，恢复自动维护 |
+| `profile_resume_auto` | 写（确认） | 以 guidance 与现有 entries 为基线重渲染 text、清空 shallowCount、解除锁定；带 `expected_updatedAt` |
+| `profile_reset` | 写（确认） | 清空 text/guidance/entries 与 shallowCount，恢复自动维护；带 `expected_updatedAt` |
 
 ## 8. 失败与边界
 

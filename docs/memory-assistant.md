@@ -56,7 +56,7 @@
 
 `plugin_config` 只接受 `STATE_CONFIG_SCHEMA` 的属性名作为白名单；改开关需确认，拒绝任意键和越界值。摘要配置统一走 `summary_config_get` / `summary_config_patch`，不提供第二条写路径。
 
-类型列只区分读 / 写；写工具的确认级别以 §4.2 矩阵为准。
+类型列只区分读 / 写，不作为确认依据；所有写工具执行前都按 §4.2 矩阵确认。
 
 三个助手自有工具的入参与返回：
 
@@ -70,11 +70,12 @@
 
 ### 4.1 修订冲突
 
-- 所有接受旧快照的写工具带 `expected_rev` 或 `expected_updatedAt`。
+- 所有接受旧快照的写工具带 `expected_rev` 或 `expected_updatedAt`；`summary_config_patch` 带 `expected_rev`，`profile_patch` / `profile_resume_auto` / `profile_reset` 带 `expected_updatedAt`，对不上整次拒绝。
 - `plugin_config` 的 `rev` 来自 `StateConfig.rev`（`long-term-state.md` §2.3），由插件写回时递增，不在可改属性内。
 - 对不上返回冲突，助手必须重新读，不能用旧快照覆盖新编辑。
 - 批量重摘先 `dry_run` 返回 `snapshot_token`；正式执行重新核对所有涉及条目的 rev 与来源 hash，任一变化整批拒绝。
 - `state_analyze` 基于当前状态执行，不使用外部快照，由插件写回时递增 rev。
+- `dry_run` 是 `memory_resummarize` / `memory_rebuild_all` / `summary_config_patch` 的入参；`dry_run` 返回 `snapshot_token`（摘要与配置），正式调用带回它。
 
 ### 4.2 确认
 
@@ -92,7 +93,7 @@
 
 ### 4.3 撤销与审计
 
-- 每次写操作保存内存中的 before/after 快照，可撤销。
+- 每次写操作保存内存中的 before/after 快照，可撤销。撤销删除时按 `hash/role/npc` 重新定位并重新隐藏全部来源，全部成功才恢复 `status:ok`；任一失败保留墓碑并提示。
 - 撤销恢复快照并重新校验当前来源，同时递增 `rev` / `updatedAt`，视为一次新写入；刷新页面后本地 undo 清空。
 - 助手修改状态记入 history，但不触发手动「应用」的画像浅度学习；只有用户编辑后的「应用」触发学习。
 - 审计只记工具、对象 id、修订号、时间与结果，不记正文、提示词、请求头或凭据。
@@ -138,7 +139,7 @@
 
 - 直接改 `text`：用户确认后同时写 guidance 并锁定自动维护。
 - 改 entries：先恢复自动维护，再按 entry_id 增删改。
-- 恢复自动维护：确认后以 guidance 为基线清空旧 entries 与 shallowCount。
+- 恢复自动维护：确认后以 guidance 与现有 entries 为基线重新渲染 `text`、清空 shallowCount。
 
 ## 7. 与摘要配置的关系
 
