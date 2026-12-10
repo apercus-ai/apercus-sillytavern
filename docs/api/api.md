@@ -15,6 +15,7 @@
 | 身份 | 只取 ST 注入的 `req.user.directories`；不读请求中的 user id，不回落默认用户 |
 | 凭据 | 服务端只写 `apercus_gateway` 与 `api_key_custom`；写失败不标记已授权 |
 | 上游目标 | 只有编译期常量：网关 `https://gateway.apercus.ai`、数据面 `https://api.apercus.ai`；禁止请求方覆盖，不跟随重定向 |
+| 上游响应体 | 默认上限 512 KiB；超限按 502 `upstream_unavailable`，不读取或回显超限正文 |
 | 网关字段 | 查询面会投影或透传网关字段。本文只描述插件自己的投影与校验：字段名、类型、插件写死的取值和格式上限；字段的业务语义、合法取值与业务错误码以 Gateway 契约为准，不在本仓库定义 |
 | 浏览器 | 不写 `localStorage`/`sessionStorage`；不保存或回显原始 key、登录凭据、`Authorization`、Cookie |
 | 状态分层 | 「已授权」不等于「已连接」；`connected` 恒 `false`，酒馆连接态由 UI 读取 ST |
@@ -59,7 +60,7 @@
 | 409 | `not_connected` | 无绑定、登录失效或连接冲突；登录失效的 `message` 固定为「登录已失效或已撤销，请重新连接 Apercus 网关。」，409 客户端按该文本识别登录失效。`GET /status` 200 的 invalid 响应也使用该 message，但终态/暂态只看 `reason` |
 | 409 | `binding_changed` | 服务端绑定状态 epoch 变化，或服务端无法确认绑定仍属本请求；`/keys`、`/models`、`/balance`、`/account-summary` 的 401 遇 logout 在飞、连接在途或复读失败也返回；`/account-summary` 回填后仍无可用代际时也返回 |
 | 409 | `logout_in_flight` | 退出登录进行中；仅 `/account-summary` |
-| 422 | `invalid_request` | 请求体字段或体积不合法；或 `/apply-model` 写入前发现 ST Custom URL 不等于 `https://api.apercus.ai/v1`。可读 settings 始终产生字符串，缺失或非字符串 `custom_url` 按空串处理；settings 不可读时放行 |
+| 422 | `invalid_request` | 请求体字段或体积不合法；或 `/apply-model` 写入前发现 ST Custom URL 不等于 `https://api.apercus.ai/v1`。settings.json 可解析且顶层为对象或数组时，缺失或非字符串 `custom_url` 按空串处理；顶层为 null/基本类型、文件缺失或 JSON 损坏时返回 `null`，按无法判定放行 |
 | 429 | `rate_limited` | 按用户的固定窗口限流；查询面另按登录凭据分桶 |
 | 501 | `pass_binding_unavailable` | 仅 `POST /login` 的保留骨架：登录/凭据交付未开放。`GET /status` 200 响应里的同名 `code` 只表示未连接，不代表 `/connect` 未开放 |
 | 502 | `upstream_unavailable` | 上游调用失败 |
@@ -108,7 +109,7 @@
 | `state` | string | `not_connected` / `pending` / `authorized` / `invalid` |
 | `connect_pending` | boolean | 仍有存活连接请求 |
 | `st_connection` | object | `{state:"unknown"}`，酒馆连接态由 UI 读取 ST |
-| `username?` | string | authorized 且有值时出现 |
+| `username?` | string | authorized 且有值时出现；非空、≤512、不含控制字符 |
 | `auth_generation?` | string | authorized 且已铸世代时出现 |
 | `reason?` | string | invalid 时出现：`login_invalidated` 表示已确认失效；`login_invalid_pending` 表示延迟失效正在登记/结算、清理进行中或 logout 在飞，是暂态，不得按终态失效强清用户 Custom 配置 |
 | `local_cleared?` / `custom_cleared?` | boolean | 仅 `login_invalidated` 时出现 |
@@ -117,7 +118,7 @@
 
 ### plugin-1.2 POST `/connect`
 
-请求：`{}`。
+请求：不读请求体。
 
 成功 200：
 
@@ -139,8 +140,8 @@
 | 字段 | 类型 | 说明 |
 |---|---|---|
 | `status` | string | `connecting` / `pending` / `authorized` / `invalid` |
-| `username?` | string | `authorized` 时可选 |
-| `write_retry?` | object | `{attempt,max:4}`，写库重试时出现 |
+| `username?` | string | authorized 时可选；非空、≤512、不含控制字符 |
+| `write_retry?` | object | `{attempt,max:4}`，`attempt` 为 1–3，写库重试时出现 |
 
 服务端至少间隔 5 秒轮询；`authorized` / `invalid` 为终态。无会话时：记录有效、无失效标记、无待结算或在途的失效清理（含 logout 在飞）→ `authorized`；否则 → `invalid`。logout 在飞时即使信封尚未清盘，也不得返回 `authorized`。
 
@@ -148,7 +149,7 @@
 
 ### plugin-1.4 POST `/logout`
 
-请求：`{}`。
+请求：不读请求体。
 
 成功 200：
 
@@ -175,13 +176,13 @@
 
 ### plugin-2.1 GET `/keys`
 
-成功 200：`{keys:[{id,name,masked,status}], auth_generation?}`。最多 100 条，不含明文 key；任一条目带 `key` / `secret` / `plaintext` 字段时整包拒绝（502 `upstream_invalid_response`），不做字段过滤。`id` / `name` / `masked` / `status` 各 ≤512 字符，越界整包 502。
+成功 200：`{keys:[{id,name,masked,status}], auth_generation?}`。最多 100 条，不含明文 key；任一条目带 `key` / `secret` / `plaintext` 字段时整包拒绝（502 `upstream_invalid_response`），不做字段过滤。`id` / `name` / `masked` / `status` 各为非空、≤512、不含控制字符的字符串，越界整包 502。
 
 错误：401 / 403 / 409 / 429 / 502。
 
 ### plugin-2.2 GET `/models`
 
-成功 200：`{items:[{name,protocol_faces,modality?,capabilities?,classification_name?}], auth_generation?}`。最多 500 条；`protocol_faces` 允许 `chat`、`responses`、`anthropic`、`image`、`tts`、`embedding`、`video`，出现未知值或超过 500 条时整包拒绝（502 `upstream_invalid_response`）；`modality` 只接受 `text`、`image`、`embedding`、`tts`、`video`，未知值同样整包 502；`name` ≤512、`capabilities` ≤8192、`classification_name` ≤512 字符；包体超限按 502 `upstream_unavailable`。目录展示不等于可连接。
+成功 200：`{items:[{name,protocol_faces,modality?,capabilities?,classification_name?}], auth_generation?}`。最多 500 条；`protocol_faces` 允许 `chat`、`responses`、`anthropic`、`image`、`tts`、`embedding`、`video`，出现未知值或超过 500 条时整包拒绝（502 `upstream_invalid_response`）；`modality` 只接受 `text`、`image`、`embedding`、`tts`、`video`，未知值同样整包 502；`name` 为非空、≤512、不含控制字符的字符串，`capabilities` 为 ≤8192 字符的字符串，`classification_name` 为非空、≤512、不含控制字符的字符串；包体超限按 502 `upstream_unavailable`。目录展示不等于可连接。
 
 错误：401 / 403 / 409 / 429 / 502。
 
@@ -191,12 +192,12 @@
 
 | 字段 | 类型 | 说明 |
 |---|---|---|
-| `permanent_balance`、`debt`、`weekly_quota`、`weekly_quota_used`、`weekly_quota_remaining` | string | 六位小数金额 |
-| `quota_date` | string \| null | `YYYY-MM-DD` 或 `null` |
+| `permanent_balance`、`debt`、`weekly_quota`、`weekly_quota_used`、`weekly_quota_remaining` | string | 非负六位小数金额 |
+| `quota_date` | string \| null | `YYYY-MM-DD` 的有效日期或 `null` |
 | `needs_refresh` | boolean | 是否需要刷新 |
 | `wallet_source` | string | 固定 `pass` |
 | `wallet_stale` | boolean | 余额是否陈旧 |
-| `observed_at` | string | ISO 8601；可解析时间字符串且 ≤64 字符，越界整包 502 |
+| `observed_at` | string | 可解析时间字符串且 ≤64 字符，越界或不可解析整包 502；网关侧格式以其契约为准 |
 | `penalty_input_threshold`、`penalty_multiplier` | string | 非法值由 UI 降级显示 |
 | `auth_generation?` | string | 插件附加的账号代际，见本节开头 |
 
@@ -213,7 +214,7 @@
 | `generation` | string | 持久化账号代际，等同响应读取时的 `auth_generation` |
 | `summary.paid_balance` / `project_free_balance` / `reserved` / `debt` / `pending_topup` / `issuable` / `total_remaining` | integer | 非负微度金额，≤ 2^53-1 |
 | `summary.last_updated` | integer | 非负安全整数；时间语义以 Gateway 契约为准 |
-| `summary.plan_total` / `plan_weekly_used` / `plan_weekly_remaining` / `plan_expires_at` | integer \| null | 四键同 null 或同非 null；`plan_expires_at` 为 0 非法 |
+| `summary.plan_total` / `plan_weekly_used` / `plan_weekly_remaining` / `plan_expires_at` | integer \| null | 非负安全整数或 null；四键同 null 或同非 null；`plan_expires_at` 必须 ≥1 |
 | `summary.observed_at` | integer | ≥1 的安全整数 |
 
 错误：401 / 403 / 409 / 429 / 502 / 503；其中 403 / 503 的业务 code 由网关契约定义，插件透传。
@@ -222,21 +223,21 @@
 
 ### plugin-3.1 POST `/apply-model`
 
-请求：`{model:string, switchSource:boolean}`，`model` ≤512。字段严格白名单，体上限 16 KiB。
+请求：`{model:string, switchSource:boolean}`，`model` 为非空、≤512 的字符串。字段严格白名单，体上限 16 KiB。
 
 成功 200：`{status:"applied", model}`。
 
-写入前服务端读取 ST 当前 `custom_url`：不等于 `https://api.apercus.ai/v1`（包括空串）时返回 422 `invalid_request`，不写 Custom key、不写信封 `custom_keys`。可读 settings 中缺失或非字符串 `custom_url` 按空串处理；settings 不可读时按无法判定放行。通过前置检查后写 `api_key_custom`，并把 key 记入信封 `custom_keys`（≤8）；不写 ST 的 source 设置。写入结果：
+写入前服务端读取 ST 当前 `custom_url`：不等于 `https://api.apercus.ai/v1`（包括空串）时返回 422 `invalid_request`，不写 Custom key、不写信封 `custom_keys`。settings.json 可解析且顶层为对象或数组时，缺失或非字符串 `custom_url` 按空串处理；顶层为 null/基本类型、文件缺失或 JSON 损坏时按无法判定放行。通过前置检查后写 `api_key_custom`，并把 key 记入信封 `custom_keys`（≤8）；不写 ST 的 source 设置。写入结果：
 
 - 非冲突且可证明完全未写 → 502 `custom_source_write_failed`。
 - 已写或结果不确定 → 502 `custom_source_write_partial`。
-- 写入期间内部 epoch 变化：可证明完全未写 → 409 `not_connected`；否则按 `custom_source_write_partial`。
+- 写入期间内部 epoch、绑定记录或登录凭据变化：可证明完全未写 → 409 `not_connected`；否则按 `custom_source_write_partial`。
 
 错误：401 / 403 / 409 / 422 / 429 / 502。
 
 ### plugin-3.2 POST `/release-custom-key`
 
-请求：`{}`。
+请求：不读请求体。
 
 成功 200：`{cleared:true}`、`{cleared:false}` 或 `{cleared:false, reason:"read_failed"}`。
 
@@ -246,7 +247,7 @@
 
 ### plugin-3.3 POST `/plan`
 
-请求：`{model:string, prompt:string}`；`model` ≤512、`prompt` ≤32768，体上限 64 KiB。
+请求：`{model:string, prompt:string}`；`model` / `prompt` 均为非空字符串，`model` ≤512、`prompt` ≤32768，体上限 64 KiB。
 
 成功 200：`{text}`。
 
