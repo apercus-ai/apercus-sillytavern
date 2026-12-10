@@ -34,6 +34,7 @@ chat_metadata.apercus_state = {
 - `recentDiffs` 最多 3 条，只存手动「应用」时的状态字段改前/改后值。
 - `history` 最多 20 条，只记状态变化元数据：`kind` 是写入来源（`apply` / `assistant` / `analyze`），`from` / `to` 是写前 / 写后的 `rev`；纯「保存」不写这两类记录。
 - `previous` 只保留打开本次编辑时的一版快照，用于撤销与 diff。
+- `cursorHashes` 的体积随已分析前缀增长，不得按角色重复保存全量前缀。实现优先改为聊天级共享数组 `scheduler.floorHashes`（每楼 `{hash,role,npc}`，长度等于所有角色已分析前缀的最大 cursor），各角色用 `cursors[avatar]` 截取前 `cursor` 项；回退后先更新各角色 cursor，再把共享数组截到剩余最大 cursor，角色改名只迁移 `floorHashes[].npc`。若拍板保留逐角色数组，也必须满足同样的失配检测与回退语义，不得为省体积丢失对任意已分析楼层的删除检测能力。两种表示的 schema 在拍板时二选一。
 
 ### 2.2 核心字段
 
@@ -186,7 +187,7 @@ chat_metadata.apercus_state = {
 
 - 每个角色独立维护 cursor 与 busy 状态。
 - 触发方式：定期、手动；摘要 pipeline 不等待状态分析，互不失败传播。
-- 输入：该角色当前 block（不含 `ext`），加从 cursor 起（含 cursor）最早的 `analysisWindow` 条消息，按 `chat[]` 原始楼层计算，包含被记忆隐藏的楼；用户与角色消息都算，每条最多 800 字，每条带 `messageid`。画像 `text` 作为独立偏好基线下发，不与剧情消息混合，不作为剧情事实。首次分析以空 baseline 为输入，base rev=0，模型必须输出完整核心字段（`why` 不得为空）；写回前若仍无 block 才创建 rev=1 的初始 block，若期间已有 block（用户手动创建）则丢弃本次结果、不推进 cursor。首窗无核心变化、模型无法给出完整核心字段时按 `invalid_output` 处理，不建 block、不推进 cursor。
+- 输入：该角色当前 block（不含 `ext`），加从 cursor 起（含 cursor）最早的 `analysisWindow` 条消息，按 `chat[]` 原始楼层计算，包含被记忆隐藏的楼；用户与角色消息都算，每条最多 800 字，每条带 `messageid`。取得本次模型经网关目录契约提供的窗口数值后，状态分析请求总量（block、画像基线、消息窗口、系统提示与输出预留）不得超过该窗口；超出时按窗口收紧 `analysisWindow`；窗口来源未就绪时沿用配置，不伪造窗口，失败不推进 cursor。画像 `text` 作为独立偏好基线下发，不与剧情消息混合，不作为剧情事实。首次分析以空 baseline 为输入，base rev=0，模型必须输出完整核心字段（`why` 不得为空）；写回前若仍无 block 才创建 rev=1 的初始 block，若期间已有 block（用户手动创建）则丢弃本次结果、不推进 cursor。首窗无核心变化、模型无法给出完整核心字段时按 `invalid_output` 处理，不建 block、不推进 cursor。
 - 输出：核心字段覆盖式更新；`ext` 不被自动分析覆盖。`arc.moments` 由模型带着旧节点一起输出，超过 5 条时插件保留最近的 5 条。写回前把校验后的输出（`since` / `whyFrom` 还原为 1 起）与旧 block（去掉 `rev`）做结构化深比较；完全相等才按无变化处理，否则写回并 `rev` +1。
 - 成功后有核心变化写回新 block、递增 rev、生成 `why` 与 `whyFrom`；无变化也推进 cursor。`since` 记录建立时的楼层，不因后续删楼重写；`whyFrom` 在该角色因 hash 失配回退游标后清空为 `[]`（required 字段不得删除），避免指到别的事件或已改写内容；面板反查不到对应摘要事件时不显示起因。
 - cursor 是下一条待分析消息下标；推进时取最后一条已分析 messageid + 1（0 起）。

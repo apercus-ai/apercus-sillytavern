@@ -125,7 +125,7 @@ Recall {
 }
 ```
 
-默认 `compressionTriggerRatio = 0.9`、`keepVisible = 20`、`maxInjectMessages = 8`、`maxInjectTokens = 3000`；`batchMaxTokens` 未设置时等于 `contextTokenBudget`。`contextTokenBudget` 是用户配置的可见剧情预算，不等于模型上下文窗口，首次启用时必须填写。`batchMaxTokens` 是单次摘要请求的总预算，计入系统提示、画像、剧情输入与输出预留；实际选批不得使请求总量超过该预算。`rev` 初始为 1，由插件在每次写回配置时递增；`rev` 为只读，patch 不得携带。
+默认 `compressionTriggerRatio = 0.9`、`keepVisible = 20`、`maxInjectMessages = 8`、`maxInjectTokens = 3000`；`batchMaxTokens` 未设置时等于 `contextTokenBudget`。`contextTokenBudget` 是用户配置的可见剧情预算，不等于模型上下文窗口，首次启用时必须填写。`batchMaxTokens` 是单次摘要请求的总预算，计入系统提示、画像、剧情输入与输出预留；实际选批不得使请求总量超过该预算。网关目录提供本次模型窗口数值后，摘要批次的实际可用预算还必须取 `batchMaxTokens` 与「窗口数值扣除系统提示、画像、输出预留等固定开销后可用于本批剧情的额度」的较小值；窗口来源未就绪时按配置预算执行，不伪造窗口，请求失败按 §6 暂停规则处理。`rev` 初始为 1，由插件在每次写回配置时递增；`rev` 为只读，patch 不得携带。
 
 ## 3. 摘要与压缩
 
