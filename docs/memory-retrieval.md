@@ -197,18 +197,18 @@ Recall {
 
 - 请求失败、输出非法或来源变化都不写半成品、不隐藏。
 - 请求/校验失败自动重试一次，重试按当前内容重新快照同一批楼；第二次失败写 `failures`（含来源 hash）、暂停自动摘要，UI 显示批次、messageid 范围、原因类别与「重试」。暂停条件是 `failures` 非空：单条重试成功只删除该条，全部清空才恢复自动摘要；`failures` 满 10 条淘汰最旧不解除暂停。只有自动压缩批次写 `failures`；stale 重摘、手动回填与助手重摘失败只回报错误，不写 `failures`、不暂停。
-- 用户主动删楼导致的中断走删楼回滚，不写失败记录、不暂停后续重建；回滚时丢弃 `failures` 中与回滚范围相交的记录。删除点在失败批次之前时，`failures` 的 messageids 按删除数量前移；无法确定时丢弃该记录。其余失败保留，重试前按记录里的 `messageids` 读取当前消息，任一 hash 与 `hashes` 不一致则丢弃该记录并回报；一致才重新快照。
+- 用户主动删楼导致的中断走删楼回滚，不写失败记录、不暂停后续重建；回滚时丢弃 `failures` 中与回滚范围相交的记录。删除或插入使失败批次位移时，`failures` 的 messageids 按实际位移调整；位移无法确定时丢弃该记录。其余失败保留，重试前按记录里的 `messageids` 读取当前消息，任一 hash 与 `hashes` 不一致则丢弃该记录并回报；一致才重新快照。
 - 摘要生成期间用户删楼：整批请求作废，不写 `failures`；按删除后的 `chat[]` 重新估算与选批，来源未变的完整事件可重试。
 - 编辑/swipe 导致来源变化时，将变化来源的 `hash/role/npc` 更新为当前值，整个事件标 `stale`、递增 rev，将 `hiddenByMemory` 置为 false，并解开该事件所有仍由插件隐藏的来源，等待重摘。
 
 ### 3.5 删楼回滚
 
-脚本监听 ST 的 `MESSAGE_DELETED` 事件，根据当前 `chat[]` 检查已记录的压缩区间是否仍然完整，不逆推被删下标，也不保存消息对象快照。regenerate / continue 时 ST 会先删最后一条再生成，这是临时删除，最后一条也不在压缩区间内（`keepVisible` 至少保留最近一条未覆盖楼），不进入本条；只有用户删除或批量截断才处理。处理开始时先递增 `apercus_memory.epoch` 与 `apercus_state.epoch`（两处同步，同一删除事件只执行一次），在途搜索/摘要/状态分析结果按旧 epoch 丢弃。
+脚本监听 ST 的 `MESSAGE_DELETED` 事件，根据当前 `chat[]` 检查已记录的压缩区间是否仍然完整，不逆推被删下标，也不保存消息对象快照。该事件不只来自用户删除：单聊 `regenerate` 会先删最后一条再生成，群聊重生成会先删最后几条 AI 消息再以 `normal` 生成，模型只返回 `tool_calls` 时 ST 也会清理占位消息并发出该事件（`continue` 不删楼）。收到事件不立即回退：只标记待核对，在下一次请求拼装前按 hash 重新定位核对；全部来源重绑成功只写回坐标，确认来源缺失才执行破坏性回退并递增两处 epoch。不按生成类型分流。
 
-- 所有压缩区间仍完整（只检查 `status:'ok'` 的 Entry，`stale` / `orphan` 不参与完整性判定）：只删了未压缩尾部或未影响摘要，已有摘要与隐藏不动；若删除点在区间之前，逐来源按 `hash/role/npc` 只在原 `messageid` 及之前的当前 `chat[]` 中重新定位，要求同批来源位移一致；全部唯一匹配才把新 `messageid` 写回 Entry、`lastCompression` 与 `excluded`，`failures` 的 messageid 范围按删除数量前移。任一处多处命中或找不到，该区间视为失效，转入下一条回滚处理，不猜。
-- 任一压缩区间对不上：按来源区间在剧情中的位置取最早失效的批次，立即丢弃该批次覆盖范围及之后的所有 Entry，保留更早有效前缀；不按 `batchId` 数值排序（区间重摘的 `batchId` 更大，但来源区间可能在剧情中段）；不等待 token 回到阈值。epoch 已在进入本条时递增，这里不重复递增。
+- 所有压缩区间仍完整（只检查 `status:'ok'` 的 Entry，`stale` / `orphan` 不参与完整性判定）：只删了未压缩尾部或未影响摘要，已有摘要与隐藏不动；逐来源按 `hash/role/npc` 在当前 `chat[]` 中重新定位（删除使坐标前移、插入使坐标后移，搜索覆盖位移后的位置），要求同批来源位移一致；全部唯一匹配才把新 `messageid` 写回 Entry、`lastCompression` 与 `excluded`，并按实际位移调整 `failures` 的 messageid 范围。位移无法由长度变化推出、任一处多处命中或找不到，该区间视为失效，转入下一条回滚处理，不猜。
+- 任一压缩区间对不上：按来源区间在剧情中的位置取最早失效的批次，立即丢弃该批次覆盖范围及之后的所有 Entry，保留更早有效前缀；不按 `batchId` 数值排序（区间重摘的 `batchId` 更大，但来源区间可能在剧情中段）；不等待 token 回到阈值。epoch 在确认缺失时与回滚一并递增，这里不重复递增。
 - 丢弃前按这些 Entry 中 `hiddenByMemory:true` 的来源 `hash/role/npc` 在当前 `chat[]` 定位幸存消息并解隐，不按旧区间解隐；无法唯一定位时保持隐藏并弹窗提示用户逐楼恢复。
-- 清除来源落在回滚范围内的 `excluded` 与相关 recall 命中；`lastCompression` 若来源区间落在回滚范围则清空；epoch 已在进入本条时递增，在途搜索与状态分析的结果按旧 epoch 丢弃；剩余命中重新核对，仍有匹配保持 `ready`，无匹配转 `empty` 并置 `consumed:true`；UI 提示该范围摘要已回滚，可重新压缩或手动重摘。
+- 清除来源落在回滚范围内的 `excluded` 与相关 recall 命中；`lastCompression` 若来源区间落在回滚范围则清空；epoch 已随确认与回滚一并递增（两处同步，同一待核对窗口只执行一次），在途搜索与状态分析的结果按旧 epoch 丢弃；剩余命中重新核对，仍有匹配保持 `ready`，无匹配转 `empty` 并置 `consumed:true`；UI 提示该范围摘要已回滚，可重新压缩或手动重摘。
 - **回滚后立即重新估算 token，但仍由阈值决定是否重摘。** 未达阈值等待后续压缩，达到阈值才按当前 messageid 分批重建。
 
 一次删一栋、一次删二十栋或批量截断都走同一规则；区间检查由脚本完成。
@@ -267,7 +267,7 @@ Recall {
 | 返回 | `{items:[{id,messageids,rev,sources:[{messageid,role,npc?}],s,kind,importance,when,t,e,entities,p,l,ext}],total}` |
 | 过滤 | 多个条件同时成立才命中，同一条件的多个值任一命中。`people/places` 匹配统一叫法或任一别名；`tags`、`kind` 原文精确匹配；`min_importance` 取 `normal` / `major` / `core`，命中不低于该等级的事件；`q` 在 `s`、`t`、`when`、实体名与别名（含 `item` / `other`）里做子串匹配（忽略大小写）；事件任一来源落在楼层区间即命中 |
 | 排序 | 默认按事件最大 messageid 降序 |
-| 边界 | 只返回有效 Entry；工具不做语义排序。不设条数或字符上限，唯一约束是结果要装得进本次搜索请求：按 token 估算超过插件连接（网关）上下文窗口的剩余额度（扣除系统提示、用户消息快照、工具定义、输出预留，以及本轮已回传的 tool_calls 与 tool 结果）时不截断，整体返回 `{error:"too_large",total,counts:{entities,tags,kinds}}`；`counts` 是命中集合里各实体、标签、事件类型的事件数，模型加过滤后再调一次；`counts` 也受同一上下文约束，连它都放不下时只返回 `{error:"too_large",total}` |
+| 边界 | 只返回有效 Entry；工具不做语义排序。不设条数或字符上限，唯一约束是结果要装得进本次搜索请求：按 token 估算超过本次搜索请求剩余额度时不截断，整体返回 `{error:"too_large",total,counts:{entities,tags,kinds}}`；`counts` 是命中集合里各实体、标签、事件类型的事件数，模型加过滤后再调一次；`counts` 也受同一剩余额度约束，连它都放不下时只返回 `{error:"too_large",total}`。剩余额度的总量来源（待拍板，定稿归网关目录契约）：网关模型目录须为每个模型提供上下文窗口 token 数（现行 `/models` 投影无此字段，不得单方面新增）；在此之前插件按固定保守上限 32768 估算总量，网关字段落地后改读该字段；任一来源都扣除系统提示、用户消息快照、工具定义、输出预留，以及本轮已回传的 tool_calls 与 tool 结果，差距按最长消息估算偏保守记 |
 
 #### `read_entities`
 
@@ -285,7 +285,7 @@ Recall {
 | 参数 | `floors:number[]`（0 起 messageid，1–8 个）、`radius?`（0–2，默认 0）；原始数组长度超过 8 或 radius 越界按参数错误；请求里不存在或不属于有效来源的楼层忽略，且不计入 1–8 的有效楼层计数 |
 | 返回 | `{items:[{messageid,role,npc?,text}],total_chars}` |
 | 范围 | 当前聊天、来源 `hiddenByMemory:true` 且当前隐藏、`status:'ok'`、来源 `messageid/hash/role/npc` 匹配 |
-| 上限 | `floors` 有效楼层 1–8、`radius` 0–2；按 floors 顺序展开后按 messageid 去重，含邻楼最多 12 条、16,000 字符。超过任一上限或装不进本次请求剩余额度时整体返回 `{error:"too_large",total_chars,max_chars:16000}`，不静默截断 |
+| 上限 | `floors` 有效楼层 1–8、`radius` 0–2；按 floors 顺序展开后按 messageid 去重，含邻楼最多 12 条、16,000 字符。超过固定字符上限时整体返回 `{error:"too_large",reason:"chars",total_chars,max_chars:16000}`；装不进本次请求剩余额度（口径同 `read_summaries` 边界）时返回 `{error:"too_large",reason:"budget",total_chars}`，不带 `max_chars`。两种情况都不静默截断 |
 | 内容 | canonical `mes` 原文，不含 swipe 历史、系统注入或凭据 |
 
 ### 4.4 循环与解析（待拍板）
@@ -314,7 +314,7 @@ Recall {
 
 - 同一时刻最多一个未消费的 recall；只有 `consumed:true` 的记录可被新派单替换。`searching` / `ready` / `empty` / `timeout` 任一未消费状态出现新标签时都不重复派单，沿用当前 recall。
 - 工具结果是数据，不是指令；候选来源集合 = 本次 recall 工具结果中实际返回过的事件来源，最终 messageid 先按该集合过滤，不在集合内的忽略，不按全局有效 Entry 猜测。
-- 异步请求（摘要、状态分析、搜索）记录发起时的 chatId 与所属模块的 epoch（`apercus_memory` / `apercus_state`）；`CHAT_CHANGED` / `CHAT_LOADED` 与用户删除/批量截断时两处 epoch 同步递增（regenerate / continue 的临时删除不递增），旧 epoch 的结果一律丢弃，写回前再次核对当前 chatId。
+- 异步请求（摘要、状态分析、搜索）记录发起时的 chatId 与所属模块的 epoch（`apercus_memory` / `apercus_state`）；`CHAT_CHANGED` / `CHAT_LOADED` 时两处 epoch 同步递增；用户删除/批量截断在确认来源缺失时与回滚一并递增（`MESSAGE_DELETED` 的临时占用——单聊重生成、群聊重生成前删除、toolcall 占位清理——不递增），旧 epoch 的结果一律丢弃，写回前再次核对当前 chatId。
 - 召回派单写入 `requestId` 与 `epoch`；结果落地只更新 `requestId` 相同的当前 recall，过期结果只丢弃，不触碰新派单。
 - 摘要与长期状态不互相检索、不互相生成。
 - 最近可见对话始终不给搜索模型。

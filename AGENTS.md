@@ -28,7 +28,7 @@
 - `ui/`：SillyTavern UI 扩展（`manifest.json`、`index.js`、`logic.mjs`、`style.css`）。
 - `server/`：SillyTavern 服务端插件（`index.js`、`core.js`、`package.json`），路由挂载在 `/api/plugins/apercus-gateway`。
 - `test/`：`node:test` 测试。
-- 安装由用户手动完成：UI 复制到 `<ST>/data/<handle>/extensions/apercus-gateway/`；server 复制到 `<ST>/plugins/apercus-gateway/`，并由用户设置 `enableServerPlugins: true` 后重启。agent 不得修改用户的 SillyTavern 安装或配置。
+- 安装由用户手动完成：UI 复制到 `<ST>/data/<handle>/extensions/apercus-gateway/`；server 复制到 `<ST>/plugins/apercus-gateway/`，仓库 `docs/` 复制到 `<ST>/plugins/apercus-gateway/docs/`（助手 `docs_search` 只读该目录，缺失返回 `docs_unavailable`），并由用户设置 `enableServerPlugins: true` 后重启。agent 不得修改用户的 SillyTavern 安装或配置。
 - 本仓库根不是 UI 扩展仓库：`manifest.json` 在 `ui/` 下，不能直接用仓库根 URL 安装 UI 扩展。
 
 ## 协议声明
