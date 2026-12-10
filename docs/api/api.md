@@ -35,7 +35,7 @@
 
 | 路由 | 副作用 |
 |---|---|
-| `GET /status` | 可能探活刷新信封（超过 8 把 key 时淘汰最旧的 key 并删除其 Custom 条目）、回填 `auth_generation`、在 Custom URL 仍指向网关时重试 Custom 同步（否则保留待同步标记；settings 不可读时放行）、结算延迟失效；探活 401 且内部 epoch 未变、无连接在途时清理两个命名空间并挂失效标记；epoch 已变时忽略迟到结果，不清理；logout 在飞时跳过探活与 Custom 同步重试，并按暂态 invalid 回答 |
+| `GET /status` | 可能探活刷新信封（超过 8 把 key 时淘汰最旧的 key 并删除其 Custom 条目）、回填 `auth_generation`、在 Custom URL 仍指向网关时重试 Custom 同步（否则保留待同步标记；settings 不可读时放行）、结算延迟失效；探活 401 且内部 epoch 未变时：无连接会话且非发起中则按查询面同一流程清理两个命名空间并挂失效标记，复读失败只登记延迟失效；有连接会话或正在发起时只登记延迟失效；epoch 已变时忽略迟到结果，不清理；logout 在飞时跳过探活与 Custom 同步重试，并按暂态 invalid 回答 |
 | `GET /account-summary` | 老信封缺世代时回填 `auth_generation` 并写盘 |
 | `POST /connect` | `finally` 结算延迟失效，可能清理已撤销凭据的信封 |
 | `GET /connect/status` | 入口与 `finally` 各结算一次延迟失效。批准后写 `apercus_gateway`：换账号或换 key 时先删旧绑定在 Custom 源里的插件自有 key，没清干净就不覆盖信封；写库失败保留取件重试；logout 在飞或内部 epoch 变化时丢弃取件并返回 `invalid` |
