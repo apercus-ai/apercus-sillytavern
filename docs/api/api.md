@@ -35,14 +35,14 @@
 
 | 路由 | 副作用 |
 |---|---|
-| `GET /status` | 可能探活刷新信封（超过 8 把 key 时淘汰最旧的 key 并删除其 Custom 条目）、回填 `auth_generation`、在 Custom URL 仍指向网关时重试 Custom 同步（否则保留待同步标记；settings 不可读时放行）、结算延迟失效；探活 401 且无连接在途时清理两个命名空间并挂失效标记；logout 在飞时跳过探活与 Custom 同步重试，并按暂态 invalid 回答 |
+| `GET /status` | 可能探活刷新信封（超过 8 把 key 时淘汰最旧的 key 并删除其 Custom 条目）、回填 `auth_generation`、在 Custom URL 仍指向网关时重试 Custom 同步（否则保留待同步标记；settings 不可读时放行）、结算延迟失效；探活 401 且内部 epoch 未变、无连接在途时清理两个命名空间并挂失效标记；epoch 已变时忽略迟到结果，不清理；logout 在飞时跳过探活与 Custom 同步重试，并按暂态 invalid 回答 |
 | `GET /account-summary` | 老信封缺世代时回填 `auth_generation` 并写盘 |
 | `POST /connect` | `finally` 结算延迟失效，可能清理已撤销凭据的信封 |
 | `GET /connect/status` | 入口与 `finally` 各结算一次延迟失效。批准后写 `apercus_gateway`：换账号或换 key 时先删旧绑定在 Custom 源里的插件自有 key，没清干净就不覆盖信封；写库失败保留取件重试；logout 在飞或内部 epoch 变化时丢弃取件并返回 `invalid` |
 | `POST /apply-model` | Custom URL 指向网关时写 `api_key_custom` 与信封 `custom_keys`；超过 8 个时淘汰最旧的 key 并删除其 Custom 条目，清不掉就拒绝写入 |
 | `POST /plan` | 数据面 401 时刷新信封（同样受 8 把 key 上限约束）并尽力同步 Custom；Custom URL 已不指向网关时不写 Custom，保留待同步标记（settings 不可读时放行）；刷新时撞到查询面 401 且连接在途或发起中，只登记延迟失效，不当场清理；logout 在飞时不登记、不清理（清理归 logout 收尾），直接按 409 `not_connected` 回答 |
 | `POST /logout` / `POST /release-custom-key` | 清理插件自有凭据 |
-| 查询面 401 | `/keys`、`/models`、`/balance`、`/account-summary`：无在途操作时清理 `apercus_gateway` 与插件自有 `api_key_custom`；连接在途、发起中或复读失败时只登记延迟失效；logout 在飞时返回 409 `binding_changed`，不登记、不清理。`/plan` 刷新 key 的 401 副作用相同，但冲突按该端点说明返回 409 `not_connected` |
+| 查询面 401 | `/keys`、`/models`、`/balance`、`/account-summary`：logout 在飞或内部 epoch 已变时返回 409 `binding_changed`，不登记、不清理；epoch 未变且无在途操作时清理 `apercus_gateway` 与插件自有 `api_key_custom`；连接在途、发起中或复读失败时只登记延迟失效。`/plan` 刷新 key 的 401 副作用相同，但冲突按该端点说明返回 409 `not_connected` |
 
 ## general-3. 错误信封与状态码
 
@@ -66,7 +66,7 @@
 | 502 | `binding_invalidated` | 数据面 401 且刷新无法恢复；仅 `/plan` |
 | 502 | `upstream_invalid_response` | 上游响应不合约，整包拒绝 |
 | 502 | `custom_source_write_failed` | Custom 源 key 明确未写入 |
-| 502 | `custom_source_write_partial` | Custom 源写入结果不确定 |
+| 502 | `custom_source_write_partial` | Custom 源 key 已写或写入结果不确定 |
 | 502 | `logout_local_clear_failed` | 退出时本地凭据清理失败 |
 | 504 | `upstream_timeout` | 上游超时且重试后仍超时；仅 `/plan` |
 | 500 | `internal_error` | 未归类内部错误 |
