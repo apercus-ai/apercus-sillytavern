@@ -1,6 +1,7 @@
 # 记忆检索 — 框架设计
 
 **状态：设计稿，未实现。** 本文只定义记忆检索的框架、数据与协议，不含实现代码。
+**待拍板：** 具体的数据结构、字段与工具定义（标题带「待拍板」的小节）尚未定稿，最终决策与设计由同伴负责，拍板前不得据此实现。
 **范围：** 事件摘要、token 压缩、删楼回滚、固定标签召回、搜索工具与原文注入。长期状态与画像见 `long-term-state.md`，助手见 `memory-assistant.md`。
 
 ## 1. 目标
@@ -28,7 +29,7 @@
 - `symbols.ignore` 是 `Symbol.for('ignore')` 运行时标记，JSON 持久化会丢失，不得作为持久化可见性字段。
 - 每个来源记录 `hiddenByMemory`，用于区分插件自动隐藏与用户自己隐藏；每个批次的隐藏区间由该批 Entry 来源的最小/最大 messageid 确定。
 
-### 2.2 存储
+### 2.2 存储（待拍板）
 
 ```text
 chat_metadata.apercus_memory = {
@@ -58,11 +59,14 @@ Entry {
   }],
   rev: number,
   s: string,                  // 一句话事件摘要
+  kind: Kind,                 // 事件类型，五选一（与 failures[].kind 不是同一字段）
+  importance: Importance,     // 重要性，三选一
+  when: string,               // 剧情内时间标签
   t: string[],                // 关键词
   e: string[],                // 事件要素
   entities: [{
     name: string,              // 统一叫法
-    type: 'person' | 'place' | 'item' | 'org' | 'other',
+    type: 'person' | 'place' | 'item' | 'other',
     aliases?: string[],        // 别名、昵称、头衔、译名
     note?: string              // 一句话说明，只写原文出现过的
   }],
@@ -71,6 +75,9 @@ Entry {
   ext?: Record<string, string | string[] | number | boolean>,
   status: 'ok' | 'stale' | 'orphan'
 }
+
+Kind = 'state_change' | 'promise' | 'reveal' | 'habit' | 'experience'
+Importance = 'core' | 'major' | 'normal'
 
 Recall {
   status: 'searching' | 'ready' | 'empty' | 'timeout',
@@ -85,9 +92,9 @@ Recall {
 - 每个批次的区间与其末端 `messageid/hash` 由该批 Entry 来源推导；`lastCompression` 缓存最近一批，供删楼事件快速核对。
 - 删楼提示只走 UI，不额外持久化；存储中不保存被删正文。
 - `entities` 是每条事件各自写出的实体；`p` / `l` 不是模型输出的独立字段，写入时由它投影得到，读取与过滤仍用 `p` / `l`。
-- 实体索引不单独存储，读取时由有效 Entry 的 `entities` 折叠：同名合并，别名归到统一叫法下，记类型、别名、首次与末次 `messageid`、出现的事件数。Entry 被回滚、删除或标 `stale/orphan` 后索引随之变化，不需要单独回滚。
+- 实体索引不单独存储，读取时由有效 Entry 的 `entities` 折叠：同名合并，别名归到统一叫法下，记类型、别名、首次与末次 `messageid`、出现的事件数；`type` 与 `note` 取最近一次出现的。Entry 被回滚、删除或标 `stale/orphan` 后索引随之变化，不需要单独回滚。
 
-### 2.3 摘要配置（`SUMMARY_CONFIG_SCHEMA`）
+### 2.3 摘要配置（`SUMMARY_CONFIG_SCHEMA`，待拍板）
 
 ```json
 {
@@ -123,7 +130,7 @@ Recall {
 - 待摘要楼必须未被有效 Entry 覆盖、未被 `excluded` 精确排除。
 - `stale` 事件按完整事件重摘，`keepVisible` 不阻止已压缩事件恢复。
 
-### 3.2 摘要协议
+### 3.2 摘要协议（待拍板）
 
 输入元数据：
 
@@ -139,6 +146,9 @@ Recall {
 {
   "messageids": [43, 44, 45],
   "s": "一句话事件摘要",
+  "kind": "reveal",
+  "importance": "major",
+  "when": "搬入新家的第二晚",
   "t": ["关键词"],
   "e": ["事件要素"],
   "entities": [
@@ -152,6 +162,9 @@ Recall {
 - 按事件切分，不机械逐楼摘要；一个事件可跨楼。
 - 所有输入 `messageid` 必须且只能出现在一个事件里，不重不漏。
 - `s` 不超过 200 字；`t` 最多 8 项、每项 32 字；`e` 最多 4 项、每项 80 字；`entities` 每事件最多 8 个，`name` 不超过 32 字，`aliases` 最多 4 个、每个不超过 32 字，`note` 不超过 40 字。
+- `kind` 五选一：`state_change` 状态变化、`promise` 约定承诺、`reveal` 信息揭示、`habit` 偏好习惯、`experience` 具体经历；归不进前四类的记 `experience`。
+- `importance` 三选一：`core` 核心、`major` 重要、`normal` 一般。
+- `when` 不超过 40 字：优先用原文日期或明确的事件定位，不写“今天、昨天”这类相对时间，不编造日期或间隔。
 - 只记录实际出现的内容，不推断、不补背景。
 - 请求带上当前实体索引的名称与别名，按最近出现排序并计入 `batchMaxTokens`；已有实体沿用统一叫法，确实新出现的才新建。
 - 承诺/约定作为已发生事件可以记，但不单独维护长期字段；长期状态由 `long-term-state.md` 负责。
@@ -226,7 +239,7 @@ Recall {
 - Gateway 必须按用途放行插件检索请求；未开放或无工具权益时按 `empty`，不降级为全量摘要注入，也不假装可用。
 - 搜索模型与助手共用隐藏原文读取能力，但助手不能借此读可见楼或跨聊天。
 
-### 4.3 工具定义
+### 4.3 工具定义（待拍板）
 
 #### `read_summaries`
 
@@ -234,11 +247,11 @@ Recall {
 
 | 项 | 值 |
 |---|---|
-| 参数 | `people?`、`places?`、`tags?`、`role?`、`q?`、`messageid_from?`、`messageid_to?`、`order?`（desc/asc） |
-| 返回 | `{items:[{id,messageids,rev,sources:[{messageid,role,npc?}],s,t,p,l,e,ext}],total}` |
-| 过滤 | 多个条件同时成立才命中，同一条件的多个值任一命中。`people/places` 匹配统一叫法或任一别名；`tags` 原文精确匹配；`q` 在 `s`、`t`、实体名与别名里做子串匹配（忽略大小写）；事件任一来源落在楼层区间即命中 |
+| 参数 | `people?`、`places?`、`tags?`、`kind?`、`min_importance?`、`role?`、`q?`、`messageid_from?`、`messageid_to?`、`order?`（desc/asc） |
+| 返回 | `{items:[{id,messageids,rev,sources:[{messageid,role,npc?}],s,kind,importance,when,t,e,entities,p,l,ext}],total}` |
+| 过滤 | 多个条件同时成立才命中，同一条件的多个值任一命中。`people/places` 匹配统一叫法或任一别名；`tags`、`kind` 原文精确匹配；`min_importance` 取 `normal` / `major` / `core`，命中不低于该等级的事件；`q` 在 `s`、`t`、`when`、实体名与别名（含 `item` / `other`）里做子串匹配（忽略大小写）；事件任一来源落在楼层区间即命中 |
 | 排序 | 默认按事件最大 messageid 降序 |
-| 边界 | 只返回有效 Entry；工具不做语义排序。不设条数或字符上限，唯一约束是结果要装得进本次搜索请求：按 token 估算超过当前连接上下文窗口的剩余额度（扣除系统提示、用户原话、工具定义与输出预留）时不截断，整体返回 `{error:"too_large",total,counts:{entities,tags}}`；`counts` 是命中集合里各实体、标签的事件数，模型加过滤后再调一次 |
+| 边界 | 只返回有效 Entry；工具不做语义排序。不设条数或字符上限，唯一约束是结果要装得进本次搜索请求：按 token 估算超过当前连接上下文窗口的剩余额度（扣除系统提示、用户原话、工具定义与输出预留）时不截断，整体返回 `{error:"too_large",total,counts:{entities,tags,kinds}}`；`counts` 是命中集合里各实体、标签、事件类型的事件数，模型加过滤后再调一次 |
 
 #### `read_entities`
 
@@ -263,7 +276,7 @@ Recall {
 
 1. 首轮 `tool_choice:'required'`，模型自己选：直接读摘要，或先读实体索引。
 2. 插件执行工具并回传结果；后续 `tool_choice:'auto'`。
-3. 模型可按实体、标签、楼层区间筛选，或在摘要不足时读少量隐藏原文。
+3. 模型可按实体、标签、事件类型、重要性、楼层区间筛选，或在摘要不足时读少量隐藏原文。
 4. 最终只接受 `{"messageids":[...]}`。
 5. 每个 messageid 映射回候选事件，并补齐该事件全部来源；无效编号忽略。
 6. 按事件去重，保留模型首次提及顺序，最多 3 个事件。
@@ -327,14 +340,14 @@ estimateVisibleStoryTokens(messages, { model, source })
 ### 5.5 调用与成本边界
 
 - 压缩：每批 1 次摘要请求；失败自动重试 1 次，单批最多 2 次。每轮最多 5 批，即每轮最多 10 次请求；到上限仍高于阈值时暂停，下一次触发继续。批次数由 token 预算决定，不设固定楼数。
-- 实体：随摘要在同一次请求里写出，不单独调用；索引随下一批压缩请求带回模型。
+- 实体与事件标签：`entities` 与 `kind` / `importance` / `when` 都随摘要在同一次请求里写出，不单独调用；实体索引随下一批压缩请求带回模型。
 - 召回：每次 recall 最多 5 轮生成请求、5 次工具调用，不重试；最坏 5 次请求。
 - 状态：每个角色每次触发 1 次分析请求；画像浅度/深度各 1 次。
 - 检索依赖网关工具调用权益；无权益时按 `empty`，不降级为全量摘要注入，也不伪造成功。
 - 超预算或额度不足：压缩暂停并保留失败；召回 `empty`；状态不推进 cursor。
 - 面板显示调用次数与 token 估算；不新增自动扩容或隐性重试。
 
-## 6. 助手工具契约
+## 6. 助手工具契约（待拍板）
 
 以下工具归记忆检索数据面，助手只按 `memory-assistant.md` 的权限与确认流程调用。
 
@@ -344,7 +357,7 @@ estimateVisibleStoryTokens(messages, { model, source })
 | `memory_search` | 读 | 复用结构化过滤，但包含 `stale` / `orphan` 并返回 `status`，供助手检查失效摘要 |
 | `memory_get` | 读 | 返回完整 Entry 与 Entry 结构定义 |
 | `read_entities` | 读 | 实体索引，与搜索模型共用同一读取 |
-| `memory_patch` | 写 | 改 `s/t/e/ext/entities`，必须带 `expected_rev`，系统字段只读 |
+| `memory_patch` | 写 | 改 `s`、`kind` / `importance` / `when`、`t` / `e`、`entities`、`ext`，必须带 `expected_rev`，系统字段只读 |
 | `memory_delete` | 写（确认） | 删除整个事件，取消插件自动隐藏并写来源墓碑；撤销逐来源校验 |
 | `memory_restore` | 写（确认） | 精确移除墓碑，不立即调模型 |
 | `memory_resummarize` | 写（批量确认） | 单事件保留来源集合；区间重摘可重新按事件切分；带 `snapshot_token` |
@@ -352,7 +365,7 @@ estimateVisibleStoryTokens(messages, { model, source })
 | `summary_config_get` | 读 | 返回配置、schema 与 rev |
 | `summary_config_patch` | 写 | 改开关、prompt、阈值与预算；prompt 的 dry_run 不写配置 |
 
-Entry 的编辑面只含 `s/t/e/ext/entities`；`p` / `l` 写入时由 `entities` 投影，不可直接改。`id`、`batchId`、`sources`、`messageid`、`hash`、`hiddenByMemory`、`rev`、`role`、`npc`、`status` 都是系统字段。
+Entry 的编辑面只含 `s`、`kind` / `importance` / `when`、`t` / `e`、`entities`、`ext`；`p` / `l` 写入时由 `entities` 投影，不可直接改。`id`、`batchId`、`sources`、`messageid`、`hash`、`hiddenByMemory`、`rev`、`role`、`npc`、`status` 都是系统字段。
 
 ## 7. 边界
 

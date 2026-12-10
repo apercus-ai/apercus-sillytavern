@@ -1,6 +1,7 @@
 # 记忆助手 — 框架设计
 
 **状态：设计稿，未实现。** 本文只定义助手的框架、工具编排与安全协议，不含实现代码。
+**待拍板：** 具体的数据结构与工具定义（标题带「待拍板」的小节）尚未定稿，最终决策与设计由同伴负责，拍板前不得据此实现。
 **范围：** 网关 Agent/MCP、工具调用、确认、撤销与审计。功能数据契约分别归 `memory-retrieval.md` 与 `long-term-state.md`。
 
 ## 1. 定位
@@ -23,7 +24,7 @@
 - 契约未落地前不实现、不伪造会话或工具结果。
 - 助手写工具与手动编辑复用同一套校验，不因为来自助手而放宽。
 
-## 3. 数据与工具契约
+## 3. 数据与工具契约（待拍板）
 
 ### 3.1 Schema 归属
 
@@ -100,7 +101,7 @@
 | 操作 | 权限 |
 |---|---|
 | 读摘要、状态、画像、配置、隐藏原文 | 允许 |
-| 改 `s/t/e`、`entities`、`ext`、状态核心字段、commit/rule 条目 | 允许，带修订号 |
+| 改 `s/t/e`、`kind` / `importance` / `when`、`entities`、`ext`、状态核心字段、commit/rule 条目 | 允许，带修订号 |
 | 增删核心 schema、内部 id、sources/messageid/hash/rev/role/npc/status | 禁止 |
 | 删除摘要、恢复墓碑、重摘、重建 | 确认后允许 |
 | 触达凭据、Authorization、浏览器 storage | 禁止 |
@@ -140,7 +141,7 @@
 ## 7. 与摘要配置的关系
 
 - prompt 只影响之后生成的摘要，已有 entries 不会自动变化。
-- prompt 必须保留 JSON 数组与 `messageids/s/t/e/entities` 约束，否则校验必然失败。
+- prompt 必须保留 JSON 数组与 `messageids/s/kind/importance/when/t/e/entities` 约束，否则校验必然失败。
 - 阈值与预算修改在下一次配置检查时生效，不主动重摘。
 - `dry_run` 只生成预览，不写配置、不写 entries、不隐藏楼。
 

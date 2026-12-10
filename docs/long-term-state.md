@@ -1,15 +1,16 @@
 # 长期状态与画像 — 框架设计
 
 **状态：设计稿，未实现。** 本文只定义长期状态与用户画像的框架、数据和协议，不含实现代码。
+**待拍板：** 具体的数据结构、字段与工具定义（标题带「待拍板」的小节）尚未定稿，最终决策与设计由同伴负责，拍板前不得据此实现；§9 的候选方案同样待拍板。
 **范围：** 角色长期字段、在场判定、动态注入、分析调度、手动编辑与画像学习。摘要与召回见 `memory-retrieval.md`，助手见 `memory-assistant.md`。
 
 ## 1. 目标
 
-为在场角色维护关系、约定、规则、当前剧情线和一句话变化原因；只注入当前可见场景相关的角色状态。用户画像记录用户希望模型如何总结与互动的偏好，供摘要生成、状态/画像分析和助手请求使用。
+为在场角色维护关系、约定、规则、硬事实、人物弧光和一句话变化原因（带起因楼层）；只注入当前可见场景相关的角色状态。用户画像记录用户希望模型如何总结与互动的偏好，供摘要生成、状态/画像分析和助手请求使用。
 
 长期状态与摘要是两条独立维护系统：摘要不维护长期字段，长期状态也不读取摘要。
 
-## 2. 状态数据模型
+## 2. 状态数据模型（待拍板）
 
 ### 2.1 存储
 
@@ -37,10 +38,11 @@ chat_metadata.apercus_state = {
 {
   "type": "object",
   "additionalProperties": false,
-  "required": ["rev", "why", "rel", "commit", "rule", "arc"],
+  "required": ["rev", "why", "rel", "commit", "rule", "facts", "arc"],
   "properties": {
     "rev": {"type": "integer", "minimum": 1, "readOnly": true},
     "why": {"type": "string", "minLength": 1, "maxLength": 80},
+    "whyFrom": {"type": "array", "maxItems": 2, "items": {"type": "integer", "minimum": 1}},
     "rel": {
       "anyOf": [
         {"type": "null"},
@@ -87,12 +89,39 @@ chat_metadata.apercus_state = {
         }
       }
     },
+    "facts": {
+      "type": "array",
+      "maxItems": 10,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["p", "o", "since"],
+        "properties": {
+          "p": {"enum": ["identity", "location", "injury", "possession", "restriction"]},
+          "o": {"type": "string", "maxLength": 60},
+          "since": {"type": "integer", "minimum": 1}
+        }
+      }
+    },
     "arc": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["text"],
+      "required": ["stage"],
       "properties": {
-        "text": {"type": "string", "maxLength": 120}
+        "stage": {"type": "string", "maxLength": 15},
+        "moments": {
+          "type": "array",
+          "maxItems": 5,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["text", "since"],
+            "properties": {
+              "text": {"type": "string", "maxLength": 60},
+              "since": {"type": "integer", "minimum": 1}
+            }
+          }
+        }
       }
     },
     "ext": {
@@ -113,11 +142,14 @@ chat_metadata.apercus_state = {
 ```
 
 - `rel:null` 表示关系未知，渲染时省略关系段；已知关系必须给出 `kind` 与 `since`。
-- `why` 是这次核心变化的一句话原因，不替代 `arc.text`，也不记录第二份剧情摘要。
+- `why` 是这次核心变化的一句话原因，不替代 `arc.stage`，也不记录第二份剧情摘要。
+- `whyFrom` 是引起这次核心变化的来源楼层，最多 2 个，与 `since` 同为 1 起序号；只用于面板按楼层反查摘要事件（减 1 得到 messageid），不参与注入过滤，分析请求也不读摘要。
+- `facts` 是该角色的硬事实：主体固定为该角色，`p` 走白名单，同一 `p` 只有一条，分析时覆盖写；不再成立的条目由分析删除。
+- `arc.stage` 是角色当前所处的阶段；`arc.moments` 是把角色推到这个阶段的关键时刻，按时间先后排列，每条写“发生了什么 → 改变了什么”。
 - 无核心变化时保留旧 block、旧 why 和旧 rev，只推进 cursor。
-- `since` 使用 1 起消息序号，即 `since = messageid + 1`；摘要工具使用 0 起 messageid，不能混用。
+- `since` 与 `whyFrom` 使用 1 起消息序号，即 `messageid + 1`；摘要工具使用 0 起 messageid，不能混用。
 - `rev` 由插件写回时递增；分析模型输出 schema 不含 `rev`。
-- 助手可按 schema 修改核心字段的值，增删 `commit` / `rule` 条目与 `ext` 字段；不能增删核心字段本身。
+- 助手可按 schema 修改核心字段的值，增删 `commit` / `rule` 条目、`facts` 条目、`arc.moments` 与 `ext` 字段；不能增删核心字段本身。
 
 ### 2.3 配置（`STATE_CONFIG_SCHEMA`）
 
@@ -160,8 +192,9 @@ chat_metadata.apercus_state = {
 2. 关系
 3. 约定
 4. 规则
-5. 当前剧情线
-6. `ext`
+5. 硬事实
+6. 人物弧光（阶段与关键时刻）
+7. `ext`
 
 过滤规则：
 
@@ -173,9 +206,9 @@ chat_metadata.apercus_state = {
 
 - 每个角色独立维护 cursor 与 busy 状态。
 - 触发方式：定期、手动；摘要 pipeline 不等待状态分析，互不失败传播。
-- 输入：cursor 之后最早的 `analysisWindow` 条消息，按 `chat[]` 原始楼层计算，包含被记忆隐藏的楼；用户与角色消息都算，每条最多 800 字。
-- 输出：核心字段覆盖式更新；`ext` 不被自动分析覆盖。
-- 成功后有核心变化写回新 block、递增 rev、生成 why；无变化也推进 cursor。`since` 记录建立时的楼层，不因后续删楼重写。
+- 输入：该角色当前 block（不含 `ext`），加 cursor 之后最早的 `analysisWindow` 条消息，按 `chat[]` 原始楼层计算，包含被记忆隐藏的楼；用户与角色消息都算，每条最多 800 字，每条带 `messageid`。
+- 输出：核心字段覆盖式更新；`ext` 不被自动分析覆盖。`facts` 与 `arc.moments` 由模型带着旧条目一起输出；同一 `p` 重复时插件保留最后一条，节点超过 5 条时保留最近的 5 条。
+- 成功后有核心变化写回新 block、递增 rev、生成 `why` 与 `whyFrom`；无变化也推进 cursor。`since` 与 `whyFrom` 记录建立时的楼层，不因后续删楼重写；面板反查不到对应摘要事件时不显示起因。
 - 失败不推进 cursor，下次重试；用户正在编辑时不自动覆盖。
 - 监听到 `MESSAGE_DELETED` 时，用 `scheduler.chatLength` 与当前 `chat.length` 的差值得到删除数量，各角色 cursor 回退该数量，最低到 0；0 表示从首楼开始，不表示首楼已分析。允许重复分析，但不跳过删楼前尚未处理的消息。随后更新 `chatLength`；重载后无法确定删除数量时将 cursor 归 0。
 - `scheduler` 记录回复数、上次定期触发位置与当前 `chatLength`；聊天加载、初始化、回复结束和删楼后都更新，避免重复分析并支持删楼游标回退。
@@ -184,7 +217,7 @@ chat_metadata.apercus_state = {
 
 ### 5.1 校验
 
-所有写入复用同一 validator：字段类型、长度、数组上限、id 模式、`since` 坐标、`rev` 与 `ext` 结构。助手写入额外检查 `expected_rev`，冲突时整次拒绝。
+所有写入复用同一 validator：字段类型、长度、数组上限、id 模式、`since` / `whyFrom` 坐标、`facts.p` 白名单、`rev` 与 `ext` 结构。助手写入额外检查 `expected_rev`，冲突时整次拒绝。
 
 ### 5.2 三个按钮
 
@@ -198,7 +231,7 @@ chat_metadata.apercus_state = {
 
 ## 6. 用户画像
 
-### 6.1 存储（`PROFILE_SCHEMA`）
+### 6.1 存储（`PROFILE_SCHEMA`，待拍板）
 
 ```text
 extension_settings.apercus_state_profile = {
@@ -280,7 +313,7 @@ extension_settings.apercus_state_profile = {
 - 摘要生成只把画像当偏好基线，不当剧情事实。
 - 画像只保存上述字段，不写 key、登录凭据或上游错误正文。
 
-## 7. 助手工具契约
+## 7. 助手工具契约（待拍板）
 
 | 工具 | 类型 | 说明 |
 |---|---|---|
@@ -300,3 +333,17 @@ extension_settings.apercus_state_profile = {
 - 状态块每轮按在场过滤注入，内容对用户可见可改。
 - 助手不读凭据、不写浏览器 storage、不触碰非本插件数据；所有写入可见、可撤销。
 - Gateway MCP 与用途授权以 Gateway 仓库 `docs/api/api.md` 为准，本仓库不单方面新增。
+
+## 9. 参考对照：LittleWhiteBox（待拍板）
+
+§2 里的弧光、硬事实和起因楼层参考了本机 ST 的 LittleWhiteBox 3.1.6 大总结与角色记忆文件（`modules/story-summary`）。下表列出对应关系，以及还没并进 §2 的候选；字段名、上限和是否采纳都由同伴拍板。
+
+| 方向 | LittleWhiteBox 的做法 | 本文对应 | 留给同伴 |
+|---|---|---|---|
+| 弧光 | 大总结存当前阶段（15 字内）、进度（0–100）和关键时刻列表；角色记忆文件写“阶段 + 节点（发生了什么 → 改变了什么）” | `arc.stage` + `arc.moments`（§2.2） | 进度没有客观口径，没有写进 §2；要不要保留由同伴定 |
+| 硬事实 | 事实是「主体｜谓词｜当前值」，核心约束不会被容量清理；谓词限定在身份、位置、伤势、持有物、持续限制 | `facts`（§2.2） | 撤销是否留痕：LittleWhiteBox 用撤销标记保留，本文暂由分析直接删除 |
+| 起因 | 关系记“最近一次改变它的事件”；事件带不超过两个直接起因 | `why` + `whyFrom`（§2.2） | — |
+| 当前处境 | 角色记忆文件有一句“现在的处境与想要什么” | 没有；`why` 只记变化原因 | 候选：加一句话字段，不超过 40 字，随分析覆盖写 |
+| 关系趋势 | 关系事实必须带固定趋势（破裂、厌恶、反感、陌生、投缘、亲密、交融） | `rel.kind` 仍是自由文本 | 候选：换成固定枚举，取值由同伴定 |
+| 规则失效 | 事实用撤销标记保留痕迹 | `commit` 有 `open / done / broken`；`rule` 只能新增或删除，失效后没有痕迹 | 候选：给 `rule` 条目加 `status: active / revoked` |
+| 秘密与未了之事 | 角色记忆文件单列秘密、承诺、债务、把柄、悬置威胁 | 承诺由 `commit` 覆盖；角色隐瞒的信息没有位置 | 候选：加 `secrets`，不超过 3 条；是否注入由同伴定 |
