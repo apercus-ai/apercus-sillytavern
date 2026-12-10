@@ -306,7 +306,7 @@ memory-1 到 memory-4 摘自 #4 引入的三篇设计稿（`docs/memory-retrieva
 | `state_get` / `state_validate` | 读 | 状态与渲染文本 / 只校验不写 |
 | `state_patch` | 写（确认） | 按 schema 改核心字段、commit/rule 条目与 ext，带 `expected_rev` |
 | `state_analyze` | 写（确认） | 触发一次分析，只改核心字段 |
-| `profile_get` | 读 | 画像全文、条目、locked 与 `PROFILE_SCHEMA` |
+| `profile_get` | 读 | 完整 PROFILE 对象（含 `entries`、`locked`、`updatedAt`）与 `PROFILE_SCHEMA` |
 | `profile_patch` | 写（确认） | 改 `text`/`guidance`/条目，带 `expected_updatedAt`；直接改 `text` 同时写 `guidance` 并锁定 |
 | `profile_resume_auto` / `profile_reset` | 写（确认） | 恢复自动维护 / 重置画像；带 `expected_updatedAt` |
 | `chat_context` / `read_entities` / `read_hidden_floors` / `docs_search` | 读 | 助手上下文、实体索引、隐藏原文、文档检索 |
@@ -318,9 +318,9 @@ memory-1 到 memory-4 摘自 #4 引入的三篇设计稿（`docs/memory-retrieva
 
 | 数据 | 说明 |
 |---|---|
-| `chat_metadata.apercus_state` | `schema`、`blocks`、`cursors`、`scheduler`、`recentDiffs`、`previous`、`history`、`config` |
+| `chat_metadata.apercus_state` | `schema`、`epoch`、`blocks`、`cursors`、`scheduler`、`recentDiffs`、`previous`、`history`、`config` |
 | `StateBlock` | `rev/why/whyFrom/rel/commit/rule/arc/ext` |
-| `StateConfig` | `rev/enabled/everyNReplies/maxCommit/maxRule/maxInjectChars/analysisWindow` |
+| `StateConfig` | `rev/enabled/everyNReplies/maxCommit/maxRule/maxInjectChars/analysisWindow/presenceWindowTokens` |
 | `extension_settings.apercus_state_profile` | `schema/text/guidance/entries/locked/shallowCount/updatedAt` |
 
 写协议：接受旧快照的助手写入带 `expected_rev` 或 `expected_updatedAt`；`state_analyze` 基于当前状态执行，不带快照。`memory_resummarize` 批量重摘先 `dry_run` 返回 `snapshot_token`，正式执行重新核对 rev 与来源 hash。完整 schema 见 `long-term-state.md`。
