@@ -29,7 +29,7 @@ chat_metadata.apercus_state = {
 ```
 
 - 键是角色头像文件名；`CHARACTER_RENAMED` 触发时同步迁移当前聊天的 `blocks`、`cursors`、`previous`、`recentDiffs` 及历史记录中的角色键，并递增 `apercus_state.epoch`，在途分析结果按旧 epoch 丢弃，避免写回旧键。
-- `epoch` 在聊天切换/加载时递增；用户删除/批量截断确认来源缺失时与回滚一并递增，在途分析结果按旧 epoch 丢弃。`MESSAGE_DELETED` 的临时占用（单聊重生成先删尾楼、群聊重生成先删尾部 AI 消息、toolcall 占位清理；`continue` 不删楼）不递增。
+- `epoch` 在聊天切换/加载时递增；确认删除（删除后长度仍短于记录）时与游标回退一并递增，在途分析结果按旧 epoch 丢弃。`MESSAGE_DELETED` 的临时占用（单聊重生成先删尾楼、群聊重生成先删尾部 AI 消息、toolcall 占位清理恢复原长；`continue` 不删楼）不递增。待核对窗口打开期间在途分析结果直接丢弃，不等 epoch 递增。
 - 其它已关闭的聊天不在改名那一刻迁移：打开聊天时按可见消息的 `original_avatar` 归一旧键，找不到对应角色的旧键提示用户迁移或丢弃（口径待拍板）。
 - `recentDiffs` 最多 3 条，只存手动「应用」时的状态字段改前/改后值。
 - `history` 最多 20 条，只记状态变化元数据：`kind` 是写入来源（`apply` / `assistant` / `analyze`），`from` / `to` 是写前 / 写后的 `rev`；纯「保存」不写这两类记录。
@@ -188,12 +188,12 @@ chat_metadata.apercus_state = {
 - 触发方式：定期、手动；摘要 pipeline 不等待状态分析，互不失败传播。
 - 输入：该角色当前 block（不含 `ext`），加从 cursor 起（含 cursor）最早的 `analysisWindow` 条消息，按 `chat[]` 原始楼层计算，包含被记忆隐藏的楼；用户与角色消息都算，每条最多 800 字，每条带 `messageid`。画像 `text` 作为独立偏好基线下发，不与剧情消息混合，不作为剧情事实。首次分析以空 baseline 为输入，base rev=0，模型必须输出完整核心字段（`why` 不得为空）；写回前若仍无 block 才创建 rev=1 的初始 block，若期间已有 block（用户手动创建）则丢弃本次结果、不推进 cursor。首窗无核心变化、模型无法给出完整核心字段时按 `invalid_output` 处理，不建 block、不推进 cursor。
 - 输出：核心字段覆盖式更新；`ext` 不被自动分析覆盖。`arc.moments` 由模型带着旧节点一起输出，超过 5 条时插件保留最近的 5 条。写回前把校验后的输出（`since` / `whyFrom` 还原为 1 起）与旧 block（去掉 `rev`）做结构化深比较；完全相等才按无变化处理，否则写回并 `rev` +1。
-- 成功后有核心变化写回新 block、递增 rev、生成 `why` 与 `whyFrom`；无变化也推进 cursor。`since` 记录建立时的楼层，不因后续删楼重写；`whyFrom` 在确认用户删除/批量截断后清空为 `[]`（required 字段不得删除），避免指到别的事件；面板反查不到对应摘要事件时不显示起因。
+- 成功后有核心变化写回新 block、递增 rev、生成 `why` 与 `whyFrom`；无变化也推进 cursor。`since` 记录建立时的楼层，不因后续删楼重写；`whyFrom` 在长度确认删除后清空为 `[]`（required 字段不得删除），避免指到别的事件；面板反查不到对应摘要事件时不显示起因。
 - cursor 是下一条待分析消息下标；推进时取最后一条已分析 messageid + 1（0 起）。
 - 分析开始时记录 base rev（首次分析为 0）与发起时的 `epoch`；写回前在锁内复核 rev 未变、epoch 未变，任一变化就丢弃本次结果、不覆盖；「用户正在编辑」指面板存在未保存修改，编辑期间不自动写回。
 - 失败或用户正在编辑导致未写回时不推进 cursor，下次重试；编辑期间可保留结果待结束后重试，但不按成功推进。只有写回成功（含无变化）才推进 cursor。
-- `MESSAGE_DELETED` 不按生成类型分流，也不立即回退：该事件还来自单聊重生成先删尾楼、群聊重生成先删尾部 AI 消息（随后以 `normal` 生成，看不到 `regenerate` 类型）、模型只返回 `tool_calls` 时的占位清理（`continue` 不删楼）。收到只标记待核对，在下一次分析派单或请求拼装前、且当前没有生成在途时核对 `scheduler.chatLength` 与当前 `chat.length`：长度已恢复（差值 ≤ 0）视为临时占用，不回退 cursor、不清 `whyFrom`、不递增 epoch，只更新 `chatLength`；仍短于记录长度才确认为删除，执行回退——各角色 cursor 按差值回退，最低到 0；0 表示从首楼开始，不表示首楼已分析；允许重复分析，但不跳过删楼前尚未处理的消息；随后更新 `chatLength`，各 block 的 `whyFrom` 一并清空为 `[]`，避免指到别的事件；同时递增 `apercus_state.epoch` 与 `apercus_memory.epoch`（两处同步，同一待核对窗口只执行一次），在途搜索与状态分析结果按旧 epoch 丢弃。toolcall 占位清理造成的长度净减少按确认删除同一处理（cursor 回退一条、清 `whyFrom`），只多一次重复分析，不跳消息。重载后若 `scheduler.chatLength` 与当前 `chat.length` 不一致，将 cursor 归 0 并清空各 block 的 `whyFrom` 为 `[]`。
-- `scheduler` 记录回复数、上次定期触发位置与当前 `chatLength`；聊天加载、初始化、回复结束和删楼后都更新，避免重复分析并支持删楼游标回退。非回复新增（impersonate、`/sys`、`/send`）不触发定期计数；`chatLength` 按当前 `chat.length` 重算。中部插入（`/sys at` 等）只使长度变大、不发 `MESSAGE_DELETED`，游标仍指向原下标：插入点在游标之后不影响已分析区间，插入点在游标之前则游标后错位、漏掉插入楼。插入无事件可循，无法定位插入点；下次分析触发前若长度增长超出同期回复数能解释的范围，按来源不明的位移处理，把游标回退到 block 的 `whyFrom` 最早记录楼层（无记录则回退到 0）重新分析并清 `whyFrom`，宁可重复分析不跳楼。
+- `MESSAGE_DELETED` 不按生成类型分流：该事件还来自单聊重生成先删尾楼、群聊重生成先删尾部 AI 消息（随后以 `normal` 生成，看不到 `regenerate` 类型）、模型只返回 `tool_calls` 时的占位清理（`continue` 不删楼）。事件到达时快照删除后的 `chat.length` 并置待核对标志，待核对期间在途分析结果一律丢弃、不写回、不推进 cursor。若当前没有生成在途，立即核对：用 `scheduler.chatLength − 事件时快照长度` 得删除数（差值 ≤ 0 视为临时占用：不回退 cursor、不清 `whyFrom`、不递增任一 epoch，只更新 `chatLength`；toolcall 占位恢复原长即属此类，无净减少）。若生成在途，只在本生成 `GENERATION_ENDED` / `GENERATION_STOPPED` 后、回复结束更新 `chatLength` 之前用事件时快照长度核对——核对完成前不再重基线 `chatLength`，下一轮用户消息不参与该窗口的判定。差值 > 0 才确认为删除：各角色 cursor 按删除数回退，最低到 0（0 表示从首楼开始，不表示首楼已分析；允许重复分析，不跳过删楼前尚未处理的消息），随后更新 `chatLength`，各 block 的 `whyFrom` 清空为 `[]`；同窗口只递增一次 `apercus_state.epoch`。本模块确认的是长度，不判摘要来源是否缺失；`apercus_memory.epoch` 只由记忆检索确认来源缺失时与回滚一并递增，用户只删未压缩尾楼时状态 epoch 递增而记忆 epoch 不动。重载后若 `scheduler.chatLength` 与当前 `chat.length` 不一致，将各角色 cursor 归 0 并清空各 block 的 `whyFrom` 为 `[]`。
+- `scheduler` 记录回复数、上次定期触发位置与当前 `chatLength`；聊天加载、初始化、回复结束和删楼后都更新，避免重复分析并支持删楼游标回退。非回复新增（impersonate、`/sys`、`/send`）不触发定期计数；`chatLength` 按当前 `chat.length` 重算。中部插入（`/sys at`、`/sendas at`）在 splice 后发 `MESSAGE_SENT` / `MESSAGE_RECEIVED` 并重载聊天（走 `CHAT_LOADED`），不发 `MESSAGE_DELETED`：插入后重载时先比对记录长度与当前长度，不一致按重载规则各角色 cursor 归 0 并清 `whyFrom`，再重基线 `chatLength`；长度一致才视为同布局加载，不回退。复制单条消息（copy）只 splice、不发事件：插入点在游标之后不影响，插入点在游标之前使游标后错位并漏掉插入楼；copy 无事件可循，下次分析触发前若长度增长超出同期正常新增（用户消息、回复、非回复新增）能解释的范围，按来源不明的位移处理，各角色 cursor 归 0 重新分析并清 `whyFrom`，宁可重复分析不跳楼。
 - `replyCount` 在每次回复结束后 +1；`replyCount - lastPeriodic >= everyNReplies` 时，为所有在场角色各触发一次分析（无 block 的角色按首次分析走空 baseline）。`lastPeriodic` 只在所有触发角色都成功时更新，部分失败时保持旧值；下次触发只对 cursor 未到末尾或上次失败的角色发起，cursor 已到末尾且上次成功的角色跳过，不重复请求。失败不推进 cursor。
 
 ## 5. 校验与手动编辑
