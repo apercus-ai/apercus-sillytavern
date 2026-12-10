@@ -38,7 +38,7 @@
 | `POST /connect` | `finally` 结算延迟失效，可能清理已撤销凭据的信封 |
 | `GET /connect/status` | 入口与 `finally` 各结算一次延迟失效。批准后写 `apercus_gateway`：换账号或换 key 时先删旧绑定在 Custom 源里的插件自有 key，没清干净就不覆盖信封；写库失败保留取件重试；logout 在飞或世代变化时丢弃取件并返回 `invalid` |
 | `POST /apply-model` | 写 `api_key_custom` 与信封 `custom_keys`；超过 8 个时淘汰最旧的 key 并删除其 Custom 条目，清不掉就拒绝写入 |
-| `POST /plan` | 数据面 401 时刷新信封（同样受 8 把 key 上限约束）并尽力同步 Custom；刷新时撞到查询面 401 且 logout 在飞或连接在途、发起中，只登记延迟失效，不当场清理 |
+| `POST /plan` | 数据面 401 时刷新信封（同样受 8 把 key 上限约束）并尽力同步 Custom；刷新时撞到查询面 401 且连接在途或发起中，只登记延迟失效，不当场清理；logout 在飞时不登记、不清理（清理归 logout 收尾），直接按冲突回答 |
 | `POST /logout` / `POST /release-custom-key` | 清理插件自有凭据 |
 | 查询面 401 | 无在途操作时清理 `apercus_gateway` 与插件自有 `api_key_custom`；连接在途、发起中或复读失败时只登记延迟失效 |
 
@@ -140,7 +140,7 @@
 | `username?` | string | `authorized` 时可选 |
 | `write_retry?` | object | `{attempt,max:4}`，写库重试时出现 |
 
-服务端至少间隔 5 秒轮询；`authorized` / `invalid` 为终态。无会话、无记录或存在失效标记（含 logout 在飞）时返回 `invalid`。
+服务端至少间隔 5 秒轮询；`authorized` / `invalid` 为终态。无会话、无记录或存在失效标记（含 logout 在飞）时返回 `invalid`。其中“logout 在飞返回 invalid”为待实现行为：当前无会话轮询在清盘完成前仍按现有信封回答 `authorized`，待 #3 的后续修复闭环。
 
 错误：401 / 403 / 502。
 
@@ -173,13 +173,13 @@
 
 ### plugin-2.1 GET `/keys`
 
-成功 200：`{keys:[{id,name,masked,status}], auth_generation?}`。最多 100 条，不含明文 key；任一条目带 `key` / `secret` / `plaintext` 字段时整包拒绝（502 `upstream_invalid_response`），不做字段过滤。
+成功 200：`{keys:[{id,name,masked,status}], auth_generation?}`。最多 100 条，不含明文 key；任一条目带 `key` / `secret` / `plaintext` 字段时整包拒绝（502 `upstream_invalid_response`），不做字段过滤。`id` / `name` / `masked` / `status` 各 ≤512 字符，越界整包 502。
 
 错误：401 / 403 / 409 / 429 / 502。
 
 ### plugin-2.2 GET `/models`
 
-成功 200：`{items:[{name,protocol_faces,modality?,capabilities?,classification_name?}], auth_generation?}`。最多 500 条；`protocol_faces` 允许 `chat`、`responses`、`anthropic`、`image`、`tts`、`embedding`、`video`，出现未知值或超过 500 条时整包拒绝（502 `upstream_invalid_response`）；包体超限按 502 `upstream_unavailable`。目录展示不等于可连接。
+成功 200：`{items:[{name,protocol_faces,modality?,capabilities?,classification_name?}], auth_generation?}`。最多 500 条；`protocol_faces` 允许 `chat`、`responses`、`anthropic`、`image`、`tts`、`embedding`、`video`，出现未知值或超过 500 条时整包拒绝（502 `upstream_invalid_response`）；`modality` 只接受 `text`、`image`、`embedding`、`tts`、`video`，未知值同样整包 502；`name` ≤512、`capabilities` ≤8192、`classification_name` ≤512 字符；包体超限按 502 `upstream_unavailable`。目录展示不等于可连接。
 
 错误：401 / 403 / 409 / 429 / 502。
 
@@ -194,7 +194,7 @@
 | `needs_refresh` | boolean | 是否需要刷新 |
 | `wallet_source` | string | 固定 `pass` |
 | `wallet_stale` | boolean | 余额是否陈旧 |
-| `observed_at` | string | ISO 8601 |
+| `observed_at` | string | ISO 8601；可解析时间字符串且 ≤64 字符，越界整包 502 |
 | `penalty_input_threshold`、`penalty_multiplier` | string | 非法值由 UI 降级显示 |
 | `auth_generation?` | string | 插件附加的绑定世代，见本节开头 |
 
@@ -247,7 +247,7 @@
 
 成功 200：`{text}`。
 
-上游超时、连接失败或 5xx 重试一次；仍超时 → 504 `upstream_timeout`，其余 → 502。数据面 401 时刷新一次 key 后重试；刷新无法进行、刷新失败，或重试仍 401 → 502 `binding_invalidated`。无绑定或登录已失效 → 409。刷新时撞到查询面 401 也返回 409：没有在途操作就当场清理登录；logout 在飞、连接在途或发起中、复读失败时只登记延迟失效。刷新路径上世代已变 → 409，不写信封。
+上游超时、连接失败或 5xx 重试一次；仍超时 → 504 `upstream_timeout`，其余 → 502。数据面 401 时刷新一次 key 后重试；刷新无法进行、刷新失败，或重试仍 401 → 502 `binding_invalidated`。无绑定或登录已失效 → 409。刷新时撞到查询面 401 也返回 409：没有在途操作就当场清理登录；logout 在飞时不登记、不清理，直接按冲突回答；连接在途或发起中、复读失败时只登记延迟失效。刷新路径上世代已变 → 409，不写信封。
 
 错误：401 / 403 / 409 / 422 / 429 / 502 / 504。
 
