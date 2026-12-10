@@ -29,7 +29,7 @@ chat_metadata.apercus_state = {
 ```
 
 - 键是角色头像文件名；`CHARACTER_RENAMED` 触发时同步迁移当前聊天的 `blocks`、`cursors`、`previous`、`recentDiffs` 及历史记录中的角色键，并递增 `apercus_state.epoch`，在途分析结果按旧 epoch 丢弃，避免写回旧键。
-- `epoch` 在聊天切换/加载与删楼回滚时递增，在途分析结果按旧 epoch 丢弃。
+- `epoch` 在聊天切换/加载与用户删除/批量截断时递增，在途分析结果按旧 epoch 丢弃；regenerate / continue 的临时删除不递增。
 - 其它已关闭的聊天不在改名那一刻迁移：打开聊天时按可见消息的 `original_avatar` 归一旧键，找不到对应角色的旧键提示用户迁移或丢弃（口径待拍板）。
 - `recentDiffs` 最多 3 条，只存手动「应用」时的状态字段改前/改后值。
 - `history` 最多 20 条，只记状态变化元数据：`kind` 是写入来源（`apply` / `assistant` / `analyze`），`from` / `to` 是写前 / 写后的 `rev`；纯「保存」不写这两类记录。
@@ -127,7 +127,7 @@ chat_metadata.apercus_state = {
 - `whyFrom` 是引起这次核心变化的来源楼层，最多 2 个，与 `since` 同为 1 起序号；只用于面板按楼层反查摘要事件（减 1 得到 messageid），不参与注入过滤，分析请求也不读摘要。
 - `arc.stage` 是角色当前所处的阶段；`arc.moments` 是把角色推到这个阶段的关键时刻，按时间先后排列，每条一句话，写“发生了什么 → 改变了什么”。
 - 无核心变化时保留旧 block、旧 why 和旧 rev，只推进 cursor。
-- `since` 与 `whyFrom` 使用 1 起消息序号，即 `messageid + 1`；摘要工具使用 0 起 messageid，不能混用。分析模型输出 0 起 messageid，插件写回时对所有 `since` / `whyFrom` 统一 +1。
+- `since` 与 `whyFrom` 使用 1 起消息序号，即 `messageid + 1`；摘要工具使用 0 起 messageid，不能混用。分析请求内一律 0 起：输入 baseline 的 `since` / `whyFrom` 先 −1，模型输出 0 起，插件写回时对所有 `since` / `whyFrom` 统一 +1；保留项不得把 1 起值原样带回。
 - `rev` 由插件写回时递增；分析模型输出 schema 为 §2.2 去掉 `rev` 与 `ext`，且 `since` / `whyFrom` 的 `minimum` 改为 0。校验按模型输出的 0 起坐标执行，+1 只在写回存储时发生。
 - 助手可按 schema 修改核心字段的值，增删 `commit` / `rule` 条目、`arc.moments` 与 `ext` 字段；不能增删核心字段本身。
 
@@ -165,7 +165,7 @@ chat_metadata.apercus_state = {
 
 ### 3.2 注入
 
-每个在场角色一条扩展注入，key 为 `apercus_state_<avatar>`，位置 `IN_CHAT`、role `system`、depth 4（取值待拍板），排在 recall 块之后；`filter` 返回该角色当前是否在场。角色离开场景时不注入，重新出现时自动恢复。
+每个在场角色一条扩展注入，key 为 `apercus_state_<avatar>`，位置 `IN_CHAT`、role `system`、depth 4（取值待拍板），排在 recall 块之后；`filter` 返回该角色当前是否在场。角色离开场景时不注入，重新出现时自动恢复。`CHAT_CHANGED` / 重载会清空 ST 的 `extension_prompts`（`clearChat`），状态块与 recall 注入需在下一次请求拼装前重设。
 
 渲染顺序：
 
@@ -186,14 +186,14 @@ chat_metadata.apercus_state = {
 
 - 每个角色独立维护 cursor 与 busy 状态。
 - 触发方式：定期、手动；摘要 pipeline 不等待状态分析，互不失败传播。
-- 输入：该角色当前 block（不含 `ext`），加从 cursor 起（含 cursor）最早的 `analysisWindow` 条消息，按 `chat[]` 原始楼层计算，包含被记忆隐藏的楼；用户与角色消息都算，每条最多 800 字，每条带 `messageid`。首次分析以空 baseline 为输入，base rev=0，模型输出完整核心字段；写回前若仍无 block 才创建 rev=1 的初始 block，若期间已有 block（用户手动创建）则丢弃本次结果、不推进 cursor。
+- 输入：该角色当前 block（不含 `ext`），加从 cursor 起（含 cursor）最早的 `analysisWindow` 条消息，按 `chat[]` 原始楼层计算，包含被记忆隐藏的楼；用户与角色消息都算，每条最多 800 字，每条带 `messageid`。首次分析以空 baseline 为输入，base rev=0，模型必须输出完整核心字段（`why` 不得为空）；写回前若仍无 block 才创建 rev=1 的初始 block，若期间已有 block（用户手动创建）则丢弃本次结果、不推进 cursor。首窗无核心变化、模型无法给出完整核心字段时按 `invalid_output` 处理，不建 block、不推进 cursor。
 - 输出：核心字段覆盖式更新；`ext` 不被自动分析覆盖。`arc.moments` 由模型带着旧节点一起输出，超过 5 条时插件保留最近的 5 条。
-- 成功后有核心变化写回新 block、递增 rev、生成 `why` 与 `whyFrom`；无变化也推进 cursor。`since` 记录建立时的楼层，不因后续删楼重写；`whyFrom` 在 `MESSAGE_DELETED` 后清空为 `[]`（required 字段不得删除），避免指到别的事件；面板反查不到对应摘要事件时不显示起因。
+- 成功后有核心变化写回新 block、递增 rev、生成 `why` 与 `whyFrom`；无变化也推进 cursor。`since` 记录建立时的楼层，不因后续删楼重写；`whyFrom` 在用户删除（非 regenerate / continue 的临时删除）后清空为 `[]`（required 字段不得删除），避免指到别的事件；面板反查不到对应摘要事件时不显示起因。
 - cursor 是下一条待分析消息下标；推进时取最后一条已分析 messageid + 1（0 起）。
 - 分析开始时记录 base rev（首次分析为 0）与发起时的 `epoch`；写回前在锁内复核 rev 未变、epoch 未变，任一变化就丢弃本次结果、不覆盖；「用户正在编辑」指面板存在未保存修改，编辑期间不自动写回。
 - 失败或用户正在编辑导致未写回时不推进 cursor，下次重试；编辑期间可保留结果待结束后重试，但不按成功推进。只有写回成功（含无变化）才推进 cursor。
-- 监听到 `MESSAGE_DELETED` 时，用 `scheduler.chatLength` 与当前 `chat.length` 的差值得到删除数量，各角色 cursor 回退该数量，最低到 0；0 表示从首楼开始，不表示首楼已分析。允许重复分析，但不跳过删楼前尚未处理的消息。随后更新 `chatLength`；删楼后楼层会重排，各 block 的 `whyFrom` 一并清空，避免指到别的事件；重载后无法确定删除数量时将 cursor 归 0。同时递增 `apercus_state.epoch`（与 `apercus_memory.epoch` 同步），在途分析结果按旧 epoch 丢弃。
-- `scheduler` 记录回复数、上次定期触发位置与当前 `chatLength`；聊天加载、初始化、回复结束和删楼后都更新，避免重复分析并支持删楼游标回退。
+- `MESSAGE_DELETED` 分两类：regenerate / continue 时 ST 会先删最后一条再生成，这是临时删除，不回退 cursor、不清 `whyFrom`、不递增 epoch；只有用户删除或批量截断才执行回退。判定用 `GENERATION_STARTED` 的 type 与生成进行中标志，无法判定时按用户删除处理。执行时用 `scheduler.chatLength` 与当前 `chat.length` 的差值得到删除数量，各角色 cursor 回退该数量，最低到 0；0 表示从首楼开始，不表示首楼已分析。允许重复分析，但不跳过删楼前尚未处理的消息。随后更新 `chatLength`；删楼后楼层会重排，各 block 的 `whyFrom` 一并清空为 `[]`，避免指到别的事件；重载后无法确定删除数量时将 cursor 归 0。同时递增 `apercus_state.epoch` 与 `apercus_memory.epoch`（两处同步，同一删除事件只执行一次），在途搜索与状态分析结果按旧 epoch 丢弃。
+- `scheduler` 记录回复数、上次定期触发位置与当前 `chatLength`；聊天加载、初始化、回复结束和删楼后都更新，避免重复分析并支持删楼游标回退。非回复新增（impersonate、`/sys`、`/send`）不触发定期计数；`chatLength` 按当前 `chat.length` 重算，差值不为正时不回退 cursor。
 - `replyCount` 在每次回复结束后 +1；`replyCount - lastPeriodic >= everyNReplies` 时，为所有在场角色各触发一次分析（无 block 的角色按首次分析走空 baseline），触发后 `lastPeriodic = replyCount`；失败不更新 `lastPeriodic`，也不推进 cursor。
 
 ## 5. 校验与手动编辑

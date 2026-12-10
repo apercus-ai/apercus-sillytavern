@@ -31,7 +31,7 @@
 | 契约 | 归属 |
 |---|---|
 | 记忆存储、Entry、`SUMMARY_CONFIG_SCHEMA` | `memory-retrieval.md` §2 |
-| `read_summaries` / `read_entities` / `read_hidden_floors` | `memory-retrieval.md` §4 |
+| `read_summaries`（搜索模型）/ `read_entities` / `read_hidden_floors` | `memory-retrieval.md` §4 |
 | 状态存储、StateBlock、`STATE_CONFIG_SCHEMA` | `long-term-state.md` §2 |
 | `PROFILE_SCHEMA` | `long-term-state.md` §6 |
 | `SUMMARY_EVENT_SCHEMA`（摘要输出） | `memory-retrieval.md` §3.2；由插件内置，不取自用户可改的 `prompt` |
@@ -74,6 +74,7 @@
 - 所有接受旧快照的写工具带 `expected_rev` 或 `expected_updatedAt`；`summary_config_patch` 带 `expected_rev`，`profile_patch` / `profile_resume_auto` / `profile_reset` 带 `expected_updatedAt`，对不上整次拒绝。
 - `plugin_config` 的 `rev` 来自 `StateConfig.rev`（`long-term-state.md` §2.3），由插件写回时递增，不在可改属性内。
 - 对不上返回冲突，助手必须重新读，不能用旧快照覆盖新编辑。
+- `memory_delete` / `memory_restore` 按事件 id 与来源 hash 校验，不要求 `expected_rev`；撤销删除按 §4.3 重新定位来源。
 - 批量重摘先 `dry_run` 返回 `snapshot_token`；正式执行重新核对所有涉及条目的 rev 与来源 hash，任一变化整批拒绝。
 - `state_analyze` 基于当前状态执行，不使用外部快照，由插件写回时递增 rev。
 - `dry_run` 是 `memory_resummarize` / `memory_rebuild_all` / `summary_config_patch` 的入参；`dry_run` 返回 `snapshot_token`（摘要与配置），正式调用带回它。`summary_config_patch` 同时带 `expected_rev`：token 校验预览快照，`expected_rev` 校验当前修订，两者分别拒绝。
@@ -86,7 +87,7 @@
 | 直接改画像 text/guidance、触发锁定 | 必须确认 |
 | 删除摘要、恢复索引、重摘、重建全部 | 必须二次确认 |
 | `state_analyze` | 必须确认 |
-| 改开关、阈值、预算 | 必须确认 |
+| 改开关、prompt、阈值、预算 | 必须确认 |
 | 恢复自动维护、重置画像 | 必须确认 |
 | 只读查询、校验、dry_run | 不需要确认，不写数据 |
 
@@ -104,7 +105,7 @@
 
 | 操作 | 权限 |
 |---|---|
-| 读摘要、状态、画像、配置、隐藏原文 | 允许 |
+| 读摘要、状态、画像、配置、隐藏原文、当前聊天可见楼（`chat_context`） | 允许 |
 | 改 `s/t/e`、`kind` / `importance` / `when`、`entities`、`ext`、状态核心字段、commit/rule 条目 | 允许，带修订号 |
 | 增删核心 schema、内部 id、sources/messageid/hash/rev/role/npc/status | 禁止 |
 | 删除摘要、恢复墓碑、重摘、重建 | 确认后允许 |
