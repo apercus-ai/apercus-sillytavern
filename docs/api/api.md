@@ -15,11 +15,11 @@
 | 身份 | 只取 ST 注入的 `req.user.directories`；不读请求中的 user id，不回落默认用户 |
 | 凭据 | 服务端只写 `apercus_gateway` 与 `api_key_custom`；写失败不标记已授权 |
 | 上游目标 | 只有编译期常量：网关 `https://gateway.apercus.ai`、数据面 `https://api.apercus.ai`；禁止请求方覆盖，不跟随重定向 |
-| 上游响应体 | 成功响应默认上限 512 KiB；网关面超限按 502 `upstream_unavailable`，`/plan` 超限按 502 `upstream_invalid_response`；超限正文不解析、不回显；非 2xx 的状态码不因读体失败改写 |
+| 上游响应体 | 成功响应默认上限 512 KiB；网关面超限按 502 `upstream_unavailable`，`/plan` 超限按 502 `upstream_invalid_response`；超限正文不解析、不回显。非 2xx 先快照状态码，读错误体失败只当拿不到 code；账户摘要按 plugin-2.4 的白名单决定透传 403/503 或折叠 502 |
 | 网关字段 | 查询面会投影或透传网关字段。本文只描述插件自己的投影与校验：字段名、类型、插件写死的取值和格式上限；字段的业务语义、合法取值与业务错误码以 Gateway 契约为准，不在本仓库定义 |
 | 浏览器 | 不写 `localStorage`/`sessionStorage`；不保存或回显原始 key、登录凭据、`Authorization`、Cookie |
 | 状态分层 | 「已授权」不等于「已连接」；`connected` 恒 `false`，酒馆连接态由 UI 读取 ST |
-| 世代 | API 字段 `auth_generation` 是持久化账号代际，非空字符串、≤64、不含控制字符；重绑时更新，普通写入原样保留，老记录缺失时由服务端惰性回填。服务端内存中的绑定状态 epoch 不对外暴露；`binding_changed` 在后者变化，或服务端无法确认绑定仍属本请求时返回。重绑会同时更新二者；`binding_changed` 不保证 `auth_generation` 未变，客户端不得假设其未变 |
+| 世代 | API 字段 `auth_generation` 是持久化账号代际，非空字符串、≤64、不含控制字符；重绑时更新，普通写入原样保留，老记录缺失时由服务端惰性回填。服务端内存中的绑定状态 epoch 不对外暴露。查询面（`/keys`、`/models`、`/balance`、`/account-summary`）在 epoch 变化或无法确认绑定仍属本请求时返回 `binding_changed`；写面（`/connect`、`/apply-model`、`/plan`）的同类冲突返回 409 `not_connected`，见各端点。重绑会同时更新二者；`binding_changed` 不保证 `auth_generation` 未变，客户端不得假设其未变 |
 
 ## general-2. 鉴权与访问控制
 
@@ -29,8 +29,9 @@
 | 身份 | 缺少 `req.user` → 401；`directories` 缺失或非法 → 403 |
 | POST 同源 | 严格同源（`POST /login` 除外）：`Sec-Fetch-Site` 为 `same-origin` 时直接放行；否则（含 `none` 和不带该头）必须带 `Origin`，且与请求的 Host（含端口）、协议同源（反代读 `X-Forwarded-Proto`） |
 | GET 同源 | `/status` 与四条查询路由的软闸：`same-origin`、`none` 放行，`cross-site` 拒绝；其余情况 `Origin` 存在则校验同源，否则放行 |
-| 专用同源 | 仅 `GET /connect/status`：`Sec-Fetch-Site` 存在时必须恰为 `same-origin`，其余取值（含 `none`）即使 `Origin` 同源也拒绝；`Origin` 存在时必须与 Host、协议同源；两个头都缺时放行。与 POST 有两点不同：不强制 `Origin` 在场；不接受带同源 `Origin` 的非 `same-origin` 请求 |
+| 专用同源 | 仅 `GET /connect/status`：`Sec-Fetch-Site` 存在时（大小写不敏感、允许首尾空白）必须为 `same-origin`，其余取值（含 `none`）即使 `Origin` 同源也拒绝；`Origin` 存在时必须与 Host、协议同源；两个头都缺时放行。与 POST 有两点不同：不强制 `Origin` 在场；不接受带同源 `Origin` 的非 `same-origin` 请求 |
 | 登录凭据 | `/keys`、`/models`、`/balance`、`/account-summary` 需要；无凭据 → 409 `not_connected` |
+| 部署前置 | 多用户隔离仅在 ST `enableUserAccounts: true` 下成立；反向代理认证只产生单一 principal，不能替代 ST 用户边界。DNS rebinding / host 防护须 ST `hostWhitelist` 开启并列出实际 host，或置于认证反代之后；`APERCUS_ALLOWED_HOSTS` 不是 `hostWhitelist`/认证反代的替代。见 `AGENTS.md` 规则 7 |
 
 ### 写副作用
 
@@ -42,9 +43,9 @@
 | `GET /connect/status` | 入口与 `finally` 各结算一次延迟失效。批准后写 `apercus_gateway`：换账号或换 key 时先删旧绑定在 Custom 源里的插件自有 key，没清干净就不覆盖信封；写库失败保留取件重试；logout 在飞或内部 epoch 变化时丢弃取件并返回 `invalid`；已取到但未落盘的 approved 凭据被丢弃时尽力撤销，撤销失败不改变本次响应 |
 | `POST /apply-model` | Custom URL 指向网关时写 `api_key_custom` 与信封 `custom_keys`；超过 8 个时淘汰最旧的 key 并删除其 Custom 条目，清不掉就拒绝写入 |
 | `POST /plan` | 数据面 401 时刷新信封（同样受 8 把 key 上限约束）并尽力同步 Custom；Custom URL 已不指向网关时不写 Custom，保留待同步标记（settings 不可读时放行）；刷新时撞到查询面 401 且连接在途或发起中，只登记延迟失效，不当场清理；logout 在飞时不登记、不清理（清理归 logout 收尾），直接按 409 `not_connected` 回答 |
-| `POST /logout` | 清理插件自有凭据；撤销信封中的登录凭据及已取到但未落盘的 approved 凭据（去重）。仅当至少有一条凭据、全部撤销成功且信封读取成功时 `remote_revoked:true`；没有可撤销凭据、任一撤销失败或信封读取失败为 `false`，不阻止本地清理 |
+| `POST /logout` | 清理插件自有凭据；撤销信封中的登录凭据及已取到但未落盘的 approved 凭据（去重）。仅当至少有一条凭据、全部撤销成功（网关 204，或 401 表示已撤销）且信封读取成功时 `remote_revoked:true`；没有可撤销凭据、任一撤销失败或信封读取失败为 `false`，不阻止本地清理 |
 | `POST /release-custom-key` | 清理插件自有 Custom key |
-| 查询面 401 | `/keys`、`/models`、`/balance`、`/account-summary`：logout 在飞或内部 epoch 已变时返回 409 `binding_changed`，不登记、不清理；epoch 未变且无在途操作时，仅当复读到的信封凭据等于本次 401 的凭据才清理 `apercus_gateway` 与插件自有 `api_key_custom`；对不上时不清理、不登记，`/keys`、`/models`、`/balance` 回 409 `not_connected`，`/account-summary` 回 409 `binding_changed`；连接在途、发起中或复读失败时只登记延迟失效。`/plan` 刷新 key 的 401 副作用相同，但冲突按该端点说明返回 409 `not_connected` |
+| 查询面 401 | `/keys`、`/models`、`/balance`、`/account-summary`：logout 在飞或内部 epoch 已变时返回 409 `binding_changed`，不登记、不清理；epoch 未变且无在途操作时，仅当复读到的信封凭据等于本次 401 的凭据才清理 `apercus_gateway` 与插件自有 `api_key_custom`；对不上时不清理、不登记，`/keys`、`/models`、`/balance` 回 409 `not_connected`（固定失效文案），`/account-summary` 回 409 `binding_changed`；连接在途、发起中或复读失败时只登记延迟失效。`/plan` 刷新 key 的 401 副作用相同，但冲突按该端点说明返回 409 `not_connected` |
 
 ## general-3. 错误信封与状态码
 
@@ -58,10 +59,10 @@
 | 403 | `forbidden` | 用户目录缺失或非法 |
 | 403 | `host_not_allowed` | Host 不在允许清单 |
 | 403 | `origin_forbidden` | 跨源写请求、跨站查询，或 `/connect/status` 不满足专用同源 |
-| 409 | `not_connected` | 无绑定、登录失效或连接冲突；登录失效的 `message` 固定为「登录已失效或已撤销，请重新连接 Apercus 网关。」，409 客户端按该文本识别登录失效。`GET /status` 200 的 invalid 响应也使用该 message，但终态/暂态只看 `reason` |
-| 409 | `binding_changed` | 服务端绑定状态 epoch 变化，或服务端无法确认绑定仍属本请求；`/keys`、`/models`、`/balance`、`/account-summary` 的 401 遇 logout 在飞、连接在途或复读失败也返回；`/account-summary` 回填后仍无可用代际时也返回 |
+| 409 | `not_connected` | 无绑定、登录失效或连接冲突；登录失效的 `message` 固定为「登录已失效或已撤销，请重新连接 Apercus 网关。」，409 客户端按该文本识别登录失效并按失效清理。该文本不保证服务端已完成绑定清理：`/plan` 的凭据不匹配、复读失败等未确认分支，以及 `/keys`、`/models`、`/balance` 的 401 凭据不匹配分支也会返回它；最终以 `GET /status` 的 `state` / `reason` 为准。`GET /status` 200 的 invalid 响应也使用该 message，但终态/暂态只看 `reason` |
+| 409 | `binding_changed` | 服务端绑定状态 epoch 变化，或服务端无法确认绑定仍属本请求；仅查询面 `/keys`、`/models`、`/balance`、`/account-summary` 返回，含其 401 遇 logout 在飞、连接在途或复读失败；`/account-summary` 回填后仍无可用代际时也返回。写面 `/connect`、`/apply-model`、`/plan` 的同类冲突返回 409 `not_connected` |
 | 409 | `logout_in_flight` | 退出登录进行中；仅 `/account-summary` |
-| 422 | `invalid_request` | 请求体字段或体积不合法；或 `/apply-model` 写入前发现 ST Custom URL 不等于 `https://api.apercus.ai/v1`。读取 settings.json 时优先取 `oai_settings.custom_url`，`oai_settings` 缺失或非对象时回退顶层 `custom_url`；可解析且顶层为对象或数组时，该源缺失或非字符串按空串处理；顶层为 null/基本类型、文件缺失或 JSON 损坏时返回 `null`，按无法判定放行 |
+| 422 | `invalid_request` | 请求体字段或体积不合法；或 `/apply-model` 写入前发现 ST Custom URL 不等于 `https://api.apercus.ai/v1`。读取 settings.json 时优先取 `oai_settings.custom_url`，`oai_settings` 缺失或为 null/基本类型时回退顶层 `custom_url`；`oai_settings` 为数组时按对象处理（通常取不到字符串 `custom_url`，按空串处理）；可解析且顶层为对象或数组时，该源缺失或非字符串按空串处理；顶层为 null/基本类型、文件缺失或 JSON 损坏时返回 `null`，按无法判定放行 |
 | 429 | `rate_limited` | 按用户的固定窗口限流；查询面另按登录凭据分桶 |
 | 501 | `pass_binding_unavailable` | 仅 `POST /login` 的保留骨架：登录/凭据交付未开放。`GET /status` 200 响应里的同名 `code` 只表示未连接，不代表 `/connect` 未开放 |
 | 502 | `upstream_unavailable` | 上游调用失败 |
@@ -73,7 +74,7 @@
 | 504 | `upstream_timeout` | 上游超时且重试后仍超时；仅 `/plan` |
 | 500 | `internal_error` | 未归类内部错误 |
 
-> 上游/网关错误由插件折叠为 502/504，不展开网关错误码；504 只有 `/plan` 可达。账户摘要的 403/503 业务错误按 Gateway 契约透传。
+> 上游/网关错误由插件折叠为 502/504，不展开网关错误码；504 只有 `/plan` 可达。账户摘要仅透传 `(403, quota_relation_invalid)` 与 `(503, quota_unavailable)` 两对状态/错误码，message 用插件固定文案；其余 403/503 折叠为 502 `upstream_unavailable`，不转发上游正文。
 
 ## plugin-0. 端点总表
 
@@ -108,7 +109,7 @@
 | `message` | string | 状态文案 |
 | `protocols` | object | `chat` / `anthropic` / `responses` 当前均 `false` |
 | `state` | string | `not_connected` / `pending` / `authorized` / `invalid` |
-| `connect_pending` | boolean | 仍有存活连接请求 |
+| `connect_pending` | boolean | 独立于 `state` 的存活连接请求指示；`authorized` 时也可能为 `true`（换账号 / 续期 / 重新发起），客户端必须据此继续轮询 `/connect/status`，否则 approved 凭据无人领取 |
 | `st_connection` | object | `{state:"unknown"}`，酒馆连接态由 UI 读取 ST |
 | `username?` | string | authorized 且有值时出现；非空、≤512、不含控制字符 |
 | `auth_generation?` | string | authorized 且已铸世代时出现 |
@@ -144,7 +145,7 @@
 | `username?` | string | authorized 时可选；非空、≤512、不含控制字符 |
 | `write_retry?` | object | `{attempt,max:4}`，`attempt` 为 0–3，写库重试或首次写入期间并发查询返回 `pending` 时出现 |
 
-服务端至少间隔 5 秒轮询；`authorized` / `invalid` 为终态。无会话时：记录有效、无失效标记、无待结算或在途的失效清理（含 logout 在飞）→ `authorized`；否则 → `invalid`。logout 在飞时即使信封尚未清盘，也不得返回 `authorized`。
+服务端至少间隔 5 秒轮询；`authorized` / `invalid` 只是当前连接会话（含连接层失效标记）的终态，不等于整条绑定失效：本端点在无会话时给出 `invalid` 也可能只是连接层标记（如授权写库重试耗尽）或 logout/清理在飞，不等于 `/status` 的绑定失效结论——连接层标记下 `/status` 仍按有效信封报 authorized，logout/清理在飞时 `/status` 按 invalid 回答（无既有 `login_invalidated` 标记时为 `login_invalid_pending`）。客户端不得据本端点的 `invalid` 清绑定或 Custom；绑定作废以 `/status` 的 `state:"invalid"` 且 `reason:"login_invalidated"` 为准。409 固定失效文案表示客户端应按失效清理，但服务端未必已完成清理。无会话时：记录有效、无连接失效标记、无待结算或在途的失效清理（含 logout 在飞）→ `authorized`；否则 → `invalid`。logout 在飞时即使信封尚未清盘，也不得返回 `authorized`。
 
 错误：401 / 403 / 502。
 
@@ -157,15 +158,15 @@
 | 字段 | 类型 | 说明 |
 |---|---|---|
 | `status` | string | `logged_out` |
-| `remote_revoked` | boolean | 仅当至少有一条可撤销凭据、全部撤销成功且信封读取成功时为 `true`；没有可撤销凭据、任一撤销失败或信封读取失败为 `false`，不阻止本地清理 |
+| `remote_revoked` | boolean | 仅当至少有一条可撤销凭据、全部撤销成功（网关 204，或 401 表示已撤销）且信封读取成功时为 `true`；没有可撤销凭据、任一撤销失败或信封读取失败为 `false`，不阻止本地清理 |
 | `local_cleared` | boolean | 成功时 `true` |
 | `custom_cleared` | boolean | Custom 是否确认清理 |
 
-错误：401 / 403 / 502。
+错误：401 / 403 / 502。信封损坏或读盘失败时无法确认 Custom 归属，返回 502 `logout_local_clear_failed`；恢复需门户“退出所有酒馆插件”或手工清理 ST secret。
 
 ### plugin-1.5 POST `/login`
 
-请求：不读请求体，无同源闸。
+请求：不读请求体，无同源闸。仅因当前固定返回 501；若未来改变该路由状态或交付凭据，必须先补同源闸并走契约变更。
 
 响应：固定 501 `pass_binding_unavailable`。保留骨架，未实现；连接走 `POST /connect`。
 
@@ -218,21 +219,23 @@
 | `summary.plan_total` / `plan_weekly_used` / `plan_weekly_remaining` / `plan_expires_at` | integer \| null | 非负安全整数或 null；四键同 null 或同非 null；`plan_expires_at` 必须 ≥1 |
 | `summary.observed_at` | integer | ≥1 的安全整数 |
 
-错误：401 / 403 / 409 / 429 / 502 / 503；其中 403 / 503 的业务 code 由网关契约定义，插件透传。
+错误：401 / 403 / 409 / 429 / 502 / 503；403 / 503 仅透传 `(403, quota_relation_invalid)` 与 `(503, quota_unavailable)` 两对（message 用插件固定文案），其余 403/503 折叠 502 `upstream_unavailable`。
 
 ## plugin-3. 模型接入与规划
 
 ### plugin-3.1 POST `/apply-model`
 
-请求：`{model:string, switchSource:boolean}`，`model` 为非空、≤512 的字符串。字段严格白名单，体上限 16 KiB。
+请求：`{model:string, switchSource:boolean}`，`model` 为非空、≤512 的字符串，`switchSource` 为布尔值。字段严格白名单，体上限 16 KiB。`switchSource` 只是 UI 确认标记，服务端只校验类型、不读取其值、不改变行为。
 
 成功 200：`{status:"applied", model}`。
 
-写入前服务端读取 ST 当前 `custom_url`：不等于 `https://api.apercus.ai/v1`（包括空串）时返回 422 `invalid_request`，不写 Custom key、不写信封 `custom_keys`。读取 settings.json 时优先取 `oai_settings.custom_url`，`oai_settings` 缺失或非对象时回退顶层 `custom_url`；可解析且顶层为对象或数组时，该源缺失或非字符串按空串处理；顶层为 null/基本类型、文件缺失或 JSON 损坏时按无法判定放行。通过前置检查后写 `api_key_custom`，并把 key 记入信封 `custom_keys`（≤8）；不写 ST 的 source 设置。写入结果：
+写入前服务端读取 ST 当前 `custom_url`：不等于 `https://api.apercus.ai/v1`（包括空串）时返回 422 `invalid_request`，不写 Custom key、不写信封 `custom_keys`。读取 settings.json 时优先取 `oai_settings.custom_url`，`oai_settings` 缺失或为 null/基本类型时回退顶层 `custom_url`；`oai_settings` 为数组时按对象处理（通常取不到字符串 `custom_url`，按空串处理）；可解析且顶层为对象或数组时，该源缺失或非字符串按空串处理；顶层为 null/基本类型、文件缺失或 JSON 损坏时按无法判定放行。通过前置检查后写 `api_key_custom`，并把 key 记入信封 `custom_keys`（≤8）；不写 ST 的 source 设置。写入结果：
 
 - 非冲突且可证明完全未写 → 502 `custom_source_write_failed`。
 - 已写或结果不确定 → 502 `custom_source_write_partial`。
 - 写入期间内部 epoch、绑定记录或登录凭据变化：可证明完全未写 → 409 `not_connected`；否则按 `custom_source_write_partial`。
+
+上述 `custom_url` 检查只防误配与持久化设置漂移，不构成运行时安全边界：能改 ST 运行时 `custom_url` 的同源代码可在不落盘的情况下让 ST 把 `api_key_custom` 发往第三方；settings 不可读时按无法判定放行（fail-open）。部署前置见 `AGENTS.md` 规则 7。
 
 错误：401 / 403 / 409 / 422 / 429 / 502。
 
@@ -252,7 +255,7 @@
 
 成功 200：`{text}`。
 
-上游超时、连接失败或 5xx 重试一次；仍超时 → 504 `upstream_timeout`，其余 → 502。数据面 401 时刷新一次 key 后重试；刷新无法进行、刷新失败，或重试仍 401 → 502 `binding_invalidated`。无绑定或登录已失效 → 409。刷新时撞到查询面 401 也返回 409：没有在途操作就当场清理登录；logout 在飞时不登记、不清理，直接按冲突回答；连接在途或发起中、复读失败时只登记延迟失效。刷新路径上内部 epoch 已变 → 409，不写信封。
+上游超时、连接失败或 5xx 重试一次；仍超时 → 504 `upstream_timeout`，其余 → 502。数据面 401 时刷新一次 key 后重试；刷新无法进行、刷新失败，或重试仍 401 → 502 `binding_invalidated`。无绑定或登录已失效 → 409。刷新时撞到查询面 401 也返回 409：没有在途操作就当场清理登录；logout 在飞时不登记、不清理，直接按冲突回答；连接在途或发起中、复读失败时只登记延迟失效。凭据不匹配或复读失败等未确认分支按固定失效文案回 409 `not_connected`，客户端会据此清 Custom，但服务端未必已完成清理；最终以 `/status` 为准。刷新路径上内部 epoch 已变 → 409，不写信封。
 
 错误：401 / 403 / 409 / 422 / 429 / 502 / 504。
 
@@ -274,7 +277,7 @@ memory-1 到 memory-4 摘自 #4 引入的三篇设计稿（`docs/memory-retrieva
 
 设计稿里具体的数据结构、字段与工具定义标为「待拍板」，由同伴做最终决策；拍板前本节的字段清单可能变化，不得据此实现。
 
-## memory-1. Token 估算接口（设计稿，未实现）
+## memory-1. Token 估算接口（设计稿，未实现；待拍板）
 
 | 接口 | 输入 | 输出 |
 |---|---|---|
@@ -283,7 +286,7 @@ memory-1 到 memory-4 摘自 #4 引入的三篇设计稿（`docs/memory-retrieva
 
 `messages` 至少含 `messageid`、`text`、`is_system`、`extra[symbols]`；记忆模块不自行实现第二套分词。
 
-## memory-2. 记忆检索工具（设计稿，未实现）
+## memory-2. 记忆检索工具（设计稿，未实现；待拍板）
 
 | 工具 | 类型 | 参数 | 返回 |
 |---|---|---|---|
@@ -293,13 +296,13 @@ memory-1 到 memory-4 摘自 #4 引入的三篇设计稿（`docs/memory-retrieva
 
 三个工具只基于有效 Entry：`status:'ok'`、所有来源 `hiddenByMemory:true`、当前隐藏且 `messageid/hash/role/npc` 匹配。工具不做语义排序。
 
-搜索模式与依赖模型读取的 `read_hidden_floors` 还有一道启用门槛：必须先取得本次所用模型经网关目录契约提供的上下文窗口数值；现行 `/models` 投影没有该值，字段名与形状由网关仓库定义。来源未就绪时保持不可用，不派单、不用固定常数或 `contextTokenBudget` 替代；召回按 `empty + consumed:true` 收口，助手稳定显示不可用。该门槛只约束搜索模式与依赖模型读取的隐藏原文；摘要批次和状态分析在窗口可用时按窗口收紧预算，窗口不可用时按各自配置执行，不因此停用。
+搜索模式与依赖模型读取的 `read_hidden_floors` 还有一道启用门槛：必须先取得本次所用模型经网关目录契约提供的上下文窗口数值；现行 `/models` 投影没有该值，字段名与形状由网关仓库定义。来源未就绪时保持不可用，不派单、不用固定常数或 `contextTokenBudget` 替代；召回按 `empty + consumed:true` 收口，助手稳定显示不可用。该门槛只约束搜索模式与依赖模型读取的隐藏原文；摘要批次和状态分析在窗口可用时按窗口收紧预算，窗口不可用时按各自配置执行，不因此停用。其余门槛（Gateway 按用途放行检索/工具权益、仅走 chat completions、目标面须支持 `tool_choice:'required'`）见 `memory-retrieval.md` §4.2。
 
 `Entry` 是一条事件摘要：`id`、`batchId`、`sources[{messageid,hash,role,npc?,hiddenByMemory}]`、`rev`、`s`、`kind`（`state_change|promise|reveal|habit|experience`）、`importance`（`core|major|normal`）、`when`（剧情内时间标签）、`t/e`、`entities[{name,type,aliases?,note?}]`（`type` 为 `person|place|item|other`）、`p/l`（由 `entities` 投影）、`ext?`、`status:ok|stale|orphan`。实体索引由有效 Entry 折叠得出，不单独存储。`read_summaries` 返回投影，完整 Entry 由 `memory_get` 返回。
 
-## memory-3. 记忆助手工具（设计稿，未实现）
+## memory-3. 记忆助手工具（设计稿，未实现；待拍板）
 
-助手只走网关 Agent/MCP，不进入酒馆聊天上下文，也不调用 ST `generateRaw`。下表只列工具与确认级别；权限、确认矩阵与撤销以 `memory-assistant.md` 为准。
+助手只走网关 Agent/MCP，不进入酒馆聊天上下文，也不调用 ST `generateRaw`。下表只列工具与确认级别；权限、确认矩阵与撤销以 `memory-assistant.md` 为准，写语义（`id/batchId/rev`、解除隐藏、失配重绑）见 `memory-retrieval.md` §3.3 与 §6。
 
 | 工具 | 类型 | 说明 |
 |---|---|---|
@@ -309,7 +312,7 @@ memory-1 到 memory-4 摘自 #4 引入的三篇设计稿（`docs/memory-retrieva
 | `memory_resummarize` | 写（二次确认） | 单事件或区间重摘；批量先 `dry_run` 返回 `snapshot_token` |
 | `memory_rebuild_all` | 写（二次确认） | `dry_run` 预览后重建有效条目，带 `snapshot_token` |
 | `summary_config_get` | 读 | 返回配置、schema 与 rev |
-| `summary_config_patch` | 写（确认） | 改开关、prompt、阈值与预算；带 `expected_rev`；prompt 的 dry_run 不写配置 |
+| `summary_config_patch` | 写（确认） | 改开关、prompt、阈值与预算；带 `expected_rev`；prompt 的 dry_run 不写配置，返回 `snapshot_token`；正式调用带回 token 与 `expected_rev`，两者分别校验预览快照与当前修订 |
 | `state_get` / `state_validate` | 读 | 状态与渲染文本 / 只校验不写 |
 | `state_patch` | 写（确认） | 按 schema 改核心字段、commit/rule 条目与 ext，带 `expected_rev` |
 | `state_analyze` | 写（确认） | 触发一次分析，只改核心字段 |
@@ -321,7 +324,7 @@ memory-1 到 memory-4 摘自 #4 引入的三篇设计稿（`docs/memory-retrieva
 
 确认前不写数据、不调用模型。
 
-## memory-4. 长期状态与画像（设计稿，未实现）
+## memory-4. 长期状态与画像（设计稿，未实现；待拍板）
 
 | 数据 | 说明 |
 |---|---|
@@ -331,7 +334,7 @@ memory-1 到 memory-4 摘自 #4 引入的三篇设计稿（`docs/memory-retrieva
 | `StateConfig` | `rev/enabled/everyNReplies/maxCommit/maxRule/maxInjectChars/analysisWindow/presenceWindowTokens` |
 | `extension_settings.apercus_state_profile` | `schema/text/guidance/entries/locked/shallowCount/updatedAt` |
 
-写协议：接受旧快照的助手写入带 `expected_rev` 或 `expected_updatedAt`；`state_analyze` 基于当前状态执行，不带快照。`memory_resummarize` 批量重摘先 `dry_run` 返回 `snapshot_token`，正式执行重新核对 rev 与来源 hash。完整 schema 见 `long-term-state.md`。
+写协议：接受旧快照的助手写入带 `expected_rev` 或 `expected_updatedAt`；`state_analyze` 基于当前状态执行，不带快照。`memory_resummarize` 批量重摘先 `dry_run` 返回 `snapshot_token`，正式执行重新核对 rev 与来源 hash；`summary_config_patch` 的 `dry_run` 同样返回 `snapshot_token`，与 `expected_rev` 分别校验预览快照和当前修订，任一不符整次拒绝。完整 schema 见 `long-term-state.md`。
 
 ## plugin-5. 变更纪律
 
