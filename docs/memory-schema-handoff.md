@@ -92,7 +92,7 @@ Rorollln 的部分不碰分词器、调度、状态机和工具循环；你的�
 1. Vespera 先拍 V1、V3、V5。
 2. Rorollln 并行做 `TagCodec`、夹具、check 扩展。
 3. 你并行做分词器、窗口字段、调度、隐藏、recall、工具运行时骨架。
-4. 决策表合入后，各自把占位 adapter 换成真实 schema，再进入联调。
+4. 决策表合入后，实现 schema 相关函数、替换假数据，再进入联调。
 5. 本地实机 ST 冒烟通过后，才能把设计稿状态从「设计稿，未实现」改为「可用」。
 
 ## 8. 并行开工规则
@@ -100,10 +100,11 @@ Rorollln 的部分不碰分词器、调度、状态机和工具循环；你的�
 三个人不必等 Vespera 全部拍完；V1、V3、V5 先拍，其他线同时开工。原则：**不猜字段、不假成功、不重写**。
 
 - **现在只做不依赖字段的部分**：分词器、`TagCodec` / hash、UI 外壳、调度触发（只用 messageid / token 数）、隐藏/取消隐藏（只用 messageid / `is_system`）、注入/清除时机、工具调用传输（工具结果当不透明 JSON）。
-- **字段相关逻辑不单独造一层**：它们是分散在各自模块里的函数——读/写 `apercus_memory` / `apercus_state` / profile、从 Entry 取来源 messageid、把 state/profile 渲染成提示词文本、校验搜索工具参数/返回、校验助手编辑 payload、映射提示词输出字段。机制通过参数接收这些函数，测试传 fake，真实实现等 V1、V3、V5 后再写。
+- **字段相关逻辑不单独造一层**：它们是分散在各自模块里的函数——读/写 `apercus_memory` / `apercus_state` / profile、从 Entry 取来源 messageid、把 state/profile 渲染成提示词文本、校验搜索工具参数/返回、校验助手编辑 payload、映射提示词输出字段。机制通过参数接收这些函数，测试传 fake。
+- **这部分先不做**：schema 相关函数现在不写；用假数据验证机制和 UI。等 Vespera 定稿、进入集成/合并时再实现。
 - **不预设这些函数的签名或数据结构**：不按猜测的 `MemoryStore` / `StateStore` 命名；等 V1、V3、V5 定了再设计。
 - **假数据只用于开发/测试**：内存 fake，不写真实 `chat_metadata`；生产开关默认关，UI 显示不可用，不返回伪造成功。
 - **V1、V3、V5 前不写真实持久化**：需要联调就用 test-only 假数据。
-- **替换方式**：Vespera 交字段差异清单后，只实现这些 schema 相关函数 + 提示词/校验/渲染，机制和 UI 不动；补 contract tests。
+- **替换方式**：Vespera 交字段差异清单后，进入集成/合并时实现这些 schema 相关函数 + 提示词/校验/渲染，机制和 UI 不动；补 contract tests。
 
 Rorollln 的 `TagCodec`、夹具、check 扩展不依赖 schema，可以先做完；你的分词器、窗口字段、调度、隐藏、recall、工具运行时也可以先开工，涉及字段的部分留在转换层里。
