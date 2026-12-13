@@ -99,7 +99,8 @@ Rorollln 的部分不碰分词器、调度、状态机和工具循环；你的�
 
 三个人不必等 Vespera 全部拍完；V1、V3、V5 先拍，其他线同时开工。为避免“占位”变成“假实现”，遵守：
 
-- **占位只放在 adapter 里**：业务代码通过 `MemoryStore` / `RecallStore` / `ToolRuntime` / `TokenEstimator` / `TagCodec` 接口读写，不直接写死 `Entry` / `state` / `profile` 字段名。
+- **占位只放在 adapter 里**：业务代码通过数据面边界读写；但具体 adapter 的名称、数量和边界**以 Vespera 的数据模型为准**，现在不预设 `MemoryStore` / `StateStore` 之类的结构，也不写死 `Entry` / `state` / `profile` 字段名。只有 `TokenEstimator` / `TagCodec` 这类不依赖 schema 的边界可以先定。
+- **现在不猜结构**：Vespera 可能合并或拆分存储、改变工具粒度；在 V1、V3、V5 定之前，不建按结构命名的 adapter，不写真实 `chat_metadata`。
 - **占位形状按当前设计稿**：不要自己发明新字段；Vespera 定稿后按字段差异清单替换。
 - **占位不等于可用**：开发/测试可以用 fixture；生产 UI 不得把记忆功能标成“可用”，不得返回伪造的成功结果。未实现接口保持“不可用/未实现”。
 - **提示词等字段差异清单**：现在可以先搭提示词结构和调用管道，但最终字段名、输出格式、校验规则等 Vespera 的清单；不要先写死再返工。
