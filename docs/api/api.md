@@ -344,6 +344,8 @@ memory-1 到 memory-4 摘自 #4 引入的三篇设计稿（`docs/memory-retrieva
 
 数据源是 Gateway 契约的 `GET /api/plugin/me/model-health`；本节只描述插件自己的投影与校验，网关侧字段的业务语义、合法取值、错误码与权限以 Gateway 仓库 `docs/api/api.md` 为准，不在本仓库重新定义。
 
+插件侧设计说明与逐文件执行计划见 [model-health.md](../model-health.md) 与 [model-health-execution-plan.md](../model-health-execution-plan.md)（非 API 契约，随本 PR 入库）。
+
 投影按条目六键严格校验，未知形态整包拒绝（502 `upstream_invalid_response`）；包体超限按 502 `upstream_unavailable`：
 
 | 字段 | 规则 |
