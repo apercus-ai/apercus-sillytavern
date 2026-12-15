@@ -33,7 +33,7 @@
 
 | 路径 | 内容 |
 |---|---|
-| `ui/` | SillyTavern UI 扩展：`manifest.json`、`index.js`、`logic.mjs`、`style.css` |
+| `ui/` | SillyTavern UI 扩展：`manifest.json`、`index.js`、`logic.mjs`、`memory/tag-codec.mjs`、`style.css` |
 | `server/` | SillyTavern 服务端插件：`index.js`、`core.js`、`package.json` |
 | `test/` | `node:test` 测试：纯逻辑、固定路由、用户隔离、错误与泄密边界 |
 | `LICENSE` | GNU AGPL v3 完整文本 |
@@ -142,7 +142,7 @@ node --test
 
 测试全部使用隔离的 stub/fixture（合成绑定、假 fetch、假 ST 路由），**不是真实 Pass 服务，也不是运行中的 SillyTavern**。它们验证映射、状态门禁、固定路由、每用户隔离、错误处理和不泄露凭据等边界，但不构成真实 Pass/ST 验收，也不证明实机可用。
 
-语法检查覆盖 CommonJS 服务端、测试文件、UI 纯逻辑 ESM，以及 `ui/index.js` 的 ESM 解析：
+语法检查覆盖 CommonJS 服务端、测试文件、UI 纯逻辑 ESM（含 `ui/memory/tag-codec.mjs`），以及 `ui/index.js` 的 ESM 解析：
 
 ```bash
 npm run check

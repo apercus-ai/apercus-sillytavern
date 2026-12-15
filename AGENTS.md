@@ -25,7 +25,7 @@
 
 ## 目录与安装
 
-- `ui/`：SillyTavern UI 扩展（`manifest.json`、`index.js`、`logic.mjs`、`style.css`）。
+- `ui/`：SillyTavern UI 扩展（`manifest.json`、`index.js`、`logic.mjs`、`memory/tag-codec.mjs`、`style.css`）。
 - `server/`：SillyTavern 服务端插件（`index.js`、`core.js`、`package.json`），路由挂载在 `/api/plugins/apercus-gateway`。
 - `test/`：`node:test` 测试。
 - 安装由用户手动完成：UI 复制到 `<ST>/data/<handle>/extensions/apercus-gateway/`；server 复制到 `<ST>/plugins/apercus-gateway/`，仓库 `docs/` 复制到 `<ST>/plugins/apercus-gateway/docs/`（设计中的助手 `docs_search` 只读该目录，缺失须返回 `docs_unavailable`；工具未实现前不宣称可用，见 `docs/memory-assistant.md` §3.2），并由用户设置 `enableServerPlugins: true` 后重启。agent 不得修改用户的 SillyTavern 安装或配置。
@@ -49,7 +49,7 @@ node --test
 npm run check
 ```
 
-`npm run check` 覆盖服务端与测试文件的 CommonJS 语法、`ui/logic.mjs` 以及 `ui/index.js` 的 ESM 语法。提交前两者都应通过；测试通过不等于实机验收。
+`npm run check` 覆盖服务端与测试文件的 CommonJS 语法、`ui/logic.mjs`、`ui/memory/tag-codec.mjs` 以及 `ui/index.js` 的 ESM 语法。提交前两者都应通过；测试通过不等于实机验收。
 
 ## 变更纪律
 

@@ -1,0 +1,56 @@
+{
+  "RECALL_TAG": "<!--apercus-recall-->",
+  "tagPresenceCases": [
+    { "name": "plain text", "input": "这是一段普通正文。", "expected": false },
+    { "name": "complete tag at start", "input": "<!--apercus-recall-->正文", "expected": true },
+    { "name": "complete tag in middle", "input": "前文<!--apercus-recall-->后文", "expected": true },
+    { "name": "complete tag at end", "input": "正文<!--apercus-recall-->", "expected": true },
+    { "name": "adjacent tags", "input": "<!--apercus-recall--><!--apercus-recall-->", "expected": true },
+    { "name": "unclosed prefix only", "input": "正文<!--apercus", "expected": false },
+    { "name": "truncated closing", "input": "正文<!--apercus-recall--", "expected": false },
+    { "name": "near miss with spaces", "input": "正文<!-- apercus-recall -->", "expected": false },
+    { "name": "near miss with extra mark", "input": "正文<!--apercus-recall!-->", "expected": false },
+    { "name": "uppercase near miss", "input": "正文<!--APERCUS-RECALL-->", "expected": false }
+  ],
+  "stripCases": [
+    { "name": "plain text", "input": "这是一段普通正文。", "expected": "这是一段普通正文。" },
+    { "name": "tag at start", "input": "<!--apercus-recall-->正文", "expected": "正文" },
+    { "name": "tag in middle", "input": "前文<!--apercus-recall-->后文", "expected": "前文后文" },
+    { "name": "tag at end", "input": "正文<!--apercus-recall-->", "expected": "正文" },
+    { "name": "multiple tags", "input": "<!--apercus-recall-->甲<!--apercus-recall-->乙<!--apercus-recall-->", "expected": "甲乙" },
+    { "name": "adjacent tags", "input": "<!--apercus-recall--><!--apercus-recall-->正文", "expected": "正文" },
+    { "name": "only a tag", "input": "<!--apercus-recall-->", "expected": "" },
+    { "name": "unclosed prefix", "input": "正文<!--apercus", "expected": "正文" },
+    { "name": "unclosed prefix after -recall", "input": "正文<!--apercus-recall", "expected": "正文" },
+    { "name": "unclosed prefix after -recall-", "input": "正文<!--apercus-recall-", "expected": "正文" },
+    { "name": "unclosed prefix after -recall--", "input": "正文<!--apercus-recall--", "expected": "正文" },
+    { "name": "complete tag then unclosed prefix", "input": "<!--apercus-recall-->正文<!--apercus", "expected": "正文" },
+    { "name": "stacked unclosed prefixes", "input": "正文<!--apercus<!--apercus-recall--", "expected": "正文" },
+    { "name": "tail at exact full-tag length", "input": "正文<!--apercusxxxxxxxxxx", "expected": "正文" },
+    { "name": "tag formed after removing another tag", "input": "<!--apercus-re<!--apercus-recall-->call-->", "expected": "" },
+    { "name": "too-long tail without comment close", "input": "正文<!--apercusxxxxxxxxxxx", "expected": "正文<!--apercusxxxxxxxxxxx" },
+    { "name": "tail containing comment close", "input": "正文<!--apercus foo-->", "expected": "正文<!--apercus foo-->" },
+    { "name": "near miss with spaces", "input": "正文<!-- apercus-recall -->", "expected": "正文<!-- apercus-recall -->" },
+    { "name": "near miss with extra mark", "input": "正文<!--apercus-recall!-->", "expected": "正文<!--apercus-recall!-->" },
+    { "name": "unrelated markup stays", "input": "<b>正文</b><!-- keep -->", "expected": "<b>正文</b><!-- keep -->" }
+  ],
+  "hashVectors": [
+    { "name": "empty", "input": "", "expected": "e3b0c44298fc1c14" },
+    { "name": "abc", "input": "abc", "expected": "ba7816bf8f01cfea" }
+  ],
+  "hashOracleInputs": [
+    "",
+    "abc",
+    "中文正文",
+    "emoji 😀",
+    "line 1\nline 2",
+    "a\ud800b",
+    "a\udc00b"
+  ],
+  "hashEquivalenceCases": [
+    { "name": "single tag in middle", "tagged": "alpha<!--apercus-recall-->beta", "plain": "alphabeta" },
+    { "name": "multiple tags", "tagged": "<!--apercus-recall-->甲<!--apercus-recall-->乙", "plain": "甲乙" },
+    { "name": "unclosed trailing prefix", "tagged": "正文<!--apercus-recall--", "plain": "正文" },
+    { "name": "tag at start and end", "tagged": "<!--apercus-recall-->正文<!--apercus-recall-->", "plain": "正文" }
+  ]
+}
