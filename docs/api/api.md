@@ -1,6 +1,6 @@
 # 插件 API 接口规格
 
-> v0.3。12 条路由按 #3 的实现登记。memory-* 是 #4 三篇设计稿的接口摘要，均为设计稿、未实现，具体字段待拍板。模型表现摘要（`model-health-0`）为设计稿、未实现，路由与计数在后续独立 P1.5 契约转正 docs PR 登记。变更记录：[api-changelog.md](api-changelog.md)。
+> v0.4。登记 13 条插件内部路由；其中 plugin-2.5 为契约先行，尚未实现，待后续实现 PR 挂载。memory-* 是 #4 三篇设计稿的接口摘要，均为设计稿、未实现，具体字段待拍板。模型表现的正式路由契约见 plugin-2.5。变更记录：[api-changelog.md](api-changelog.md)。
 > 实现依赖与核对基准见 [api-changelog.md](api-changelog.md)。
 > 本文只写插件内部契约；网关侧端点、字段、错误码与权限不在本仓库重新定义，以 Gateway 仓库 `docs/api/api.md` 为准。
 
@@ -28,9 +28,9 @@
 | Host | 所有路由（含 GET）：默认仅 `localhost`、`127.0.0.1`、`::1`；反代域名用 `APERCUS_ALLOWED_HOSTS` 追加；不替代 ST `hostWhitelist` |
 | 身份 | 缺少 `req.user` → 401；`directories` 缺失或非法 → 403 |
 | POST 同源 | 严格同源（`POST /login` 除外）：`Sec-Fetch-Site` 为 `same-origin` 时直接放行；否则（含 `none` 和不带该头）必须带 `Origin`，且与请求的 Host（含端口）、协议同源（反代读 `X-Forwarded-Proto`） |
-| GET 同源 | `/status` 与四条查询路由的软闸：`same-origin`、`none` 放行，`cross-site` 拒绝；其余情况 `Origin` 存在则校验同源，否则放行 |
+| GET 同源 | `/status` 与五条查询路由的软闸：`same-origin`、`none` 放行，`cross-site` 拒绝；其余情况 `Origin` 存在则校验同源，否则放行 |
 | 专用同源 | 仅 `GET /connect/status`：`Sec-Fetch-Site` 存在时（大小写不敏感、允许首尾空白）必须为 `same-origin`，其余取值（含 `none`）即使 `Origin` 同源也拒绝；`Origin` 存在时必须与 Host、协议同源；两个头都缺时放行。与 POST 的差异：本端点对 `Sec-Fetch-Site` 做大小写与空白归一；不强制 `Origin` 在场；不接受带同源 `Origin` 的非 `same-origin` 请求 |
-| 登录凭据 | `/keys`、`/models`、`/balance`、`/account-summary` 需要；无凭据 → 409 `not_connected` |
+| 登录凭据 | `/keys`、`/models`、`/balance`、`/account-summary`、`/model-health` 需要；无凭据 → 409 `not_connected` |
 | 部署前置 | 多用户隔离仅在 ST `enableUserAccounts: true` 下成立；反向代理认证只产生单一 principal，不能替代 ST 用户边界。DNS rebinding / host 防护须 ST `hostWhitelist` 开启并列出实际 host，或置于认证反代之后；`APERCUS_ALLOWED_HOSTS` 不是 `hostWhitelist`/认证反代的替代。见 `AGENTS.md` 规则 7 |
 
 ### 写副作用
@@ -45,7 +45,7 @@
 | `POST /plan` | 数据面 401 时刷新信封（同样受 8 把 key 上限约束）并尽力同步 Custom；Custom URL 已不指向网关时不写 Custom，保留待同步标记（settings 不可读时放行）；刷新时撞到查询面 401 且连接在途或发起中，只登记延迟失效，不当场清理；logout 在飞时不登记、不清理（清理归 logout 收尾），直接按 409 `not_connected` 回答 |
 | `POST /logout` | 清理插件自有凭据；撤销信封中的登录凭据及已取到但未落盘的 approved 凭据（去重）。仅当至少有一条凭据、全部撤销成功（网关 204，或 401 表示已撤销）且信封读取成功时 `remote_revoked:true`；没有可撤销凭据、任一撤销失败或信封读取失败为 `false`，不阻止本地清理 |
 | `POST /release-custom-key` | 清理插件自有 Custom key |
-| 查询面 401 | `/keys`、`/models`、`/balance`、`/account-summary`：logout 在飞或内部 epoch 已变时返回 409 `binding_changed`，不登记、不清理；epoch 未变且无在途操作时，仅当复读到的信封凭据等于本次 401 的凭据才清理 `apercus_gateway` 与插件自有 `api_key_custom`；对不上时不清理、不登记，`/keys`、`/models`、`/balance` 回 409 `not_connected`（固定失效文案），`/account-summary` 回 409 `binding_changed`；连接在途、发起中或复读失败时只登记延迟失效。`/plan` 刷新 key 的 401 副作用相同，但冲突按该端点说明返回 409 `not_connected` |
+| 查询面 401 | `/keys`、`/models`、`/balance`、`/account-summary`、`/model-health`：logout 在飞或内部 epoch 已变时返回 409 `binding_changed`，不登记、不清理；epoch 未变且无在途操作时，仅当复读到的信封凭据等于本次 401 的凭据才清理 `apercus_gateway` 与插件自有 `api_key_custom`；对不上时不清理、不登记，`/keys`、`/models`、`/model-health`、`/balance` 回 409 `not_connected`（固定失效文案），`/account-summary` 回 409 `binding_changed`；连接在途、发起中或复读失败时只登记延迟失效。`/plan` 刷新 key 的 401 副作用相同，但冲突按该端点说明返回 409 `not_connected` |
 
 ## general-3. 错误信封与状态码
 
@@ -59,8 +59,8 @@
 | 403 | `forbidden` | 用户目录缺失或非法 |
 | 403 | `host_not_allowed` | Host 不在允许清单 |
 | 403 | `origin_forbidden` | 跨源写请求、跨站查询，或 `/connect/status` 不满足专用同源 |
-| 409 | `not_connected` | 无绑定、登录失效或连接冲突；登录失效的 `message` 固定为「登录已失效或已撤销，请重新连接 Apercus 网关。」，409 客户端按该文本识别登录失效并按失效清理。该文本不保证服务端已完成绑定清理：`/plan` 的凭据不匹配、复读失败等未确认分支，以及 `/keys`、`/models`、`/balance` 的 401 凭据不匹配分支也会返回它；最终以 `GET /status` 的 `state` / `reason` 为准。`GET /status` 200 的 invalid 响应也使用该 message，但终态/暂态只看 `reason` |
-| 409 | `binding_changed` | 服务端绑定状态 epoch 变化，或服务端无法确认绑定仍属本请求；仅查询面 `/keys`、`/models`、`/balance`、`/account-summary` 返回，含其 401 遇 logout 在飞、连接在途或复读失败；`/account-summary` 回填后仍无可用代际时也返回。写面 `/connect`、`/apply-model`、`/plan` 的同类冲突返回 409 `not_connected` |
+| 409 | `not_connected` | 无绑定、登录失效或连接冲突；登录失效的 `message` 固定为「登录已失效或已撤销，请重新连接 Apercus 网关。」，409 客户端按该文本识别登录失效并按失效清理。该文本不保证服务端已完成绑定清理：`/plan` 的凭据不匹配、复读失败等未确认分支，以及 `/keys`、`/models`、`/model-health`、`/balance` 的 401 凭据不匹配分支也会返回它；最终以 `GET /status` 的 `state` / `reason` 为准。`GET /status` 200 的 invalid 响应也使用该 message，但终态/暂态只看 `reason` |
+| 409 | `binding_changed` | 服务端绑定状态 epoch 变化，或服务端无法确认绑定仍属本请求；仅查询面 `/keys`、`/models`、`/balance`、`/account-summary`、`/model-health` 返回，含其 401 遇 logout 在飞、连接在途或复读失败；`/account-summary` 回填后仍无可用代际时也返回。写面 `/connect`、`/apply-model`、`/plan` 的同类冲突返回 409 `not_connected` |
 | 409 | `logout_in_flight` | 退出登录进行中；仅 `/account-summary` |
 | 422 | `invalid_request` | 请求体字段或体积不合法；或 `/apply-model` 写入前发现 ST Custom URL 不等于 `https://api.apercus.ai/v1`。读取 settings.json 时优先取 `oai_settings.custom_url`，`oai_settings` 缺失或为 null/基本类型时回退顶层 `custom_url`；`oai_settings` 为数组时按对象处理（通常取不到字符串 `custom_url`，按空串处理）；可解析且顶层为对象或数组时，该源缺失或非字符串按空串处理；顶层为 null/基本类型、文件缺失或 JSON 损坏时返回 `null`，按无法判定放行 |
 | 429 | `rate_limited` | 按用户的固定窗口限流；查询面另按登录凭据分桶 |
@@ -83,6 +83,7 @@
 | GET `/status` | ST 用户 | 当前绑定状态 |
 | GET `/keys` | ST 用户＋登录凭据 | 脱敏 key 列表 |
 | GET `/models` | ST 用户＋登录凭据 | 模型目录投影 |
+| GET `/model-health` | ST 用户＋登录凭据 | 模型表现六键投影＋可选账号代际 |
 | GET `/balance` | ST 用户＋登录凭据 | 余额快照 |
 | GET `/account-summary` | ST 用户＋登录凭据 | 账户摘要＋账号代际 |
 | POST `/login` | ST 用户 | 保留骨架，固定 501 |
@@ -174,7 +175,7 @@
 
 ## plugin-2. 查询面
 
-`/keys`、`/models`、`/balance` 的 200 响应都带可选的 `auth_generation`。这是插件附加的字段，不是网关字段：账号代际非空时出现，老信封不带。`/account-summary` 里同一个值叫 `generation`。
+`/keys`、`/models`、`/model-health`、`/balance` 的 200 响应都带可选的 `auth_generation`。这是插件附加的字段，不是网关字段：账号代际非空时出现，老信封不带。`/account-summary` 里同一个值叫 `generation`。
 
 ### plugin-2.1 GET `/keys`
 
@@ -221,6 +222,29 @@
 
 错误：401 / 403 / 409 / 429 / 502 / 503；403 / 503 仅透传 `(403, quota_relation_invalid)` 与 `(503, quota_unavailable)` 两对（message 用插件固定文案），其余 403/503 折叠 502 `upstream_unavailable`。
 
+### plugin-2.5 GET `/model-health`
+
+请求：无；不解析查询参数，无 422 面。实现状态：未实现，待后续实现 PR 挂载；实现与测试通过独立实现 PR 交付，契约转正 docs PR 只登记本节及相关行为清单。
+
+数据源是 Gateway 契约的 `GET /api/plugin/me/model-health`。本节只描述插件自己的投影与校验，网关侧字段的业务语义、合法取值、错误码与权限以 Gateway 仓库 `docs/api/api.md` 为准，不在本仓库重新定义。
+
+成功 200：`{items:[{name, success_rate, sample_count, ttft_ms_p50, tps_p50, last_observed_at}], auth_generation?}`。`items` 必填且为数组，最多 500 条；`items` 缺失或非数组、任一条目不是对象或超过 500 条，整包拒绝（502 `upstream_invalid_response`）。`auth_generation?` 是插件附加的账号代际，语义见 plugin-2 开头。
+
+| 字段 | 类型与规则 |
+|---|---|
+| `name` | string；非空、≤512、不含控制字符 |
+| `success_rate` | string \| null；`0.00`–`1.00` 的两位小数字符串，或 null |
+| `sample_count` | integer；非负安全整数 |
+| `ttft_ms_p50` | integer \| null；非负安全整数（整数毫秒），或 null |
+| `tps_p50` | number \| null；有限非负数（tok/s），或 null |
+| `last_observed_at` | string \| null；非空、可解析时间字符串且 ≤64 字符，或 null |
+
+每个条目六个必填键任一缺失或对应值不合约，整包拒绝（502 `upstream_invalid_response`）；每个条目内以及顶层 `items` 之外的多余字段忽略丢弃，不投影到插件响应，也不因多余字段拒绝。包体超限按 502 `upstream_unavailable`；超限正文不解析、不回显。
+
+鉴权、GET 同源软闸、登录凭据 401 清理与 `binding_changed` 分支、共享限流桶均按 general-2、general-3 与 plugin-4 执行。错误：401 / 403 / 409 / 429 / 502。
+
+插件侧设计说明与逐文件执行步骤见 [model-health.md](../model-health.md) 与 [model-health-execution-plan.md](../model-health-execution-plan.md)，均非 API 契约。
+
 ## plugin-3. 模型接入与规划
 
 ### plugin-3.1 POST `/apply-model`
@@ -265,7 +289,7 @@
 
 | 路由 | 上限 |
 |---|---|
-| `/keys`、`/models`、`/balance`、`/account-summary` | 四条合计 60 次/分（共用一个限流器） |
+| `/keys`、`/models`、`/balance`、`/account-summary`、`/model-health` | 五条合计 60 次/分（共用一个限流器） |
 | `/plan` | 6 次/分 |
 | `/apply-model` | 10 次/分 |
 | `/release-custom-key` | 30 次/分 |
@@ -335,29 +359,6 @@ memory-1 到 memory-4 摘自 #4 引入的三篇设计稿（`docs/memory-retrieva
 | `extension_settings.apercus_state_profile` | `schema/text/guidance/entries/locked/shallowCount/updatedAt` |
 
 写协议：接受旧快照的助手写入带 `expected_rev` 或 `expected_updatedAt`；`state_analyze` 基于当前状态执行，不带快照。`memory_resummarize` 批量重摘先 `dry_run` 返回 `snapshot_token`，正式执行重新核对 rev 与来源 hash；`summary_config_patch` 的 `dry_run` 同样返回 `snapshot_token`，与 `expected_rev` 分别校验预览快照和当前修订，任一不符整次拒绝。完整 schema 见 `long-term-state.md`。
-
-## model-health-0. 模型表现摘要（设计稿，未实现）
-
-模型表现摘要将作为插件查询面新增的一个只读转发接口：无输入参数，向网关取全站近 24 小时的模型表现观测并按下列规则投影转发，与门户「模型表现」同源、同快照。输出 `{items:[{name, success_rate, sample_count, ttft_ms_p50, tps_p50, last_observed_at}], auth_generation?}`，条目最多 500 条；`auth_generation?` 是插件附加的账号代际，语义见 plugin-2 开头。
-
-本节为设计稿摘要，未实现，不得暴露为 HTTP 路由。挂载路径、`plugin-0` 总表行、general-2/3 清单、`plugin-4` 限流行、`auth_generation` 相关枚举与顶部路由计数，均在后续独立 P1.5 契约转正 docs PR 登记，随后再由实现 PR 挂载；本文不预先改动计数与行为清单。
-
-数据源是 Gateway 契约的 `GET /api/plugin/me/model-health`；本节只描述插件自己的投影与校验，网关侧字段的业务语义、合法取值、错误码与权限以 Gateway 仓库 `docs/api/api.md` 为准，不在本仓库重新定义。
-
-插件侧设计说明与逐文件执行计划见 [model-health.md](../model-health.md) 与 [model-health-execution-plan.md](../model-health-execution-plan.md)（非 API 契约，与设计稿同批维护）。
-
-投影按条目六键严格校验：六个必填键任一缺失或对应值形态不合约整包拒绝（502 `upstream_invalid_response`）；网关多余字段忽略丢弃，不因多余键拒绝；包体超限按 502 `upstream_unavailable`：
-
-| 字段 | 规则 |
-|---|---|
-| `name` | 非空、≤512、不含控制字符的字符串 |
-| `success_rate` | null 或 `0.00`–`1.00` 的两位小数字符串 |
-| `sample_count` | 非负安全整数 |
-| `ttft_ms_p50` | null 或非负安全整数（整数毫秒） |
-| `tps_p50` | null 或有限非负数（tok/s） |
-| `last_observed_at` | null 或非空、可解析时间字符串且 ≤64 字符 |
-
-鉴权、GET 同源软闸、登录凭据 401 的清理与 `binding_changed` 分支、共享限流桶均沿用查询面现有机制（见 general-2、general-3 与 plugin-4）；错误集 401 / 403 / 409 / 429 / 502。
 
 ## plugin-5. 变更纪律
 
