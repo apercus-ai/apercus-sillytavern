@@ -1,6 +1,6 @@
 # 插件 API 接口规格
 
-> v0.3。12 条路由按 #3 的实现登记。memory-* 是 #4 三篇设计稿的接口摘要，均为设计稿、未实现，具体字段待拍板。模型表现摘要（`model-health-0`）为设计稿、未实现，路由与计数在其实现批次登记。变更记录：[api-changelog.md](api-changelog.md)。
+> v0.3。12 条路由按 #3 的实现登记。memory-* 是 #4 三篇设计稿的接口摘要，均为设计稿、未实现，具体字段待拍板。模型表现摘要（`model-health-0`）为设计稿、未实现，路由与计数在后续独立 P1.5 契约转正 docs PR 登记。变更记录：[api-changelog.md](api-changelog.md)。
 > 实现依赖与核对基准见 [api-changelog.md](api-changelog.md)。
 > 本文只写插件内部契约；网关侧端点、字段、错误码与权限不在本仓库重新定义，以 Gateway 仓库 `docs/api/api.md` 为准。
 
@@ -338,22 +338,23 @@ memory-1 到 memory-4 摘自 #4 引入的三篇设计稿（`docs/memory-retrieva
 
 ## model-health-0. 模型表现摘要（设计稿，未实现）
 
-模型表现摘要将作为插件查询面新增的一个只读转发接口：无输入参数，向网关取全站近 24 小时的模型表现观测并整表转发，与门户「模型表现」同源、同快照。输出 `{items:[{name, success_rate, sample_count, ttft_ms_p50, tps_p50, last_observed_at}], auth_generation?}`，条目最多 500 条；`auth_generation?` 是插件附加的账号代际，语义见 plugin-2 开头。
+模型表现摘要将作为插件查询面新增的一个只读转发接口：无输入参数，向网关取全站近 24 小时的模型表现观测并按下列规则投影转发，与门户「模型表现」同源、同快照。输出 `{items:[{name, success_rate, sample_count, ttft_ms_p50, tps_p50, last_observed_at}], auth_generation?}`，条目最多 500 条；`auth_generation?` 是插件附加的账号代际，语义见 plugin-2 开头。
 
-本节为设计稿摘要，未实现，不得暴露为 HTTP 路由。挂载路径、`plugin-0` 总表行、general-2/3 清单、`plugin-4` 限流行、`auth_generation` 相关枚举与顶部路由计数，均在实现批次随实现登记，本文不预先改动计数与行为清单。
+本节为设计稿摘要，未实现，不得暴露为 HTTP 路由。挂载路径、`plugin-0` 总表行、general-2/3 清单、`plugin-4` 限流行、`auth_generation` 相关枚举与顶部路由计数，均在后续独立 P1.5 契约转正 docs PR 登记，随后再由实现 PR 挂载；本文不预先改动计数与行为清单。
 
 数据源是 Gateway 契约的 `GET /api/plugin/me/model-health`；本节只描述插件自己的投影与校验，网关侧字段的业务语义、合法取值、错误码与权限以 Gateway 仓库 `docs/api/api.md` 为准，不在本仓库重新定义。
 
 插件侧设计说明与逐文件执行计划见 [model-health.md](../model-health.md) 与 [model-health-execution-plan.md](../model-health-execution-plan.md)（非 API 契约，随本 PR 入库）。
 
-投影按条目六键严格校验，未知形态整包拒绝（502 `upstream_invalid_response`）；包体超限按 502 `upstream_unavailable`：
+投影按条目六键严格校验：六个必填键任一缺失或对应值形态不合约整包拒绝（502 `upstream_invalid_response`）；网关多余字段忽略丢弃，不因多余键拒绝；包体超限按 502 `upstream_unavailable`：
 
 | 字段 | 规则 |
 |---|---|
+| `name` | 非空、≤512、不含控制字符的字符串 |
 | `success_rate` | null 或 `0.00`–`1.00` 的两位小数字符串 |
 | `sample_count` | 非负安全整数 |
-| `ttft_ms_p50` / `tps_p50` | null 或非负数 |
-| `last_observed_at` | null 或时间字符串 |
+| `ttft_ms_p50` / `tps_p50` | null 或有限非负数 |
+| `last_observed_at` | null 或非空、可解析时间字符串且 ≤64 字符 |
 
 鉴权、GET 同源软闸、登录凭据 401 的清理与 `binding_changed` 分支、共享限流桶均沿用查询面现有机制（见 general-2、general-3 与 plugin-4）；错误集 401 / 403 / 409 / 429 / 502。
 
