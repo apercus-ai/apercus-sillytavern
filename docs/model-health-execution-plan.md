@@ -1,6 +1,6 @@
 # 模型表现接入执行计划（插件侧）
 
-**状态：** 本文件是 P1 设计阶段的执行计划（`docs/api/api.md` v0.3 `model-health-0`、`docs/api/api-changelog.md` v0.3、设计稿与执行计划）。P1.5 契约转正走独立 docs PR，P2 服务端与 P3 UI 由后续同一个实现 PR 交付。
+**状态：** 本文件是 P1 设计阶段的执行计划与历史基线（P1 阶段为 `docs/api/api.md` v0.3 `model-health-0`、`docs/api/api-changelog.md` v0.3、设计稿与执行计划）；正式契约以 [docs/api/api.md](api/api.md) 当前版本为准（P1.5 契约转正后为 v0.4 `plugin-2.5 GET /model-health`）。P1.5 契约转正走独立 docs PR，P2 服务端与 P3 UI 由后续同一个实现 PR 交付，并在实现 PR 中更新本文件的实现状态。
 
 **基线：** 后续实现以最新 `upstream/main` 为起点（2026-12-16 核对：`8e9cd6b`，含 #6 悬浮窗与 #8 TagCodec）。动手前重读目标文件，以文件内容为准。
 
@@ -10,8 +10,8 @@
 
 | 阶段 | 分支 | 内容 | 状态 |
 |---|---|---|---|
-| P1 契约设计 | `docs/model-health-contract` | `docs/api/api.md` v0.3 头部 + `model-health-0` 设计稿摘要；changelog v0.3；设计稿与执行计划 | 设计稿 |
-| P1.5 契约转正 | 独立 docs PR（P1 合入后基于最新 `upstream/main`） | 仅 `docs/api/api.md` v0.4 与 `api-changelog.md` v0.4，把设计稿转正为 `plugin-2.5` 并登记计数与行为清单 | 独立提交；不与 P1/实现混入 |
+| P1 契约设计 | `docs/model-health-contract` | `docs/api/api.md` v0.3 头部 + `model-health-0` 设计稿摘要；changelog v0.3；设计稿与执行计划 | 设计稿（P1 历史基线） |
+| P1.5 契约转正 | 独立 docs PR（P1 合入后基于最新 `upstream/main`） | 仅 `docs/api/api.md` v0.4 与 `api-changelog.md` v0.4，把设计稿转正为 `plugin-2.5` 并登记计数与行为清单 | 独立 docs PR（转正为 v0.4 `plugin-2.5`）；不与 P1/实现混入 |
 | P2 服务端 | `feat/model-health`（P1.5 合入后基于 `upstream/main`） | `gateway-client.js` 严格投影、`core.js` handler/路由、mock、测试 | 待实现 |
 | P3 UI | 同 P2 | `logic.mjs` `modelHealthView`、`index.js` 下拉后缀/折叠块/刷新/原地改字/代际清理、`style.css`、测试 | 待实现 |
 
@@ -51,7 +51,7 @@
 5. 实现后非契约文档（同一实现 PR，不修改已合入的 API 字段/错误集/行为清单）
    - `AGENTS.md` 固定目标行：`/api/plugin/*` 查询面七端点→九端点（原句停在旧七端点，未随 `/me/usage` 计入；以网关 connect-0.5 八→九为准）。
    - `README.md`：路由清单加 `GET /model-health`、能力表加“模型表现”行（说明与门户同源、需网关 v1.94+、验收状态如实标注）、网关路径列表两处加 `/me/model-health`。
-   - 更新 `docs/model-health.md` 与 `docs/model-health-execution-plan.md` 的实现状态（注明隔离 mock 冒烟与真实网关验收阻塞，不把 mock 写成真实验收）。若需修改 `docs/api/api.md` 中的实现状态注记，按独立极小 docs PR 处理。
+   - 更新 `docs/model-health.md` 与 `docs/model-health-execution-plan.md` 的实现状态与阶段口径（标明 P1/P1.5 为历史基线、正式契约以当前 `docs/api/api.md` 为准；注明隔离 mock 冒烟与真实网关验收阻塞，不把 mock 写成真实验收）。若需修改 `docs/api/api.md` 中的实现状态注记，按独立极小 docs PR 处理。
 
 ## 3. P3 UI
 
