@@ -501,16 +501,20 @@ async function loadUiModule() {
     moduleInstance += 1;
     const source = fs.readFileSync(path.join(__dirname, '..', 'ui', 'index.js'), 'utf8');
     const logicUrl = pathToFileURL(path.join(__dirname, '..', 'ui', 'logic.mjs')).href;
+    const panelLogicUrl = pathToFileURL(path.join(__dirname, '..', 'ui', 'memory', 'panel-logic.mjs')).href;
     const importLine = "import { getContext } from '../../../extensions.js';";
     const logicLine = "import * as L from './logic.mjs';";
+    const panelLogicLine = "import * as MP from './memory/panel-logic.mjs';";
     const saveLine = "import { saveSettings as nativeSaveSettings } from '../../../../script.js';";
     assert.equal(source.includes(importLine), true, 'getContext import line changed');
     assert.equal(source.includes(logicLine), true, 'logic import line changed');
+    assert.equal(source.includes(panelLogicLine), true, 'panel-logic import line changed');
     assert.equal(source.includes(saveLine), true, 'script.js saveSettings import line changed');
     const transformed = source
         .replace(importLine, 'const getContext = () => globalThis.__AG_TEST_GET_CONTEXT__();')
         .replace(saveLine, 'const nativeSaveSettings = globalThis.__AG_TEST_NATIVE_SAVE_SETTINGS__;')
         .replace(logicLine, `import * as L from ${JSON.stringify(logicUrl)};`)
+        .replace(panelLogicLine, `import * as MP from ${JSON.stringify(panelLogicUrl)};`)
         + '\nexport { init, injectAntitrunc, onChatCompletionSettingsReady, evaluateAntitrunc, '
         + 'generateSections, applySuggestedMaxTokens, onAntitruncToggleChange, onPresetChanged, '
         + 'readSelectedPreset, resetAntitruncView, antitrunc, state, els, '
