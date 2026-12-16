@@ -1,8 +1,8 @@
 # 模型表现接入执行计划（插件侧）
 
-**状态：** 本 PR 只交付 P1 设计稿（`docs/api/api.md` v0.3 `model-health-0`、`docs/api/api-changelog.md` v0.3、本执行计划与设计稿），待合入。P1.5 契约转正走独立 docs PR，P2 服务端与 P3 UI 随后由同一个实现 PR 交付；均不在本 PR 内。
+**状态：** 本文件是 P1 设计阶段的执行计划（`docs/api/api.md` v0.3 `model-health-0`、`docs/api/api-changelog.md` v0.3、设计稿与执行计划）。P1.5 契约转正走独立 docs PR，P2 服务端与 P3 UI 由后续同一个实现 PR 交付。
 
-**基线：** `upstream/main` `0a40696`（2026-12-16 同步）。以下行号用于后续实现定位，动手前重读目标文件；行号漂移以文件内容为准。
+**基线：** 后续实现以最新 `upstream/main` 为起点（2026-12-16 核对：`8e9cd6b`，含 #6 悬浮窗与 #8 TagCodec）。动手前重读目标文件，以文件内容为准。
 
 **设计：** [model-health.md](model-health.md)；**契约：** [docs/api/api.md](api/api.md)。
 
@@ -10,8 +10,8 @@
 
 | 阶段 | 分支 | 内容 | 状态 |
 |---|---|---|---|
-| P1 契约设计 | `docs/model-health-contract`（本 PR） | `docs/api/api.md` v0.3 头部 + `model-health-0` 设计稿摘要；changelog v0.3；设计稿与执行计划 | 待合入 |
-| P1.5 契约转正 | 独立 docs PR（P1 合入后基于最新 `upstream/main`） | 仅 `docs/api/api.md` v0.4 与 `api-changelog.md` v0.4，把设计稿转正为 `plugin-2.5` 并登记计数与行为清单 | 待提交；不与实现混入 |
+| P1 契约设计 | `docs/model-health-contract` | `docs/api/api.md` v0.3 头部 + `model-health-0` 设计稿摘要；changelog v0.3；设计稿与执行计划 | 设计稿 |
+| P1.5 契约转正 | 独立 docs PR（P1 合入后基于最新 `upstream/main`） | 仅 `docs/api/api.md` v0.4 与 `api-changelog.md` v0.4，把设计稿转正为 `plugin-2.5` 并登记计数与行为清单 | 独立提交；不与 P1/实现混入 |
 | P2 服务端 | `feat/model-health`（P1.5 合入后基于 `upstream/main`） | `gateway-client.js` 严格投影、`core.js` handler/路由、mock、测试 | 待实现 |
 | P3 UI | 同 P2 | `logic.mjs` `modelHealthView`、`index.js` 下拉后缀/折叠块/刷新/原地改字/代际清理、`style.css`、测试 | 待实现 |
 
@@ -21,7 +21,7 @@
 
 - Gateway 契约 v1.94 / openapi 0.11.158 已合入 `apercus-ai/apercusgateway` main（PR #752，APE-146）：`GET /api/plugin/me/model-health` 与门户、个人健康入口同源、同快照、同形状，零查询参数，无 404（契约语义）。
 - **运行时状态（2026-12-16 核对）：** Gateway main 的 `internal/server/contract_test.go` 仍把该新端点列入 APE-146 的 `contractDebt`，注明实现批挂载后摘牌；合同合入不等于运行时已交付。同日匿名只读探测该路径返回 404 `not_found`，既有 `/api/plugin/me/models` 返回预期 401 `unauthorized`。网关交付债由 Gateway 仓库实现批处理，插件 P1.5 不替网关摘牌；真实验收须待实现挂载并在批准环境进行。
-- PR #6（`feat/float-popover-main`，悬浮窗）核对时仍开放；若在 P3 前合入并把 `renderModels` 拆成 `renderModelsPanel()` + `syncPopoverModels()`，原地改字后补调 `syncPopoverModels()`，不得在未包含该函数的分支提前调用。
+- PR #6 已合入 main（`8e9cd6b`）：`renderModels()` 调用 `renderModelsPanel()` 后调用 `syncPopoverModels()`。P3 必须基于该版本实现：健康原地改字后调用 `syncPopoverModels()`，并验证悬浮窗标签同步且选中值不被重建改变。
 
 ## 1. P1.5 契约转正（独立 docs PR，实现前合入；不改变 P1 已定的字段/错误集）
 
@@ -37,7 +37,7 @@
 
 1. `server/gateway-client.js`
    - 常量区加 `MODEL_HEALTH_PATH = '/api/plugin/me/model-health'` 与错误码/文案常量。
-   - 新增 `fetchModelHealth`：`queryGet` + 严格投影（照 `fetchModels`）；六个必填键逐一校验，缺键或对应值形态不合约整包拒绝，网关多余字段忽略丢弃（不因多余键拒绝）；`name` 非空、≤512、不含控制字符；`success_rate` 为 null 或 `/^(0\.\d{2}|1\.00)$/`；`sample_count` 非负安全整数；两个 P50 为 null 或有限非负数；`last_observed_at` 为 null 或非空、可解析时间字符串且 ≤64 字符；条数上限复用 `MAX_QUERY_MODELS`（500）；导出 `fetchModelHealth`。
+   - 新增 `fetchModelHealth`：`queryGet` + 严格投影（照 `fetchModels`）；六个必填键逐一校验，缺键或对应值形态不合约整包拒绝，网关多余字段忽略丢弃（不因多余键拒绝）；`name` 非空、≤512、不含控制字符；`success_rate` 为 null 或 `/^(0\.\d{2}|1\.00)$/`；`sample_count` 非负安全整数；`ttft_ms_p50` 为 null 或非负安全整数（对应 Gateway `*int`），`tps_p50` 为 null 或有限非负数（对应 Gateway `*float64`）；`last_observed_at` 为 null 或非空、可解析时间字符串且 ≤64 字符；条数上限复用 `MAX_QUERY_MODELS`（500）；导出 `fetchModelHealth`。
 2. `server/core.js`
    - 按 `makeQueryHandler` 加 `const modelHealthHandler = makeQueryHandler(...)`；响应自动带可选 `auth_generation`。
    - handlers 对象登记 `modelHealth: modelHealthHandler`；`registerRoutes` 加 `router.get('/model-health', handlers.modelHealth)`。该路由不解析查询参数、无 422 面。
@@ -46,7 +46,7 @@
    - `tools/mock-gateway/README.md` 覆盖清单同步。
 4. 测试（并入既有文件，不新增测试文件）
    - `test/server-core.test.js`：路由表 12→13、handlers 数组、GET/POST 映射；补齐既有 `accountSummary` 登记。
-   - `test/gateway-client.query.test.js`：`fetchModelHealth` 块覆盖合法/null 值、多余字段丢弃、缺键/非法形状、401、非 200、坏 JSON、网络错误、条数上限，以及共享 512 KiB 有界读取测试直接调用 `fetchModelHealth` 并验证取消超限正文流。
+   - `test/gateway-client.query.test.js`：`fetchModelHealth` 块覆盖合法/null 值、多余字段丢弃、缺键/非法形状、401、非 200、坏 JSON、网络错误、条数上限；显式覆盖 `ttft_ms_p50` 非整数（如 `185.5`）与超安全整数拒绝、`tps_p50` 小数合法；共享 512 KiB 有界读取测试直接调用 `fetchModelHealth` 并验证取消超限正文流。
    - `test/server-b3.test.js`：`auth_generation`、401 失效清理与共享限频行为按现有模式补（插件路由不解析查询参数，无 422 面）。
 5. 实现后非契约文档（同一实现 PR，不修改已合入的 API 字段/错误集/行为清单）
    - `AGENTS.md` 固定目标行：`/api/plugin/*` 查询面七端点→九端点（原句停在旧七端点，未随 `/me/usage` 计入；以网关 connect-0.5 八→九为准）。
@@ -56,20 +56,20 @@
 ## 3. P3 UI
 
 1. `ui/logic.mjs`
-   - 加 `modelHealthView` 纯函数：校验插件路由响应并映射成行视图，照 `parseAccountSummaryEnvelope` 的返回约定（`{ok:false, reason}` / `{ok:true, value}` 冻结）。不拆成解析器与格式化器两个函数。`last_observed_at` 与服务端同口径校验（非空、≤64、`Date.parse` 非 NaN），格式化用 UTC getters。
+   - 加 `modelHealthView` 纯函数：校验插件路由响应并映射成行视图，照 `parseAccountSummaryEnvelope` 的返回约定（`{ok:false, reason}` / `{ok:true, value}` 冻结）。不拆成解析器与格式化器两个函数。`ttft_ms_p50` 为 null 或非负安全整数，`tps_p50` 为 null 或有限非负数；`last_observed_at` 与服务端同口径校验（非空、≤64、`Date.parse` 非 NaN），格式化用 UTC getters。
    - 成功率格式化用字符串解析（避免浮点）：`0.98`→98%、`0.90`→90%、`1.00`→100%、`0.00`→0%，null→“未知”；两位小数保证百分比恒为整数。
 2. `ui/index.js`
    - 选项标签抽公共函数：括号内按“当前模型 / 未适配协议面 / 成功率”三段以 ` · ` 连接；保留现有当前模型/未适配协议面标注，成功率段取 `state.modelHealth` 且仅在健康数据成功加载后出现（条目缺失按 null 处理显示“未知”；健康失败只去掉成功率段）。任何 `renderModels` 调用（含 status 周期刷新）都复用同一标签函数。
-   - 健康到达后原地更新：遍历 `els.modelsSelect.children`（集成测试桩无 `options` collection，现有代码同用 children），按 `value` 找条目，只改 `textContent`，不动选中值、不重建、不关下拉。模型成功与健康成功都调用同一健康块/标签渲染函数并读取缓存状态；首次并行加载若健康先到、`state.models` 尚未加载，只缓存 `state.modelHealth`，待 `/models` 成功设置 `state.models` 后由 `renderModels` 按缓存补画块与成功率段。PR #6 合入后原地改字后调用其 `syncPopoverModels()`。
-   - 模型区加 `<details class="ag-model-health">`（`modelsList` 之后、额度区 `quotaTitle` 之前），默认折叠；summary 标题“模型表现（N）”+ 刷新按钮：调用 `refreshModelHealth()`，只发健康请求（不重拉目录），只刷新块内行与下拉百分比；在途禁用；`stopPropagation` 防折叠。块内行与底部说明见设计稿 §4.2；全部用 `textContent`。
+   - 健康到达后原地更新：遍历 `els.modelsSelect.children`（集成测试桩无 `options` collection，现有代码同用 children），按 `value` 找条目，只改 `textContent`，不动选中值、不重建、不关下拉。模型成功与健康成功都调用同一健康块/标签渲染函数并读取缓存状态；首次并行加载若健康先到、`state.models` 尚未加载，只缓存 `state.modelHealth`，待 `/models` 成功设置 `state.models` 后由 `renderModels` 按缓存补画块与成功率段。PR #6 已合入 main（`8e9cd6b`），原地改字后调用其 `syncPopoverModels()`，同步悬浮窗标签并保持选中值。
+   - 模型区加 `<details class="ag-model-health">`（`modelsList` 之后、额度区 `quotaTitle` 之前），默认折叠；summary 标题“模型表现（N）”（N 为条目数）；右侧刷新按钮调用 `refreshModelHealth()`：只发健康请求（不重拉目录），只刷新块内行与下拉百分比；在途禁用；事件处理同时调用 `preventDefault()` 与 `stopPropagation()` 防折叠。块内行与底部说明见设计稿 §4.2；`success_rate` 为 null 时样本数仍展示网关原值但不作当前证据；全部用 `textContent`。
    - 健康取数抽成 `refreshModelHealth()`（刷新按钮与 `refreshModels` 共用）：自身在途去重；两道代际守卫分开处理——请求前记 `state.authGeneration`，响应回来若本地世代已变直接 `return`（清理已复位 pending），不回写状态/pending；本地世代未变但 `queryGenerationStale(result.json)` 为真时，复位 pending、清空 `modelHealth`/`modelHealthError`、按现有标注（不带成功率段）重绘选项并清空/隐藏健康块、`void refreshStatus()`（照 `/models` 的 stale 分支）。`refreshModels` 在已授权通过早检查后并行发模型与健康两个请求。
    - `state` 字面量加 `modelHealth` / `modelHealthError` / `modelHealthPending`；`clearAuthorizedCaches` 和 `summaryGenerationChanged` 内联清理**两处都**加三字段清理与复位；旧世代响应在守卫处提前 `return`，不回写 pending。
    - `renderModels` 的所有早返回（未授权/错误/无目录与空目录）统一清空或隐藏健康块；模型成功路径与健康响应/原地更新都先检查同一可见性谓词（已授权、`state.models` 已加载、无 `state.modelsError`、`items.length > 0`），不满足时只清空/隐藏（健康先到时只缓存 `state.modelHealth`，待模型成功后由 `renderModels` 按缓存补画），不画行或成功率段；登录失效走 `isLoginInvalidResult` / `reportLoginInvalid`；失败时清空健康缓存，选项去掉成功率段并保留当前模型/未适配协议面标注、块内显示“表现数据暂不可用”，不编造数字；不做周期刷新。
    - 两处 `ponytail:` 注释：`window_seconds` 契约改窗口时再透传；512 KiB 上限与升级路径。
 3. `ui/style.css`：块内纯文字行样式（无状态点）。
 4. 测试
-   - `test/ui.logic.b3.test.js`：`modelHealthView` 用例（合法、null、条目缺失、坏形状、条数上限、百分比格式化、时间格式化与无效值）。
-   - `test/ui.index.integration.test.js`：fetch 分发器加 `/model-health` 分支；**默认 fixture 必须应答**（否则所有走 `refreshModels` 的用例会 unexpected fetch）；更新既有选项文字断言；新用例：展开/刷新按钮（只发健康请求，`modelsCalls` 不增，不改变展开状态）/原地改字/健康先到缓存/失败（清成功率段但保留现有标注）/登出清空/同用户名重绑/status→invalid/**旧世代健康响应迟到**（清空健康缓存并触发 `refreshStatus`）。
+   - `test/ui.logic.b3.test.js`：`modelHealthView` 用例（合法、null、条目缺失、坏形状、条数上限、百分比格式化、时间格式化与无效值；`ttft_ms_p50` 非整数/超安全整数拒绝，`tps_p50` 小数合法）。
+   - `test/ui.index.integration.test.js`：fetch 分发器加 `/model-health` 分支；**默认 fixture 必须应答**（否则所有走 `refreshModels` 的用例会 unexpected fetch）；更新既有选项文字断言；新用例：展开/刷新按钮（只发健康请求，`modelsCalls` 不增，`preventDefault`/`stopPropagation` 均调用且 `<details>.open` 在展开与折叠两种状态下点击均不变）/原地改字/健康先到缓存/失败（清成功率段但保留现有标注）/登出清空/同用户名重绑/status→invalid/**旧世代健康响应迟到**（清空健康缓存并触发 `refreshStatus`）；PR #6 已合入，验证原地改字后悬浮窗标签同步且选中值保持。
    - 测试桩：`resetAll` 加 `modelHealth`/错误/pending；`loadUiModule` 显式导出表登记新函数；`click()` 桩传含 `preventDefault` / `stopPropagation` 的事件对象（生产代码不加测试守卫）。
    - 不新增测试文件，`package.json` 测试清单不动。
 

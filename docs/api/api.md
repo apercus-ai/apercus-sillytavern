@@ -344,7 +344,7 @@ memory-1 到 memory-4 摘自 #4 引入的三篇设计稿（`docs/memory-retrieva
 
 数据源是 Gateway 契约的 `GET /api/plugin/me/model-health`；本节只描述插件自己的投影与校验，网关侧字段的业务语义、合法取值、错误码与权限以 Gateway 仓库 `docs/api/api.md` 为准，不在本仓库重新定义。
 
-插件侧设计说明与逐文件执行计划见 [model-health.md](../model-health.md) 与 [model-health-execution-plan.md](../model-health-execution-plan.md)（非 API 契约，随本 PR 入库）。
+插件侧设计说明与逐文件执行计划见 [model-health.md](../model-health.md) 与 [model-health-execution-plan.md](../model-health-execution-plan.md)（非 API 契约，与设计稿同批维护）。
 
 投影按条目六键严格校验：六个必填键任一缺失或对应值形态不合约整包拒绝（502 `upstream_invalid_response`）；网关多余字段忽略丢弃，不因多余键拒绝；包体超限按 502 `upstream_unavailable`：
 
@@ -353,7 +353,8 @@ memory-1 到 memory-4 摘自 #4 引入的三篇设计稿（`docs/memory-retrieva
 | `name` | 非空、≤512、不含控制字符的字符串 |
 | `success_rate` | null 或 `0.00`–`1.00` 的两位小数字符串 |
 | `sample_count` | 非负安全整数 |
-| `ttft_ms_p50` / `tps_p50` | null 或有限非负数 |
+| `ttft_ms_p50` | null 或非负安全整数（整数毫秒） |
+| `tps_p50` | null 或有限非负数（tok/s） |
 | `last_observed_at` | null 或非空、可解析时间字符串且 ≤64 字符 |
 
 鉴权、GET 同源软闸、登录凭据 401 的清理与 `binding_changed` 分支、共享限流桶均沿用查询面现有机制（见 general-2、general-3 与 plugin-4）；错误集 401 / 403 / 409 / 429 / 502。

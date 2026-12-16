@@ -1,6 +1,6 @@
 # 模型表现接入（插件侧设计稿）
 
-**状态：P1 设计稿（待合入）。** 本 PR 只包含设计与执行文档，不包含实现或契约转正。后续先由独立 P1.5 docs PR 把 `docs/api/api.md` v0.3 的 `model-health-0` 设计稿转正为 `plugin-2.5 GET /model-health`，再由实现 PR 交付服务端与 UI。本稿记录插件侧设计决策与交互口径，不是 API 契约：插件路由、字段与错误码以 [docs/api/api.md](api/api.md) 为准；网关端点以 Gateway 仓库 `docs/api/api.md` 为准，本仓不重新定义。逐文件执行步骤见 [model-health-execution-plan.md](model-health-execution-plan.md)。
+**状态：P1 设计稿。** 本稿只描述设计决策与交互口径，不代表已实现；合同转正由独立 P1.5 docs PR 把 `docs/api/api.md` v0.3 的 `model-health-0` 设计稿转正为 `plugin-2.5 GET /model-health`，实现由后续实现 PR 交付服务端与 UI。本稿不是 API 契约：插件路由、字段与错误码以 [docs/api/api.md](api/api.md) 为准；网关端点以 Gateway 仓库 `docs/api/api.md` 为准，本仓不重新定义。逐文件执行步骤见 [model-health-execution-plan.md](model-health-execution-plan.md)。
 
 ## 1. 目标与范围
 
@@ -25,14 +25,15 @@
 | `name` | 非空、≤512、不含控制字符的字符串 |
 | `success_rate` | null 或 `0.00`–`1.00` 的两位小数字符串（`/^(0\.\d{2}|1\.00)$/`） |
 | `sample_count` | 非负安全整数 |
-| `ttft_ms_p50` / `tps_p50` | null 或有限非负数 |
+| `ttft_ms_p50` | null 或非负安全整数（整数毫秒） |
+| `tps_p50` | null 或有限非负数（tok/s） |
 | `last_observed_at` | null 或非空、可解析时间字符串且 ≤64 字符 |
 
 条目上限 500，复用 `MAX_QUERY_MODELS`。
 
 ## 3. 插件路由与鉴权（后续 P1.5 独立 docs PR 转正）
 
-后续由 P1.5 独立 docs PR 在 `docs/api/api.md` 中将 `model-health-0` 转正为 `plugin-2.5 GET /model-health`，并更新计数与行为清单；本设计 PR 不登记为 HTTP 路由，也不改动计数。契约转正合入后才交付实现 PR：
+正式路由契约由独立 P1.5 docs PR 在 `docs/api/api.md` 中将 `model-health-0` 转正为 `plugin-2.5 GET /model-health`，并更新计数与行为清单；设计阶段不登记为 HTTP 路由，也不改动计数。契约转正合入后再由实现 PR 交付实现：
 
 - 无输入参数；不解析查询参数，无 422 面。
 - 走现有 `makeQueryHandler` 骨架：Host 闸 → `queryAuth`（同源软闸、登录凭据、`binding_changed`、409 `not_connected` 等）→ 共享限流令牌 → 取数 → 200（响应自动带可选 `auth_generation`）。
@@ -54,14 +55,15 @@
 ### 4.2 “模型表现”块
 
 - 模型区 `<details class="ag-model-health">`，位于 `modelsList` 之后、额度区（`quotaTitle`）之前，默认折叠；原生元素，不写 JS 折叠逻辑。
-- summary 标题“模型表现（N）”（N 为条目数）；右侧刷新按钮调用 `refreshModelHealth()`：只发健康请求（不重拉目录），同时刷新块内行与下拉百分比，不改变展开状态（`stopPropagation`），在途禁用。
+- summary 标题“模型表现（N）”（N 为条目数）；右侧刷新按钮调用 `refreshModelHealth()`：只发健康请求（不重拉目录），同时刷新块内行与下拉百分比，不改变展开状态（同时调用 `preventDefault()` 与 `stopPropagation()`），在途禁用。
 - 块内纯文字行：模型名、成功率、样本数、首字 P50、速度 P50、最近观测（`MM-DD HH:MM`，UTC）；`success_rate` 为 null 显示“未知”，其余可空字段为 null 显示“—”；时间校验与服务端同口径（非空、≤64、`Date.parse` 可解析），展示用 UTC getters 格式化；无状态点；全部 `textContent`。
+- `success_rate` 为 null 时，`sample_count` 仍按网关原值展示（过期条目可能是历史快照计数），只作原值展示，不作为当前成功率或可用性证据。这是丢弃 `status`/`reason`/`observed_at` 后接受的折中。
 - 底部说明：“全站近 24 小时的观测，不代表下一次调用。”
 
 ### 4.3 取数、原地改字与代际
 
 - `refreshModels` 并行发模型与健康两个请求；首次加载且健康尚未返回时模型列表先按现有标注渲染（不带成功率段）；刷新时在途保留已加载成功率。模型成功与健康成功两条路径都调用同一健康块/选项标签渲染函数，并读取当前缓存状态（可见性不满足时只缓存不绘制）：`/models` 先到则健康到达后原地更新选项标签并画行；`/model-health` 先到则先缓存 `state.modelHealth`，待 `/models` 成功设置 `state.models` 后由 `renderModels` 按缓存绘制块与成功率段。健康到达后的原地更新不重建下拉、不改选中值、不关下拉（首次模型渲染除外）。
-- 原地更新遍历 `els.modelsSelect.children`，按 `value` 找 `<option>`，只改 `textContent`。PR #6（`feat/float-popover-main`）若已合入并把 `renderModels` 拆成 `renderModelsPanel()` + `syncPopoverModels()`，原地改字后补调 `syncPopoverModels()`。
+- 原地更新遍历 `els.modelsSelect.children`，按 `value` 找 `<option>`，只改 `textContent`。PR #6 已合入 main 并把 `renderModels` 拆成 `renderModelsPanel()` + `syncPopoverModels()`；原地改字后调用 `syncPopoverModels()`，同步悬浮窗标签与选中值。
 - 健康取数抽成 `refreshModelHealth()`，刷新按钮与 `refreshModels` 共用：自身在途去重；两道代际守卫分开处理——请求前记 `state.authGeneration`，响应回来若本地世代已变直接 return（清理已复位 pending），不回写状态/pending；本地世代未变但 `queryGenerationStale(result.json)` 为真（服务端返回另一 `auth_generation`）时，复位 pending、清空 `modelHealth`/`modelHealthError`、按现有标注（不带成功率段）重绘选项并清空/隐藏健康块、`void refreshStatus()`，与 `/models` 的 stale 分支一致。
 - `state` 增加 `modelHealth` / `modelHealthError` / `modelHealthPending`；`clearAuthorizedCaches` 与 `summaryGenerationChanged` 内联清理两处都清理并复位。登出或重绑清空已渲染行，`<details>` 打开也不留旧行。
 
@@ -80,4 +82,4 @@
 
 ## 6. 验证
 
-本 PR 只改文档；提交前按 `AGENTS.md` 运行 `node --test`、`npm run check`，不代表实现验收。后续实现 PR 不新增测试文件，`package.json` 测试清单不动，并完成服务端/UI 隔离测试与本地 mock 冒烟。真实网关验收须待 Gateway 运行时交付该端点，并在批准环境验证真实响应体大小及真实换绑下的代际保护；不以 mock 或匿名探测替代。
+本设计稿不承诺实现验收。后续实现 PR 不新增测试文件，`package.json` 测试清单不动，并完成服务端/UI 隔离测试与本地 mock 冒烟。真实网关验收须待 Gateway 运行时交付该端点，并在批准环境验证真实响应体大小及真实换绑下的代际保护；不以 mock 或匿名探测替代。
