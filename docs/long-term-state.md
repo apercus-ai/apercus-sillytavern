@@ -8,7 +8,7 @@
 
 为在场角色维护关系、约定、规则、人物弧光和一句话变化原因（带起因楼层）；只注入当前可见场景相关的角色状态。用户画像记录用户希望模型如何总结与互动的偏好，供摘要生成、状态/画像分析和助手请求使用。
 
-长期状态与摘要是两条独立维护系统：摘要不维护长期字段，长期状态也不读取摘要。
+长期状态与摘要是两条独立维护系统：摘要不维护长期字段，长期状态也不读取摘要。状态分析在压缩前触发，输入为当前可见的全部楼层；在场角色在用户发送消息时由纯脚本扫描并即时挂载，swipe / continue / regenerate 在生成开始前补扫。不按固定楼数轮询，不维护分析 cursor。
 
 ## 2. 状态数据模型（待拍板）
 
@@ -17,10 +17,8 @@
 ```text
 chat_metadata.apercus_state = {
   schema: 1,
-  epoch: number,              // 异步结果护栏；切聊/加载、角色改名、hash 失配回退时 +1
+  epoch: number,              // 异步结果护栏；切聊/加载、角色改名、分析输入来源失配时 +1
   blocks: { "<avatar>": StateBlock },
-  cursors: { "<avatar>": number },       // 下一条待分析消息下标，初始 0
-  scheduler: { replyCount, lastPeriodic, cursorHashes: { "<avatar>": Array<{hash:string, role:string, npc?:string}> } },
   recentDiffs: [ { at, npc, changes: [ { path, before, after } ] } ],
   previous: { "<avatar>": StateBlock } | null,
   history: [ { at, npc, kind, from, to } ],
@@ -28,13 +26,12 @@ chat_metadata.apercus_state = {
 }
 ```
 
-- 键是角色头像文件名；`CHARACTER_RENAMED` 触发时在内存会话中记录旧→新头像映射，并迁移当前聊天的 `blocks`、`cursors`、`scheduler.cursorHashes`、`previous`、`recentDiffs` 及历史记录中的角色键；`cursorHashes` 每项只改 `npc`，不重算 `hash(mes)`，再递增 `apercus_state.epoch`，在途分析结果按旧 epoch 丢弃。ST 随后可能连续重载当前聊天（更新过往聊天时尤甚），故事件内写盘可能被丢弃：每次 `CHAT_LOADED` / `CHAT_CHANGED` 先执行下一条打开聊天归一化，再仅在映射仍挂起时重放，最后才做 hash 核对；第一次重放后立即用当时当前聊天的保存能力非防抖持久化迁移后的 `chat_metadata.apercus_state`，持久化成功即从会话挂起映射中移除该旧→新关系，失败才保留给后续加载重试。这样覆盖第二次重载，又不会在旧头像名被别的角色复用后继续误迁。
-- `epoch` 在聊天切换/加载、角色改名与 hash 失配导致游标回退时递增，在途分析结果按旧 epoch 丢弃。单聊/群聊重生成、toolcall 占位清理与用户删除走同一 hash 核对规则，不按生成类型豁免（`continue` 不删楼）。
-- 每次 `CHAT_LOADED` / `CHAT_CHANGED` 都在 hash 核对前执行打开聊天归一化（不只限于其它已关闭的聊天）：按可见消息的 `original_avatar` 归一旧键（含 `scheduler.cursorHashes` 的 `npc`，只改键不改 hash）。单聊消息没有 `original_avatar`，若当前头像键不存在且旧键只剩唯一一个，按改名残留迁移该唯一键；有多个旧键或无法确定时提示用户迁移或丢弃（口径待拍板），不猜。页面重载丢失会话映射后也走这条恢复规则。
+- 键是角色头像文件名；`CHARACTER_RENAMED` 触发时在内存会话中记录旧→新头像映射，并迁移当前聊天的 `blocks`、`previous`、`recentDiffs` 及历史记录中的角色键，再递增 `apercus_state.epoch`，在途分析结果按旧 epoch 丢弃。ST 随后可能连续重载当前聊天（更新过往聊天时尤甚），故事件内写盘可能被丢弃：每次 `CHAT_LOADED` / `CHAT_CHANGED` 先执行下一条打开聊天归一化，再仅在映射仍挂起时重放，最后才做来源核对；第一次重放后立即用当时当前聊天的保存能力非防抖持久化迁移后的 `chat_metadata.apercus_state`，持久化成功即从会话挂起映射中移除该旧→新关系，失败才保留给后续加载重试。
+- `epoch` 在聊天切换/加载、角色改名与分析输入来源失配时递增，在途分析结果按旧 epoch 丢弃。单聊/群聊重生成、toolcall 占位清理与用户删除不维护分析进度；只影响本次分析输入的来源核对。
+- 每次 `CHAT_LOADED` / `CHAT_CHANGED` 都在来源核对前执行打开聊天归一化（不只限于其它已关闭的聊天）：按可见消息的 `original_avatar` 归一旧键。单聊消息没有 `original_avatar`，若当前头像键不存在且旧键只剩唯一一个，按改名残留迁移该唯一键；有多个旧键或无法确定时提示用户迁移或丢弃（口径待拍板），不猜。页面重载丢失会话映射后也走这条恢复规则。
 - `recentDiffs` 最多 3 条，只存手动「应用」时的状态字段改前/改后值。
 - `history` 最多 20 条，只记状态变化元数据：`kind` 是写入来源（`apply` / `assistant` / `analyze`），`from` / `to` 是写前 / 写后的 `rev`；纯「保存」不写这两类记录。
 - `previous` 只保留打开本次编辑时的一版快照，用于撤销与 diff。
-- `cursorHashes` 的体积随已分析前缀增长，不得按角色重复保存全量前缀。实现优先改为聊天级共享数组 `scheduler.floorHashes`（每楼 `{hash,role,npc}`，长度等于所有角色已分析前缀的最大 cursor），各角色用 `cursors[avatar]` 截取前 `cursor` 项；回退后先更新各角色 cursor，再把共享数组截到剩余最大 cursor，角色改名只迁移 `floorHashes[].npc`。若拍板保留逐角色数组，也必须满足同样的失配检测与回退语义，不得为省体积丢失对任意已分析楼层的删除检测能力。两种表示的 schema 在拍板时二选一。
 
 ### 2.2 核心字段
 
@@ -127,7 +124,7 @@ chat_metadata.apercus_state = {
 - `why` 是这次核心变化的一句话原因，不替代 `arc.stage`，也不记录第二份剧情摘要。
 - `whyFrom` 是引起这次核心变化的来源楼层，最多 2 个，与 `since` 同为 1 起序号；只用于面板按楼层反查摘要事件（减 1 得到 messageid），不参与注入过滤，分析请求也不读摘要。
 - `arc.stage` 是角色当前所处的阶段；`arc.moments` 是把角色推到这个阶段的关键时刻，按时间先后排列，每条一句话，写“发生了什么 → 改变了什么”。
-- 无核心变化时保留旧 block、旧 why 和旧 rev，只推进 cursor。
+- 无核心变化时保留旧 block、旧 why 和旧 rev，不写回。
 - `since` 与 `whyFrom` 使用 1 起消息序号，即 `messageid + 1`；摘要工具使用 0 起 messageid，不能混用。分析请求内一律 0 起：输入 baseline 的 `since` / `whyFrom` 先 −1，模型输出 0 起，插件写回时对所有 `since` / `whyFrom` 统一 +1；保留项不得把 1 起值原样带回。
 - `rev` 由插件写回时递增；分析模型输出 schema 为 §2.2 去掉 `rev` 与 `ext`，且 `since` / `whyFrom` 的 `minimum` 改为 0。校验按模型输出的 0 起坐标执行，+1 只在写回存储时发生。
 - 助手可按 schema 修改核心字段的值，增删 `commit` / `rule` 条目、`arc.moments` 与 `ext` 字段；不能增删核心字段本身。
@@ -138,21 +135,18 @@ chat_metadata.apercus_state = {
 {
   "type": "object",
   "additionalProperties": false,
-  "required": ["rev", "enabled", "everyNReplies", "maxCommit", "maxRule", "maxInjectChars", "analysisWindow", "presenceWindowTokens"],
+  "required": ["rev", "enabled", "maxCommit", "maxRule", "maxInjectChars"],
   "properties": {
     "rev": {"type": "integer", "minimum": 1, "readOnly": true},
     "enabled": {"type": "boolean", "default": true},
-    "everyNReplies": {"type": "integer", "minimum": 1, "default": 10},
     "maxCommit": {"type": "integer", "minimum": 0, "maximum": 12, "default": 12},
     "maxRule": {"type": "integer", "minimum": 0, "maximum": 6, "default": 6},
-    "maxInjectChars": {"type": "integer", "minimum": 256, "maximum": 20000, "default": 2000},
-    "analysisWindow": {"type": "integer", "minimum": 1, "maximum": 100, "default": 20},
-    "presenceWindowTokens": {"type": "integer", "minimum": 1024, "maximum": 262144, "default": 8192}
+    "maxInjectChars": {"type": "integer", "minimum": 256, "maximum": 20000, "default": 2000}
   }
 }
 ```
 
-`maxCommit` 不得超过核心 schema 的 12，`maxRule` 不得超过 6。`maxCommit` / `maxRule` 是写入硬上限：分析输出 schema 的 `maxItems` 取配置值，分析写回超过时按最早整条丢弃，助手 `state_patch` 超过则整次拒绝；注入也按该值。分析窗口默认取 20 条消息，每条最多 800 字。`presenceWindowTokens` 是在场窗口的 token 预算，默认 8192（取值待拍板）；旧配置缺失该字段时按默认值补齐。状态模块不读取摘要配置。
+`maxCommit` 不得超过核心 schema 的 12，`maxRule` 不得超过 6。`maxCommit` / `maxRule` 是写入硬上限：分析输出 schema 的 `maxItems` 取配置值，分析写回超过时按最早整条丢弃，助手 `state_patch` 超过则整次拒绝；注入也按该值。状态模块不读取摘要配置，也不使用定期楼数、分析窗口或在场 token 窗口配置。
 
 `rev` 初始为 1，由插件在每次写回配置时递增；设置面板与 `plugin_config` 共用这一条写入路径，`plugin_config` 写入必须带 `expected_rev`，`rev` 本身不可改。
 
@@ -160,13 +154,19 @@ chat_metadata.apercus_state = {
 
 ### 3.1 在场
 
-在场角色来自可见窗口中的非用户、非系统、未被 `symbols.ignore` 排除的消息：群聊使用消息的 `original_avatar`；单聊消息没有该字段时回退到当前角色头像。`CHARACTER_RENAMED` 后若消息仍带旧 `original_avatar`，按事件提供的 old→new 映射归一；映射只在当前会话保留，不持久化。无法归属角色的消息不参与状态注入。`symbols.ignore` 是 `Symbol.for('ignore')` 运行时标记，JSON 持久化会丢失，不得作为持久化可见性字段。
+在场角色由纯脚本关键词索引判定，不调用模型，不使用 token 窗口。索引来源为角色头像、显示名与 Vespera 在状态/画像结构中定义的别称字段；扫描当前聊天中全部可见楼层，命中任一名称或别称，或该角色是可见消息的发言者，即视为在场。群聊使用消息的 `original_avatar`；单聊消息没有该字段时回退到当前角色头像。`CHARACTER_RENAMED` 后若消息仍带旧 `original_avatar`，按事件提供的 old→new 映射归一；映射只在当前会话保留，不持久化。无法归属角色的消息不参与状态注入。`extra[Symbol.for('ignore')]` 是 `Symbol.for('ignore')` 运行时标记，JSON 持久化会丢失，不得作为持久化可见性字段。
 
-窗口起点不能直接取 `chat_metadata.lastInContextMessageId`：该值记录的是进入上下文的首条消息下标，但只在拼装请求时写入，未生成过或刚改动楼层时可能缺失或过期。改为从末尾按 `STATE_CONFIG_SCHEMA.presenceWindowTokens` 回溯累计 token 估算起点，口径待拍板。隐藏消息不发事件，因此在每次 filter 调用时现算，不缓存。
+关键词匹配必须按脚本规则做边界处理：拉丁字母按词边界，CJK 按连续子串；命中后去重，不做模糊拼写或模型推断。别称字段的具体结构由 Vespera 定，脚本只读该字段；字段未定前只用头像与显示名，不猜别名。
+
+在场刷新时机：用户消息发送时（`MESSAGE_SENT`）扫描并即时挂载，确保用户刚发的内容也进入判定；`swipe` / `continue` / `regenerate` 在 `GENERATION_STARTED` 后、请求拼装前补扫；`CHAT_LOADED` / `CHAT_CHANGED` 先清空等待下一次扫描。扫描只做字符串匹配，不调用模型、不发网络请求；聊天特别大时使用增量索引或按消息 hash 缓存，避免每次全量重扫。
+
+刷新结果是当前会话内存中的 `presentAvatars`，只用于本轮注入，不写入 `chat_metadata`。挂载前先清除旧的 `apercus_state_*` 注入，再仅为 `presentAvatars` 设置状态块；用户新消息提到新角色时在同一轮补挂。
+
+`quiet` / `impersonate` / dry run 不挂状态块；正常生成前若发现残留，先清除再按当前 `presentAvatars` 重建。
 
 ### 3.2 注入
 
-每个在场角色一条扩展注入，key 为 `apercus_state_<avatar>`，位置 `IN_CHAT`、role `system`、depth 4（取值待拍板），排在 recall 块之后；`filter` 返回该角色当前是否在场。角色离开场景时不注入，重新出现时自动恢复。`CHAT_CHANGED` / 重载会清空 ST 的 `extension_prompts`（`clearChat`），状态块与 recall 注入需在下一次请求拼装前重设。
+每个在场角色一条扩展注入，key 为 `apercus_state_<avatar>`，位置 `IN_CHAT`、role `system`、depth 4，排在 recall 块之后；注入只按刷新后的 `presentAvatars` 挂载或清除，不在 filter 内重新扫描。角色离开场景时清除对应注入，重新出现时自动恢复。`CHAT_CHANGED` / 重载会清空 ST 的 `extension_prompts`（`clearChat`），状态块与 recall 注入需在下一次请求拼装前重设。
 
 渲染顺序：
 
@@ -181,21 +181,20 @@ chat_metadata.apercus_state = {
 
 - `since` 只记录状态建立时的来源楼层，不用于注入过滤；避免删楼后旧坐标误过滤。在场角色的状态块按预算完整注入，面板仍显示全部来源。
 - 单角色块受 `maxInjectChars` 限制；超限时先省略 `ext`，仍超限再按 `arc.moments`、`commit`、`rule` 的顺序从最早整条删除；`why`、`rel` 与在场判定不省略，不注入半条约定或规则。
+- 状态块是背景长期状态，当前可见剧情优先；若两者冲突，以当前剧情为准，注入内容不得让模型忽略最新剧情。
 - 状态块内容必须对用户完全可见可改，不得注入未展示内容。
 
-## 4. 分析流程（待拍板）
+## 4. 分析流程
 
-- 每个角色独立维护 cursor 与 busy 状态。
-- 触发方式：定期、手动；摘要 pipeline 不等待状态分析，互不失败传播。
-- 输入：该角色当前 block（不含 `ext`），加从 cursor 起（含 cursor）最早的 `analysisWindow` 条消息，按 `chat[]` 原始楼层计算，包含被记忆隐藏的楼；用户与角色消息都算，每条最多 800 字，每条带 `messageid`。取得本次模型经网关目录契约提供的窗口数值后，状态分析请求总量（block、画像基线、消息窗口、系统提示与输出预留）不得超过该窗口；超出时按窗口收紧 `analysisWindow`；窗口来源未就绪时沿用配置，不伪造窗口，失败不推进 cursor。画像 `text` 作为独立偏好基线下发，不与剧情消息混合，不作为剧情事实。首次分析以空 baseline 为输入，base rev=0，模型必须输出完整核心字段（`why` 不得为空）；写回前若仍无 block 才创建 rev=1 的初始 block，若期间已有 block（用户手动创建）则丢弃本次结果、不推进 cursor。首窗无核心变化、模型无法给出完整核心字段时按 `invalid_output` 处理，不建 block、不推进 cursor。
+- 每个角色独立维护 block 与 busy 状态，不维护 cursor。
+- 触发方式：压缩触发时先快照当前可见的全部楼层并派发状态分析，再执行压缩；压缩不等待状态分析完成。也可手动触发。状态分析失败不阻塞压缩，但面板必须提示状态可能过期；两条流程互不写对方的数据。
+- 自动输入：该角色当前 block（不含 `ext`），加当前可见的全部楼层，按时间从旧到新排列。不额外裁剪，不读取摘要，也不维护“上次分析到哪”的进度。手动触发时同样分析当前可见的全部楼层。
+- 每条消息最多 800 字，并带 `messageid`。状态分析请求总量（block、画像基线、当前可见楼层、系统提示与输出预留）不得超过记忆模块公共设置 `requestTokenBudget`；超出时按不可用处理，不临时裁楼、不拆批。该值是用户在插件中配置的请求预算，不是模型真实窗口，也不要求 Gateway 或 ST 新增字段。`requestTokenBudget` 缺失或非法时按不可用处理。请求计数按 `memory-retrieval.md` §5.5 准入，计数不可用或请求失败时不派发、不写回。
+- 画像 `text` 作为独立偏好基线下发，不与剧情消息混合，不作为剧情事实。首次分析以空 baseline 为输入，base rev=0，模型必须输出完整核心字段（`why` 不得为空）；写回前若仍无 block 才创建 rev=1 的初始 block，若期间已有 block（用户手动创建）则丢弃本次结果。首窗无核心变化、模型无法给出完整核心字段时按 `invalid_output` 处理，不建 block。
 - 输出：核心字段覆盖式更新；`ext` 不被自动分析覆盖。`arc.moments` 由模型带着旧节点一起输出，超过 5 条时插件保留最近的 5 条。写回前把校验后的输出（`since` / `whyFrom` 还原为 1 起）与旧 block（去掉 `rev`）做结构化深比较；完全相等才按无变化处理，否则写回并 `rev` +1。
-- 成功后有核心变化写回新 block、递增 rev、生成 `why` 与 `whyFrom`；无变化也推进 cursor。`since` 记录建立时的楼层，不因后续删楼重写；`whyFrom` 在该角色因 hash 失配回退游标后清空为 `[]`（required 字段不得删除），避免指到别的事件或已改写内容；面板反查不到对应摘要事件时不显示起因。
-- cursor 是下一条待分析消息下标；推进时取最后一条已分析 messageid + 1（0 起）。
-- 分析开始时记录 base rev（首次分析为 0）、发起时的 `epoch` 与输入窗口每楼的 `messageid + hash/role/npc` 快照；写回前在锁内复核 rev、epoch 未变，且输入窗口每楼仍在原坐标匹配该快照，任一变化就丢弃本次结果、不覆盖、不推进 cursor。这同时覆盖删除、插入、swipe/continue 改写与用户编辑；「用户正在编辑」指面板存在未保存修改，编辑期间不自动写回。
-- 失败或用户正在编辑导致未写回时不推进 cursor，下次重试；编辑期间可保留结果待结束后重试，但不按成功推进。只有写回成功（含无变化）才推进 cursor。
-- `MESSAGE_DELETED` 不按生成类型分流，也不把事件负载当删除下标（ST 传的是删除后的 `chat.length`，中间删除时它不是删除点）。立即对每个在场角色核对 `scheduler.cursorHashes[avatar]` 与当前 `chat[]`：取第一个 hash/role/npc 失配的楼层 `j` 作为回退点；若前缀全部匹配但记录序列比当前聊天长，则 `j = chat.length`（尾楼删除）。仅当 `j < cursor` 时执行 `cursor = j`、清空该 block 的 `whyFrom`、截断该角色的 hash 序列到 `j`；任一角色实际回退时同一次事件只递增一次 `apercus_state.epoch`，在途分析结果按旧 epoch 丢弃。单聊/群聊重生成、toolcall 占位清理与用户删除都走此规则；删除发生在游标之后时不回退（`continue` 不删楼）。`apercus_memory.epoch` 只由记忆检索确认来源缺失时与回滚一并递增。
-- `scheduler` 记录回复数与上次定期触发位置；`cursorHashes[avatar]` 是按楼层顺序保存的、该角色已分析前缀每楼 `{hash:hash(mes), role, npc?}` 数组，长度等于 cursor，不存正文；`npc` 与 hash 分开，角色改名只迁 `npc`。`hash` 取删除全部 `<!--apercus-recall-->` 后的 `mes`，与摘要来源 hash 同口径；剥离召回标签不改变 hash，不触发游标回退。每次分析成功推进 cursor 时，把新分析楼层的 hash 追加到该数组。每次分析派单前、聊天加载/初始化后都重跑上条第一个失配点核对：匹配才继续；失配则回退到 `j`、清 `whyFrom`、截断 hash 数组并递增状态 epoch，从 `j` 重析。copy、`/sys at`、`/sendas at`、swipe/continue 改写或用户编辑都表现为对应楼层 hash 失配，统一处理，不按事件数量或长度差推算，也不把内容改写误判为插楼。重载不再用 `chatLength` 判删除，只按 hash 序列核对；非回复新增（impersonate、`/sys`、`/send`）仍不触发定期计数。
-- `replyCount` 在每次回复结束后 +1；`replyCount - lastPeriodic >= everyNReplies` 时，为所有在场角色各触发一次分析（无 block 的角色按首次分析走空 baseline）。`lastPeriodic` 只在所有触发角色都成功时更新，部分失败时保持旧值；下次触发只对 cursor 未到末尾或上次失败的角色发起，cursor 已到末尾且上次成功的角色跳过，不重复请求。失败不推进 cursor。
+- 成功后有核心变化写回新 block、递增 rev、生成 `why` 与 `whyFrom`；无变化不写 block、不递增 rev。`since` 记录建立时的楼层，不因后续删楼重写；分析输入来源失配导致结果丢弃时，不改写旧 block 的 `whyFrom`。
+- 分析开始时记录 base rev（首次分析为 0）、发起时的 `epoch` 与本次输入楼层的 `messageid + hash/role/npc` 快照；快照只保存在本次请求的内存中，不持久化。写回前在锁内复核 rev、epoch 未变，且输入楼层每楼仍在原坐标匹配该快照，任一变化就丢弃本次结果、不覆盖。这同时覆盖删除、插入、swipe/continue 改写与用户编辑；「用户正在编辑」指面板存在未保存修改，编辑期间不自动写回。
+- 失败或用户正在编辑导致未写回时只回报，不阻塞压缩，也不存在 cursor 需要推进。失败不自动补跑旧输入，下一次压缩前重新分析当前可见全部楼层；用户需要时手动重试。
 
 ## 5. 校验与手动编辑
 
@@ -314,7 +313,7 @@ extension_settings.apercus_state_profile = {
 
 ## 8. 失败与边界
 
-- 状态分析失败不推进 cursor；自动更新不得覆盖用户正在编辑的内容。
+- 状态分析失败不写回、不阻塞压缩；自动更新不得覆盖用户正在编辑的内容。
 - 画像分析失败不影响状态主流程；深度失败保持 shallowCount=3。
 - 状态块每轮按在场过滤注入，内容对用户可见可改。
 - 助手不读凭据、不写浏览器 storage、不触碰非本插件数据；所有写入可见、可撤销。
@@ -322,7 +321,7 @@ extension_settings.apercus_state_profile = {
 
 ## 9. 参考对照：LittleWhiteBox（待拍板）
 
-§2 里的弧光和起因楼层参考了本机 ST 的 LittleWhiteBox 3.1.6 大总结与角色记忆文件（`modules/story-summary`）。长期状态保持精简，只记关系、约定、规则、弧光和变化原因；字段名、上限和取舍都由同伴拍板。
+§2 里的弧光和起因楼层参考了 LittleWhiteBox 仓库 HEAD `3.4.2`（2026-12-14 核对；本机安装版本未核对）的大总结与角色记忆文件（`modules/story-summary`）。长期状态保持精简，只记关系、约定、规则、弧光和变化原因；字段名、上限和取舍都由同伴拍板。
 
 | 方向 | LittleWhiteBox 的做法 | 本文对应 |
 |---|---|---|

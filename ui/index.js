@@ -40,6 +40,7 @@ import { getContext } from '../../../extensions.js';
 // SETTINGS_UPDATED 事件确认保存成功，再请求服务端写 Custom key。
 import { saveSettings as nativeSaveSettings } from '../../../../script.js';
 import * as L from './logic.mjs';
+import * as MP from './memory/panel-logic.mjs';
 
 const ROUTE = '/api/plugins/apercus-gateway';
 const STATUS_KEYS = L.STATUS_PROTOCOLS;
@@ -158,6 +159,7 @@ const antitrunc = {
 
 let ctx = null;
 let els = null;
+let memEls = null;
 let infoDialog = null;
 let infoOpener = null;
 let evaluateSeq = 0;
@@ -543,6 +545,130 @@ function buildAntitruncSection() {
     };
 }
 
+function buildMemoryPanel() {
+    const section = h('section', 'ag-panel ag-memory');
+    section.id = 'apercus_memory_panel';
+    section.setAttribute('aria-labelledby', 'apercus_memory_title');
+
+    const header = h('div', 'ag-header');
+    const heading = h('h4', 'ag-title');
+    heading.id = 'apercus_memory_title';
+    heading.textContent = '记忆';
+    header.append(heading, h('span', 'ag-stamp', 'APERCUS'));
+
+    const statusLine = h('p', 'ag-status');
+    statusLine.setAttribute('role', 'status');
+    statusLine.setAttribute('aria-live', 'polite');
+    statusLine.textContent = '正在读取记忆状态…';
+
+    const recallLine = h('p', 'ag-note');
+    const compressionLine = h('p', 'ag-note');
+
+    const entriesTitle = h('h5', 'ag-section-title', '摘要事件');
+    const entriesNote = h('p', 'ag-note');
+    const entriesList = h('div', 'ag-list');
+
+    const configTitle = h('h5', 'ag-section-title', '摘要设置');
+    const configNote = h('p', 'ag-note', '配置存储尚未接通：设置暂不可修改。');
+    const form = h('div', 'ag-form');
+    const draft = MP.defaultConfigDraft();
+    const inputs = {};
+    for (const field of MP.CONFIG_FIELDS) {
+        const row = h('label', 'ag-field');
+        row.append(h('span', 'ag-field-label', field.label));
+        let input;
+        if (field.kind === 'boolean') {
+            input = document.createElement('input');
+            input.type = 'checkbox';
+            input.checked = draft[field.key] === true;
+        } else if (field.kind === 'text') {
+            input = document.createElement('textarea');
+            input.rows = 4;
+            input.value = draft[field.key];
+        } else {
+            input = document.createElement('input');
+            input.type = 'text';
+            input.inputMode = 'decimal';
+            input.value = draft[field.key];
+        }
+        input.disabled = true;
+        input.id = `apercus_memory_${field.key}`;
+        inputs[field.key] = input;
+        row.append(input);
+        form.append(row);
+    }
+
+    const assistantRow = h('div', 'ag-actions');
+    const assistantButton = h('button', 'menu_button ag-btn', '记忆助手');
+    assistantButton.type = 'button';
+    assistantButton.disabled = true;
+    const assistantNote = h('span', 'ag-note', '助手写协议接通前不可用。');
+    assistantRow.append(assistantButton, assistantNote);
+
+    const boundary = h('p', 'ag-boundary');
+    boundary.textContent = '只读展示当前聊天中的记忆数据；不写 SillyTavern 设置或 secret。';
+
+    section.append(header, statusLine, recallLine, compressionLine,
+        entriesTitle, entriesNote, entriesList,
+        configTitle, configNote, form,
+        assistantRow, boundary);
+
+    memEls = {
+        section,
+        statusLine,
+        recallLine,
+        compressionLine,
+        entriesNote,
+        entriesList,
+        inputs,
+        assistantButton,
+        assistantNote,
+    };
+    return section;
+}
+
+function readMemory() {
+    // Read the live context: a chat switch can replace chat_metadata.
+    const context = typeof getContext === 'function' ? getContext() : ctx;
+    const metadata = context && context.chatMetadata;
+    const memory = metadata && typeof metadata === 'object' ? metadata.apercus_memory : null;
+    return memory && typeof memory === 'object' ? memory : null;
+}
+
+function refreshMemory() {
+    if (!memEls) return;
+    const memory = readMemory();
+
+    const recall = MP.recallView(memory ? memory.recall : null);
+    memEls.recallLine.textContent = `召回：${recall.label}${recall.detail ? ` · ${recall.detail}` : ''}`;
+
+    const compression = MP.compressionView({
+        failures: memory ? memory.failures : null,
+        remainingUnits: 0,
+        lastCompression: memory ? memory.lastCompression : null,
+    });
+    memEls.compressionLine.textContent = compression.text;
+
+    const view = MP.entriesView(memory);
+    clear(memEls.entriesList);
+    for (const row of view.rows) {
+        const item = h('div', `ag-mem-item${row.status === 'ok' ? '' : ' ag-mem-off'}`);
+        const top = h('div', 'ag-mem-top');
+        top.append(h('span', 'ag-mem-name', row.summary || row.id));
+        top.append(h('span', `ag-mem-badge${row.status === 'ok' ? '' : ' ag-mem-badge-dim'}`, row.statusLabel));
+        item.append(top);
+        item.append(h('span', 'ag-mem-reason', `${row.sourceCount} 个来源 · rev ${row.rev ?? '?'}`));
+        memEls.entriesList.append(item);
+    }
+    memEls.entriesNote.textContent = view.total === 0
+        ? '当前聊天没有摘要事件。'
+        : `共 ${view.total} 条${view.invalid > 0 ? ` · 忽略 ${view.invalid} 条无效数据` : ''}`;
+
+    memEls.statusLine.textContent = memory
+        ? '记忆数据来自当前聊天（只读）。写操作与配置保存在接通前不可用。'
+        : '记忆功能尚未接通：当前聊天没有记忆数据。';
+}
+
 function buildQuickButton() {
     const button = h('button', 'menu_button ag-quick');
     button.type = 'button';
@@ -560,8 +686,17 @@ function attach() {
         || document.getElementById('extensions_settings2')
         || document.body;
     const built = buildPanel();
+    built.root.append(buildMemoryPanel());
     settings.append(built.root);
     els = built;
+
+    const events = (ctx && ctx.eventTypes) || {};
+    if (ctx && ctx.eventSource && typeof ctx.eventSource.on === 'function') {
+        for (const name of ['CHAT_CHANGED', 'CHAT_LOADED', 'MESSAGE_SENT', 'MESSAGE_RECEIVED', 'GENERATION_ENDED']) {
+            if (events[name]) ctx.eventSource.on(events[name], refreshMemory);
+        }
+    }
+    refreshMemory();
 
     const leftSendForm = document.getElementById('leftSendForm');
     const quick = buildQuickButton();
