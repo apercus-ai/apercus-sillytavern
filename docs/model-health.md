@@ -63,7 +63,7 @@
 ### 4.3 取数、原地改字与代际
 
 - `refreshModels` 并行发模型与健康两个请求；首次加载且健康尚未返回时模型列表先按现有标注渲染（不带成功率段）；刷新时在途保留已加载成功率。模型成功与健康成功两条路径都调用同一健康块/选项标签渲染函数，并读取当前缓存状态（可见性不满足时只缓存不绘制）：`/models` 先到则健康到达后原地更新选项标签并画行；`/model-health` 先到则先缓存 `state.modelHealth`，待 `/models` 成功设置 `state.models` 后由 `renderModels` 按缓存绘制块与成功率段。健康到达后的原地更新不重建下拉、不改选中值、不关下拉（首次模型渲染除外）。
-- 原地更新遍历 `els.modelsSelect.children`，按 `value` 找 `<option>`，只改 `textContent`。PR #6 已合入 main 并把 `renderModels` 拆成 `renderModelsPanel()` + `syncPopoverModels()`；原地改字后调用 `syncPopoverModels()`，同步悬浮窗标签与选中值。
+- 原地更新遍历 `els.modelsSelect.children`，按 `value` 找 `<option>`，只改 `textContent`。PR #6 已合入 main 并把 `renderModels` 拆成 `renderModelsPanel()` + `syncPopoverModels()`；`syncPopoverModels()` 现在按含 `textContent` 的选项签名变化会 `clear()` 重建悬浮窗下拉，P3 需让它在两处选项的 `value`/`disabled` 序列一致、仅标签文字变化时逐项原地改 `textContent`（其余情况保留现有重建逻辑），再同步选中值。健康原地改字后调用它，保证悬浮窗标签同步、选中值不变，且不重建/不关闭已打开的悬浮窗下拉。
 - 健康取数抽成 `refreshModelHealth()`，刷新按钮与 `refreshModels` 共用：自身在途去重；两道代际守卫分开处理——请求前记 `state.authGeneration`，响应回来若本地世代已变直接 return（清理已复位 pending），不回写状态/pending；本地世代未变但 `queryGenerationStale(result.json)` 为真（服务端返回另一 `auth_generation`）时，复位 pending、清空 `modelHealth`/`modelHealthError`、按现有标注（不带成功率段）重绘选项并清空/隐藏健康块、`void refreshStatus()`，与 `/models` 的 stale 分支一致。
 - `state` 增加 `modelHealth` / `modelHealthError` / `modelHealthPending`；`clearAuthorizedCaches` 与 `summaryGenerationChanged` 内联清理两处都清理并复位。登出或重绑清空已渲染行，`<details>` 打开也不留旧行。
 

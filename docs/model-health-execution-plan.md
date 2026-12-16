@@ -21,7 +21,7 @@
 
 - Gateway 契约 v1.94 / openapi 0.11.158 已合入 `apercus-ai/apercusgateway` main（PR #752，APE-146）：`GET /api/plugin/me/model-health` 与门户、个人健康入口同源、同快照、同形状，零查询参数，无 404（契约语义）。
 - **运行时状态（2026-12-16 核对）：** Gateway main 的 `internal/server/contract_test.go` 仍把该新端点列入 APE-146 的 `contractDebt`，注明实现批挂载后摘牌；合同合入不等于运行时已交付。同日匿名只读探测该路径返回 404 `not_found`，既有 `/api/plugin/me/models` 返回预期 401 `unauthorized`。网关交付债由 Gateway 仓库实现批处理，插件 P1.5 不替网关摘牌；真实验收须待实现挂载并在批准环境进行。
-- PR #6 已合入 main（`8e9cd6b`）：`renderModels()` 调用 `renderModelsPanel()` 后调用 `syncPopoverModels()`。P3 必须基于该版本实现：健康原地改字后调用 `syncPopoverModels()`，并验证悬浮窗标签同步且选中值不被重建改变。
+- PR #6 已合入 main（`8e9cd6b`）：`renderModels()` 调用 `renderModelsPanel()` 后调用 `syncPopoverModels()`。P3 必须基于该版本实现：健康原地改字后调用 `syncPopoverModels()`，并验证悬浮窗标签同步、选中值不变且下拉选项未被重建。现有 `syncPopoverModels()` 的签名包含 `textContent`，标签变化会触发 `clear()` + 重建（可能关闭已打开的下拉），P3 需补 `value`/`disabled` 一致时仅原地更新 `textContent` 的路径。
 
 ## 1. P1.5 契约转正（独立 docs PR，实现前合入；不改变 P1 已定的字段/错误集）
 
@@ -60,7 +60,7 @@
    - 成功率格式化用字符串解析（避免浮点）：`0.98`→98%、`0.90`→90%、`1.00`→100%、`0.00`→0%，null→“未知”；两位小数保证百分比恒为整数。
 2. `ui/index.js`
    - 选项标签抽公共函数：括号内按“当前模型 / 未适配协议面 / 成功率”三段以 ` · ` 连接；保留现有当前模型/未适配协议面标注，成功率段取 `state.modelHealth` 且仅在健康数据成功加载后出现（条目缺失按 null 处理显示“未知”；健康失败只去掉成功率段）。任何 `renderModels` 调用（含 status 周期刷新）都复用同一标签函数。
-   - 健康到达后原地更新：遍历 `els.modelsSelect.children`（集成测试桩无 `options` collection，现有代码同用 children），按 `value` 找条目，只改 `textContent`，不动选中值、不重建、不关下拉。模型成功与健康成功都调用同一健康块/标签渲染函数并读取缓存状态；首次并行加载若健康先到、`state.models` 尚未加载，只缓存 `state.modelHealth`，待 `/models` 成功设置 `state.models` 后由 `renderModels` 按缓存补画块与成功率段。PR #6 已合入 main（`8e9cd6b`），原地改字后调用其 `syncPopoverModels()`，同步悬浮窗标签并保持选中值。
+   - 健康到达后原地更新：遍历 `els.modelsSelect.children`（集成测试桩无 `options` collection，现有代码同用 children），按 `value` 找条目，只改 `textContent`，不动选中值、不重建、不关下拉。模型成功与健康成功都调用同一健康块/标签渲染函数并读取缓存状态；首次并行加载若健康先到、`state.models` 尚未加载，只缓存 `state.modelHealth`，待 `/models` 成功设置 `state.models` 后由 `renderModels` 按缓存补画块与成功率段。PR #6 已合入 main（`8e9cd6b`），原地改字后调用其 `syncPopoverModels()` 同步悬浮窗标签与选中值；同时调整 `syncPopoverModels()`：两处选项 `value`/`disabled` 序列一致、仅 `textContent` 变化时逐项原地更新 `textContent`，不 `clear()`/重建（其余情况保留重建），确保已打开的悬浮窗下拉不被关闭。
    - 模型区加 `<details class="ag-model-health">`（`modelsList` 之后、额度区 `quotaTitle` 之前），默认折叠；summary 标题“模型表现（N）”（N 为条目数）；右侧刷新按钮调用 `refreshModelHealth()`：只发健康请求（不重拉目录），只刷新块内行与下拉百分比；在途禁用；事件处理同时调用 `preventDefault()` 与 `stopPropagation()` 防折叠。块内行与底部说明见设计稿 §4.2；`success_rate` 为 null 时样本数仍展示网关原值但不作当前证据；全部用 `textContent`。
    - 健康取数抽成 `refreshModelHealth()`（刷新按钮与 `refreshModels` 共用）：自身在途去重；两道代际守卫分开处理——请求前记 `state.authGeneration`，响应回来若本地世代已变直接 `return`（清理已复位 pending），不回写状态/pending；本地世代未变但 `queryGenerationStale(result.json)` 为真时，复位 pending、清空 `modelHealth`/`modelHealthError`、按现有标注（不带成功率段）重绘选项并清空/隐藏健康块、`void refreshStatus()`（照 `/models` 的 stale 分支）。`refreshModels` 在已授权通过早检查后并行发模型与健康两个请求。
    - `state` 字面量加 `modelHealth` / `modelHealthError` / `modelHealthPending`；`clearAuthorizedCaches` 和 `summaryGenerationChanged` 内联清理**两处都**加三字段清理与复位；旧世代响应在守卫处提前 `return`，不回写 pending。
@@ -69,7 +69,7 @@
 3. `ui/style.css`：块内纯文字行样式（无状态点）。
 4. 测试
    - `test/ui.logic.b3.test.js`：`modelHealthView` 用例（合法、null、条目缺失、坏形状、条数上限、百分比格式化、时间格式化与无效值；`ttft_ms_p50` 非整数/超安全整数拒绝，`tps_p50` 小数合法）。
-   - `test/ui.index.integration.test.js`：fetch 分发器加 `/model-health` 分支；**默认 fixture 必须应答**（否则所有走 `refreshModels` 的用例会 unexpected fetch）；更新既有选项文字断言；新用例：展开/刷新按钮（只发健康请求，`modelsCalls` 不增，`preventDefault`/`stopPropagation` 均调用且 `<details>.open` 在展开与折叠两种状态下点击均不变）/原地改字/健康先到缓存/失败（清成功率段但保留现有标注）/登出清空/同用户名重绑/status→invalid/**旧世代健康响应迟到**（清空健康缓存并触发 `refreshStatus`）；PR #6 已合入，验证原地改字后悬浮窗标签同步且选中值保持。
+   - `test/ui.index.integration.test.js`：fetch 分发器加 `/model-health` 分支；**默认 fixture 必须应答**（否则所有走 `refreshModels` 的用例会 unexpected fetch）；更新既有选项文字断言；新用例：展开/刷新按钮（只发健康请求，`modelsCalls` 不增，`preventDefault`/`stopPropagation` 均调用且 `<details>.open` 在展开与折叠两种状态下点击均不变）/原地改字/健康先到缓存/失败（清成功率段但保留现有标注）/登出清空/同用户名重绑/status→invalid/**旧世代健康响应迟到**（清空健康缓存并触发 `refreshStatus`）；PR #6 已合入，验证原地改字后悬浮窗标签同步、选中值保持且悬浮窗选项节点未被重建（`syncPopoverModels()` 原地改字路径）。
    - 测试桩：`resetAll` 加 `modelHealth`/错误/pending；`loadUiModule` 显式导出表登记新函数；`click()` 桩传含 `preventDefault` / `stopPropagation` 的事件对象（生产代码不加测试守卫）。
    - 不新增测试文件，`package.json` 测试清单不动。
 
