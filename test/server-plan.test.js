@@ -4,7 +4,7 @@
 // 固定上游目标与不重试语义。helper 与 server-core.test.js 同款（假 req/res、
 // makeFetch 录制型假 fetch），保持两文件独立、无共享运行时。
 
-const test = require('node:test');
+const { test, mock } = require('node:test');
 const assert = require('node:assert/strict');
 
 const { createCore } = require('../server/core.js');
@@ -312,6 +312,31 @@ test('plan: network errors are sent exactly once', async () => {
     assert.equal(fetchImpl.calls.length, 1);
 });
 
+test('plan: a hanging upstream is never aborted by a plugin timer and fetch gets no signal', async (t) => {
+    mock.timers.enable({ apis: ['setTimeout', 'setInterval'] });
+    t.after(() => mock.timers.reset());
+    let fetchInit = null;
+    const fetchImpl = (url, options) => {
+        fetchInit = options;
+        return new Promise(() => {});
+    };
+    const core = buildCore({ fetchImpl });
+    let settled = null;
+    const pending = call(core.handlers.plan, planReq()).then((value) => { settled = value; });
+    for (let index = 0; index < 5; index += 1) await new Promise((resolve) => setImmediate(resolve));
+    assert.notEqual(fetchInit, null);
+
+    for (const ms of [30000, 65000, 300000]) {
+        mock.timers.tick(ms);
+        await new Promise((resolve) => setImmediate(resolve));
+        assert.equal(settled, null, `settled after ${ms}ms`);
+    }
+    // 没有 signal（也就没有可被计时器 abort 的东西）。
+    assert.equal(fetchInit.signal, undefined);
+    assert.equal(Object.hasOwn(fetchInit, 'signal'), false);
+    void pending;
+});
+
 test('plan: runtime timeout errors map to 502 upstream_unavailable without a retry', async () => {
     for (const name of ['TimeoutError', 'AbortError']) {
         const fetchImpl = makeFetch(async () => {
@@ -515,10 +540,10 @@ test('plan: parsed object and string body over PLAN_MAX_BYTES are 422 before ups
     assert.equal(fetchImpl.calls.length, 0);
 });
 
-test('plan: 16000-char CJK summary fits inside the 64KiB body budget (S7)', async () => {
+test('plan: 16000-char CJK prompt fits inside the 64KiB body budget (S7)', async () => {
     const fetchImpl = makeFetch(() => ({ status: 200, body: streamOf(completionBody('X')) }));
     const core = buildCore({ fetchImpl });
-    const summary = '节'.repeat(16000); // 48KB UTF-8，加固定提示词仍 < 64KiB。
+    const summary = '节'.repeat(16000); // 48KB UTF-8，加提示词外壳仍 < 64KiB。
     const fits = await call(core.handlers.plan, planReq({
         body: { model: MODEL, prompt: summary },
     }));

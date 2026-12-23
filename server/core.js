@@ -1,8 +1,8 @@
 'use strict';
 
 // Apercus Gateway 的 ST 服务端插件核心：与 Express/SillyTavern 无关的纯处理层。
-// 路由只在 index.js 中接线到 ST；本文件只依赖 Node 原生能力（fetch/AbortController/
-// Buffer），所有外部依赖（绑定读取器、fetch、超时、体积上限）由 createCore 注入，
+// 路由只在 index.js 中接线到 ST；本文件只依赖 Node 原生能力（fetch/Buffer），
+// 所有外部依赖（绑定读取器、fetch、超时、体积上限）由 createCore 注入，
 // 测试可直接以假实现驱动，不接触真实 ST 或网关。
 //
 // 固定目标（已按网关仓库 docs 核实）：
@@ -36,10 +36,9 @@ const PLAN_TEMPERATURE = 0.2;
 const PLAN_MAX_TOKENS = 4096;
 const PLAN_MODEL_MAX = 512;
 const PLAN_PROMPT_MAX = 32768;
-// /plan 请求体专用上限（64KiB）。规格的 16KiB 体限与“调用一摘要 ≤16000
-// 字符”自相矛盾：CJK 摘要按 UTF-8 约 3 字节/字符，仅摘要就接近 48KiB，
-// 再加两段固定提示词与 JSON 外壳超过 16KiB。取 64KiB 容纳合法最大摘要；
-// 上游响应体仍走 maxBytes（默认 512KiB）。
+// /plan 请求体专用上限（64KiB）：插件提示词上限 32768 字符、JSON 转义后
+// ≤60KiB，另加 model（≤512）与请求体 JSON 外壳仍留余量；上游响应体仍走
+// maxBytes（默认 512KiB）。
 const PLAN_MAX_BYTES = 64 * 1024;
 const APPLY_MODEL_BODY_MAX = 16 * 1024;
 
@@ -2984,7 +2983,7 @@ function createCore(deps) {
             // 身份先于请求体：未连接时 /plan 恒 409，不解析/不回显请求体。
             const binding = await resolveBindingRecordFor(directories);
             const planEpoch = epochFor(directories.root);
-            // S7：/plan 请求体专用上限 64KiB（容纳 16000 字符 CJK 摘要）。
+            // /plan 请求体专用上限 64KiB（提示词 ≤32768 字符且转义后 ≤60KiB）。
             const rawBody = await readPlanBody(req, PLAN_MAX_BYTES);
             const { model, prompt } = validatePlanBody(rawBody);
             const payload = {

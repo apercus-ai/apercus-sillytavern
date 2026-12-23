@@ -847,9 +847,10 @@ export function joinMessageText(messages, textField) {
 // 结构层指纹、三道闸注入、守卫与面板状态。硬防截断在网关；本模块不提供任何
 // 回退/默认名单，预设变化也不调模型。
 //
-// 缓存形如 extensionSettings.apercusGateway.sectionsCache[结构层指纹] =
-// { sections, layers, presetName, lastUsedAt }。只存节名单与分层（明文、
-// 非敏感），登录凭据与 key 绝不进 extensionSettings。
+// 缓存形如 extensionSettings.apercusGateway.sectionsCache[存放键] =
+// { sections, layers, presetName, lastUsedAt }。存放键通常是结构层指纹；同一
+// 指纹被多个预设共用时改用 `${结构层指纹}\u0000${预设名}`，预设之间互不覆盖。
+// 只存节名单与分层（明文、非敏感），登录凭据与 key 绝不进 extensionSettings。
 
 // 2026-12-19 修订：一次 /plan 同时出节名单与分层。设置段 ≤8000 字符，整段
 // 提示词 ≤32768 字符且 JSON 转义后 ≤60KiB（/plan 体上限 64KiB，留转义余量）。
@@ -1131,9 +1132,15 @@ function assemblePlanPrompt(settings, entriesBody) {
  */
 export function buildPlanPrompt(presetJson, entries) {
     const rawSettings = serializePresetSettings(presetJson);
-    const settings = rawSettings.length > ANTITRUNC_SETTINGS_INPUT_MAX_CHARS
-        ? rawSettings.slice(0, ANTITRUNC_SETTINGS_INPUT_MAX_CHARS) + ANTITRUNC_TRUNCATED_MARK
-        : rawSettings;
+    let settings = rawSettings;
+    if (rawSettings.length > ANTITRUNC_SETTINGS_INPUT_MAX_CHARS) {
+        // UTF-16 硬切不能切在代理对中间：切点是高代理项时回退一位，避免把孤立
+        // 代理项发给上游。
+        let cut = ANTITRUNC_SETTINGS_INPUT_MAX_CHARS;
+        const last = rawSettings.charCodeAt(cut - 1);
+        if (last >= 0xd800 && last <= 0xdbff) cut -= 1;
+        settings = rawSettings.slice(0, cut) + ANTITRUNC_TRUNCATED_MARK;
+    }
     const fixedChars = assemblePlanPrompt(settings, '').length;
     const charBudget = Math.max(0, ANTITRUNC_PLAN_PROMPT_MAX_CHARS - fixedChars);
     const fits = (budget) => escapedUtf8Bytes(
@@ -1141,15 +1148,10 @@ export function buildPlanPrompt(presetJson, entries) {
     ) <= ANTITRUNC_PLAN_PROMPT_MAX_ESCAPED_BYTES;
     let low = 0;
     let high = charBudget;
-    if (!fits(0)) {
-        low = 0;
-        high = 0;
-    } else {
-        while (low < high) {
-            const mid = Math.ceil((low + high) / 2);
-            if (fits(mid)) low = mid;
-            else high = mid - 1;
-        }
+    while (low < high) {
+        const mid = Math.ceil((low + high) / 2);
+        if (fits(mid)) low = mid;
+        else high = mid - 1;
     }
     const listed = buildEntryList(entries, low);
     return {
@@ -1200,21 +1202,11 @@ export function isValidSectionList(value) {
 }
 
 /**
- * 校验模型输出的节名单：剥围栏 → JSON.parse → sections 数组 → 逐项 string、
- * trim、去空 → 契约校验（有效项 ≥2、≤16、无重名、单项 ≤64 字节）。任何失败
- * 都返回 ok:false；无回退名单、无默认名单。
- * @param {unknown} text
+ * 已解析 JSON 值的 sections 校验：sections 数组 → 逐项 string、trim、去空 →
+ * 契约校验（有效项 ≥2、≤16、无重名、单项 ≤64 字节）。
+ * @param {unknown} parsed
  */
-export function parseSections(text) {
-    if (typeof text !== 'string') return { ok: false, reason: 'sections_not_text', sections: [] };
-    const stripped = stripCodeFence(text);
-    if (stripped.length === 0) return { ok: false, reason: 'sections_empty', sections: [] };
-    let parsed;
-    try {
-        parsed = JSON.parse(stripped);
-    } catch {
-        return { ok: false, reason: 'sections_json_invalid', sections: [] };
-    }
+function validateParsedSections(parsed) {
     if (!isPlainObject(parsed) || !Array.isArray(parsed.sections)) {
         return { ok: false, reason: 'sections_shape_invalid', sections: [] };
     }
@@ -1242,6 +1234,25 @@ export function parseSections(text) {
         return { ok: false, reason: 'sections_too_many', sections: [] };
     }
     return { ok: true, reason: null, sections };
+}
+
+/**
+ * 校验模型输出的节名单：剥围栏 → JSON.parse → sections 数组 → 逐项 string、
+ * trim、去空 → 契约校验（有效项 ≥2、≤16、无重名、单项 ≤64 字节）。任何失败
+ * 都返回 ok:false；无回退名单、无默认名单。
+ * @param {unknown} text
+ */
+export function parseSections(text) {
+    if (typeof text !== 'string') return { ok: false, reason: 'sections_not_text', sections: [] };
+    const stripped = stripCodeFence(text);
+    if (stripped.length === 0) return { ok: false, reason: 'sections_empty', sections: [] };
+    let parsed;
+    try {
+        parsed = JSON.parse(stripped);
+    } catch {
+        return { ok: false, reason: 'sections_json_invalid', sections: [] };
+    }
+    return validateParsedSections(parsed);
 }
 
 /**
@@ -1281,16 +1292,23 @@ function normalizeLayers(raw, entries, truncatedIndexes) {
  * @param {{truncatedIndexes?: number[]}} [options]
  */
 export function parsePlan(text, entries, options) {
-    const sections = parseSections(text);
-    if (!sections.ok) {
-        return { ok: false, reason: sections.reason, sections: [], layers: {} };
+    if (typeof text !== 'string') {
+        return { ok: false, reason: 'sections_not_text', sections: [], layers: {} };
     }
-    // parseSections 已确认剥围栏后是可解析的 JSON 对象；这里再取一次 layers。
+    const stripped = stripCodeFence(text);
+    if (stripped.length === 0) {
+        return { ok: false, reason: 'sections_empty', sections: [], layers: {} };
+    }
+    // 只解析一次：sections 复用同一份已解析值的契约校验，layers 从它取。
     let parsed;
     try {
-        parsed = JSON.parse(stripCodeFence(text));
+        parsed = JSON.parse(stripped);
     } catch {
-        return { ok: false, reason: 'plan_json_invalid', sections: [], layers: {} };
+        return { ok: false, reason: 'sections_json_invalid', sections: [], layers: {} };
+    }
+    const sections = validateParsedSections(parsed);
+    if (!sections.ok) {
+        return { ok: false, reason: sections.reason, sections: [], layers: {} };
     }
     if (!isPlainObject(parsed) || !isPlainObject(parsed.layers)) {
         return { ok: false, reason: 'layers_shape_invalid', sections: [], layers: {} };
@@ -1306,11 +1324,11 @@ export function parsePlan(text, entries, options) {
     };
 }
 
-// ---- 指纹（F1 分层方案）----
+// ---- 指纹（结构层）----
 
 function entryDigestPart(entry) {
     // identifier 是 ST prompt_order 的稳定键；数组顺序即执行顺序。两者一起入
-    // 指纹：仅拖动 prompt_order 顺序（名称/内容不变）也必须使两类指纹变化。
+    // 指纹：仅拖动 prompt_order 顺序（名称/内容不变）也必须使结构层指纹变化。
     // 名称/长度前缀防止 (name='a', content='bc') 与 (name='ab', content='c') 撞哈希。
     const identifier = typeof entry.identifier === 'string' ? entry.identifier : '';
     return `${identifier.length}:${identifier}|${entry.name.length}:${entry.name}${entry.content.length}:${entry.content}`;
@@ -1328,10 +1346,10 @@ async function sha256Hex(text) {
 }
 
 /**
- * 结构层指纹：哈希（启用中 ∩ structural）条目的名称＋内容。用于决定是否提醒
- * 重新生成缓存是否仍对应当前预设。层按条目编号查（编号＝entries 过滤后数组
- * 下标，开关条目不改变编号）；缺失/非法标注、重名条目未标注的项一律按
- * structural。
+ * 结构层指纹：哈希（启用中 ∩ structural）条目的名称＋内容。缓存查找时用它
+ * 复核条目自己的 layers 对当前条目是否仍成立，也用于判断面板是否提醒重新
+ * 生成。层按条目编号查（编号＝entries 过滤后数组下标，开关条目不改变编号）；
+ * 缺失/非法标注、重名条目未标注的项一律按 structural。
  * @param {unknown} entries
  * @param {unknown} layers
  * @returns {Promise<string | null>}
@@ -1533,8 +1551,8 @@ export function mergeAntitruncBody(existingBodyString, sections, options) {
                 };
             }
             // 同名键值已经就是本次名单：幂等放行，保留用户格式，不重写。
-            // F6：幂等分支同样要对“合并后对象”跑守卫（用户 body 里可能还有
-            // tools/functions/n/messages 等放弃集字段），守卫失败 → 不注入。
+            // F6：幂等分支同样要对“合并后对象”跑守卫（工具类已剥离，用户
+            // body 里可能还有 n/messages 等放弃集字段），守卫失败 → 不注入。
             const guard = checkAntitruncGuards(parsed, { requireMessages: false });
             if (!guard.ok) {
                 return { ok: false, skipped: true, reason: guard.reason, body: existingBodyString };
@@ -1554,10 +1572,18 @@ export function mergeAntitruncBody(existingBodyString, sections, options) {
     return { ok: true, skipped: false, reason: null, body: JSON.stringify(merged) };
 }
 
+// 块式清单项：行首一个 `-`、至少一个空白、键、行尾空白。键必须是普通标量
+// （不能以块标量指示符、引号、括号等 YAML 指示符开头，也不能含冒号）。
+const EXCLUDE_LIST_ITEM = /^-[ \t]+(\S+)[ \t]*$/;
+const EXCLUDE_KEY_UNSUPPORTED_START = /^[>|"'\[\]{}&*!%@#]/;
+
 /**
  * 把工具类顶层键并入 custom_exclude_body（ST 界面约定的 YAML 数组，一行一个
  * 键）。用户已有内容原样保留；已在清单里的键不重复追加（重复注入是幂等的）。
- * 非字符串且非空值无法安全拼接 → ok:false（调用方放弃注入，不覆盖用户内容）。
+ * 只有空行、`#` 注释行与「一行一个 `- 字段名`」的块式清单项算可安全追加；
+ * 其他写法（flow 数组、缩进项、块标量、裸键、键值对等）追加后会让整份 YAML
+ * 解析失败、酒馆什么都不排除，所以整份原样返回并报 ok:false（调用方放弃注入）。
+ * 非字符串且非空值同样 ok:false（不覆盖用户内容）。
  * @param {unknown} existingBody
  * @param {readonly string[]} keys
  */
@@ -1568,10 +1594,17 @@ export function appendExcludeKeys(existingBody, keys) {
     const base = typeof existingBody === 'string' ? existingBody : '';
     const lines = base.length > 0 ? base.split('\n') : [];
     const present = new Set();
-    for (const line of lines) {
+    for (const rawLine of lines) {
+        const line = rawLine.endsWith('\r') ? rawLine.slice(0, -1) : rawLine;
         const trimmed = line.trim();
-        if (trimmed.length === 0) continue;
-        present.add(trimmed.startsWith('-') ? trimmed.slice(1).trim() : trimmed);
+        if (trimmed.length === 0 || trimmed.startsWith('#')) continue;
+        const match = EXCLUDE_LIST_ITEM.exec(line);
+        if (!match
+            || EXCLUDE_KEY_UNSUPPORTED_START.test(match[1])
+            || match[1].includes(':')) {
+            return { ok: false, reason: 'antitrunc_exclude_body_unsupported', body: existingBody };
+        }
+        present.add(match[1]);
     }
     const appended = [];
     if (Array.isArray(keys)) {
@@ -1619,14 +1652,16 @@ export const ANTITRUNC_CACHE_MAX_GLOBAL = 20;
 
 /**
  * 缓存查找（2026-12-19 修订）：只在本预设的条目里找，且要求「用该条目自己的
- * layers 对当前条目算出的结构层指纹」等于它存放时的键。命中即有效；找不到
+ * layers 对当前条目算出的结构层指纹」等于它的结构层键。命中即有效；找不到
  * 即过期（用户把条目改回去会重新命中，条目不同的预设不会命中同一条）。
+ * 存放键优先用结构层指纹；同一指纹已被别的预设占用时改用
+ * `${结构层指纹}\u0000${预设名}`（见 cacheStorageKey），两种形态都认。
  * 形态不符/名单非法/指纹算不出 → null。调用方仍须在用之前重读一次预设再
  * 比对（缓存命中竞态，评审 H）。
  * @param {unknown} cache
  * @param {unknown} presetName
  * @param {unknown} entries
- * @returns {Promise<{key: string, sections: string[], layers: Record<string, string>, presetName: string, lastUsedAt: number} | null>}
+ * @returns {Promise<{key: string, cacheKey: string, sections: string[], layers: Record<string, string>} | null>}
  */
 export async function findAntitruncCacheEntry(cache, presetName, entries) {
     if (!isPlainObject(cache) || !Array.isArray(entries) || entries.length === 0) return null;
@@ -1638,16 +1673,31 @@ export async function findAntitruncCacheEntry(cache, presetName, entries) {
         if (!isValidSectionList(entry.sections)) continue;
         if (!isPlainObject(entry.layers)) continue;
         const structural = await structuralFingerprint(entries, entry.layers);
-        if (structural !== key) continue;
+        if (structural !== key && key !== presetScopedCacheKey(structural, name)) continue;
         return {
-            key,
+            key: structural,
+            cacheKey: key,
             sections: entry.sections.slice(),
             layers: { ...entry.layers },
-            presetName: name,
-            lastUsedAt: cacheEntryLastUsed(entry),
         };
     }
     return null;
+}
+
+function presetScopedCacheKey(structuralKey, presetName) {
+    return presetName.length > 0 ? `${structuralKey}\u0000${presetName}` : structuralKey;
+}
+
+// 存放键：优先结构层指纹（旧条目、单预设情形都保持原键）；该键已被别的预设
+// 占用时改用预设名限定的键，两个预设互不覆盖。同一预设已有限定键时继续用
+// 它，避免同一预设同一条目出现两份。
+function cacheStorageKey(cache, structuralKey, presetName) {
+    if (presetName.length === 0) return structuralKey;
+    const scoped = presetScopedCacheKey(structuralKey, presetName);
+    if (isPlainObject(cache[scoped])) return scoped;
+    const existing = cache[structuralKey];
+    if (!isPlainObject(existing) || cacheEntryGroup(existing) === presetName) return structuralKey;
+    return scoped;
 }
 
 function cacheEntryGroup(entry) {
@@ -1713,6 +1763,7 @@ export function enforceAntitruncCacheLimits(cache, limits) {
 /**
  * 写缓存条目：仅接受合法名单 + 对象 layers。同时记录 presetName（每预设
  * 上限分组）与 lastUsedAt（LRU）；数量上限在写入时执行（不依赖查找/清理）。
+ * 存放键见 cacheStorageKey：结构层指纹优先，被别的预设占用时带预设名。
  * @param {Record<string, unknown>} cache
  * @param {unknown} structuralKey
  * @param {{sections?: unknown, layers?: unknown, presetName?: unknown, lastUsedAt?: unknown}} entry
@@ -1733,20 +1784,21 @@ export function writeAntitruncCacheEntry(cache, structuralKey, entry, options) {
                 ? options.now
                 : Date.now()),
     };
-    if (typeof entry.presetName === 'string' && entry.presetName.length > 0) {
-        written.presetName = entry.presetName;
+    const presetName = typeof entry.presetName === 'string' ? entry.presetName : '';
+    if (presetName.length > 0) {
+        written.presetName = presetName;
     }
-    setOwn(cache, structuralKey, written);
+    setOwn(cache, cacheStorageKey(cache, structuralKey, presetName), written);
     enforceAntitruncCacheLimits(cache, options);
     return true;
 }
 
 /** 缓存命中时刷新最近使用时间（LRU）。返回是否命中并更新。 */
-export function touchAntitruncCacheEntry(cache, structuralKey, now) {
-    if (!isPlainObject(cache) || typeof structuralKey !== 'string' || structuralKey.length === 0) {
+export function touchAntitruncCacheEntry(cache, cacheKey, now) {
+    if (!isPlainObject(cache) || typeof cacheKey !== 'string' || cacheKey.length === 0) {
         return false;
     }
-    const entry = cache[structuralKey];
+    const entry = cache[cacheKey];
     if (!isPlainObject(entry)) return false;
     entry.lastUsedAt = typeof now === 'number' && Number.isFinite(now) ? now : Date.now();
     return true;

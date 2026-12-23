@@ -206,10 +206,9 @@ function createMockGateway(options = {}) {
             }).join('\n')
             : '';
         if (text.includes('你是分节配置器')) {
-            return JSON.stringify({ sections: ['开场', '推进', '收束'] });
-        }
-        if (text.includes('你是分类器')) {
+            // 一次调用同时返回节名单与分层（插件 parsePlan 要求 layers 是对象）。
             return JSON.stringify({
+                sections: ['开场', '推进', '收束'],
                 layers: { 0: 'content', 1: 'structural', 2: 'content' },
             });
         }

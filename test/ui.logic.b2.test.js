@@ -1,8 +1,9 @@
 'use strict';
 
-// B2 防截断分节的纯逻辑锁定：两段提示词、预设条目模型、摘要脱敏、校验器、
-// layers 解析、分层指纹、守卫矩阵、custom_include_body 合并、面板五态。
-// 规格正本：plan/st-plugin-binding/plugin-batch.md B2 节（2026-11-19 重写）。
+// B2 防截断分节的纯逻辑锁定：一次出题提示词、预设条目模型、校验器、一次出题
+// 解析、结构层指纹、守卫矩阵、custom_include_body 合并、custom_exclude_body
+// 拼接、缓存、面板五态。规格正本：plan/st-plugin-binding/plugin-batch.md B2 节
+// （2026-12-19 修订）。
 
 const { before, test } = require('node:test');
 const assert = require('node:assert/strict');
@@ -20,6 +21,46 @@ function entry(name, content, enabled) {
 }
 
 // ===== 一次出题提示词 =====
+
+// plugin-batch.md B2 节「提示词全文」逐字（占位行代入 temperature 预设与两个条目）。
+const EXPECTED_PLAN_PROMPT = `你是分节配置器。你的输出会作为节名单交给网关：网关把单次回复
+按清单拆成多节，逐节生成、逐节交付给用户（每节约 800–1000 字），
+使长回复不被截断、用户也无需等整篇写完。
+
+依据该预设做两件事：
+- 节名单：节数按预设对单次回复体量的要求估算——总字数除以每节约
+  900 字、向上取整，预设要求的固定部件（总结、选项等）计入总长；
+  节名描述该节承担的写作任务（铺垫、推进、收束一类），不写具体剧情
+  与专名——保持通用，预设内容小幅调整时名单依然适用；按叙事顺序
+  排列，覆盖从开场到收束。
+- 条目分层：对下面条目清单（含已关闭的）逐条判断——修改或开关该
+  条目之后，现有的节名单是否需要重新规划？需要 → structural；
+  不需要 → content。（典型 structural：约定回复组成/固定部件、长度、
+  思考步骤、输出格式的条目。）
+
+只输出 JSON。layers 的键＝条目编号，值只能是 structural 或 content；
+只需列出判为 content 的条目，未列出的按 structural 处理：
+{"sections":["节名1","节名2"],"layers":{"3":"content","17":"content"}}
+
+预设设置（原样，可能被截断，≤8000 字符，截断处以〔已截断〕标记）：
+"""
+{"temperature":0.7}
+"""
+
+条目清单（含已关闭；方括号里是条目编号；启用条目优先保留；放不下的
+条目不列出，截断处以〔已截断〕标记）：
+"""
+[1]（启用）Enabled：enabled-content
+[0]（关闭）Disabled：disabled-content
+"""`;
+
+test('the fixed prompt text matches the design document verbatim', () => {
+    const entries = [
+        entry('Disabled', 'disabled-content', false),
+        entry('Enabled', 'enabled-content', true),
+    ];
+    assert.equal(L.buildPlanPrompt({ temperature: 0.7 }, entries).prompt, EXPECTED_PLAN_PROMPT);
+});
 
 test('plan prompt keeps the fixed spec text and numbers entries by stable index', () => {
     const entries = [
@@ -71,13 +112,15 @@ test('plan prompt drops entries that do not fit and marks truncation', () => {
     const result = L.buildPlanPrompt({}, entries);
     assert.ok(result.prompt.includes('[0]（启用）Enabled First：'));
     assert.equal(result.prompt.includes('Disabled Tail'), false);
-    assert.ok(result.prompt.includes(L.ANTITRUNC_TRUNCATED_MARK));
+    // 钉住条目清单自己的截断标记（固定说明里也有该词，所以看结尾）。
+    assert.ok(result.prompt.endsWith(`${L.ANTITRUNC_TRUNCATED_MARK}\n"""`));
     // 截断点及其后的条目全部标记：解析时强制 structural。
     assert.deepEqual(result.truncatedIndexes, [1]);
 });
 
 test('plan prompt stays within 32768 characters and 60KiB after JSON escaping', () => {
-    // 最坏情况：中文设置段 + 大量中文条目，转义后每字 6 字节。
+    // 最坏情况：中文设置段 + 大量中文条目。JSON 不转义 CJK，每字 3 字节，
+    // 所以 60KiB 会先于 32768 字符触发。
     const prompts = [];
     const order = [];
     for (let index = 0; index < 200; index += 1) {
@@ -109,7 +152,27 @@ test('a plain ASCII preset is not over-truncated by the escaped-byte budget', ()
     assert.ok(prompt.includes('[1]（关闭）B：b'));
 });
 
-// ===== 预设条目模型 =====
+test('a pure ASCII preset over 32768 characters is cut at the character budget', () => {
+    // ASCII 不触发 60KiB，字符上限先到：总量 40000 字符 > 32768。
+    const entries = [entry('Long', 'a'.repeat(40000), true)];
+    const { prompt, truncatedIndexes } = L.buildPlanPrompt({}, entries);
+    assert.ok(prompt.length <= L.ANTITRUNC_PLAN_PROMPT_MAX_CHARS, `chars ${prompt.length}`);
+    assert.ok(prompt.endsWith(`${L.ANTITRUNC_TRUNCATED_MARK}\n"""`));
+    assert.deepEqual(truncatedIndexes, [0]);
+});
+
+test('the settings cut never splits a surrogate pair', () => {
+    // 序列化前缀 `{"huge":"` 占 9 个单元，第 8000 个单元恰好落在 emoji 的高代理项上：
+    // 硬切会留下孤立代理项。
+    const preset = { huge: `${'a'.repeat(7990)}😀${'b'.repeat(100)}` };
+    const { prompt } = L.buildPlanPrompt(preset, []);
+    assert.ok(prompt.includes(`${'a'.repeat(7990)}${L.ANTITRUNC_TRUNCATED_MARK}`));
+    // 没有孤立代理项（高代理项后必须跟低代理项，低代理项前必须有高代理项）。
+    assert.equal(/[\uD800-\uDBFF](?![\uDC00-\uDFFF])/.test(prompt), false);
+    assert.equal(/(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/.test(prompt), false);
+});
+
+
 
 test('presetEntries follows the ST 1.17 prompt_order execution order (identifier is the stable key)', () => {
     const preset = {
@@ -757,10 +820,9 @@ test('cache lookup matches a preset entry only when its own layers reproduce the
     const found = await L.findAntitruncCacheEntry(cache, 'Preset P', entries);
     assert.deepEqual(found, {
         key,
+        cacheKey: key,
         sections: SECTIONS,
         layers,
-        presetName: 'Preset P',
-        lastUsedAt: 100,
     });
     found.sections[0] = 'mutated';
     assert.equal(cache[key].sections[0], '开场');
@@ -779,6 +841,31 @@ test('cache lookup matches a preset entry only when its own layers reproduce the
         layers,
         presetName: 'Preset P',
     }), false);
+});
+
+test('two presets with identical entries keep separate cache entries instead of overwriting', async () => {
+    const entries = [entry('A', 'a', true), entry('B', 'b', true)];
+    const layers = { '0': 'structural', '1': 'content' };
+    const key = await L.structuralFingerprint(entries, layers);
+    const cache = {};
+    assert.equal(L.writeAntitruncCacheEntry(cache, key, {
+        sections: ['P节一', 'P节二'],
+        layers,
+        presetName: 'Preset P',
+        lastUsedAt: 100,
+    }), true);
+    assert.equal(L.writeAntitruncCacheEntry(cache, key, {
+        sections: ['Q节一', 'Q节二'],
+        layers,
+        presetName: 'Preset Q',
+        lastUsedAt: 200,
+    }), true);
+    // 两个预设各留一份，先写的没有被后写的覆盖。
+    assert.equal(Object.keys(cache).length, 2);
+    assert.deepEqual((await L.findAntitruncCacheEntry(cache, 'Preset P', entries)).sections, ['P节一', 'P节二']);
+    assert.deepEqual((await L.findAntitruncCacheEntry(cache, 'Preset Q', entries)).sections, ['Q节一', 'Q节二']);
+    // 来回切换仍各自命中。
+    assert.deepEqual((await L.findAntitruncCacheEntry(cache, 'Preset P', entries)).sections, ['P节一', 'P节二']);
 });
 
 test('cache limits: at most 3 entries per preset with LRU eviction', () => {
@@ -896,6 +983,36 @@ test('appendExcludeKeys refuses a non-string body instead of overwriting it', ()
     const out = L.appendExcludeKeys({ tools: true }, L.ANTITRUNC_EXCLUDE_KEYS);
     assert.equal(out.ok, false);
     assert.equal(out.reason, 'antitrunc_exclude_body_invalid');
+});
+
+test('appendExcludeKeys leaves an unrecognized custom_exclude_body untouched', () => {
+    const unsupported = [
+        '["messages"]', // flow 写法
+        '"messages"',
+        '  - messages',
+        '- >\n  tools',
+        'messages',
+        'tools: 1',
+        '- tools: 1',
+    ];
+    for (const body of unsupported) {
+        const out = L.appendExcludeKeys(body, L.ANTITRUNC_EXCLUDE_KEYS);
+        assert.equal(out.ok, false, JSON.stringify(body));
+        assert.equal(out.reason, 'antitrunc_exclude_body_unsupported', JSON.stringify(body));
+        assert.equal(out.body, body, JSON.stringify(body));
+    }
+});
+
+test('appendExcludeKeys accepts comments, blank lines, trailing whitespace, and CRLF', () => {
+    const body = '# 我的排除项\r\n\r\n- stream_options  \r\n- user_key\r\n';
+    const out = L.appendExcludeKeys(body, L.ANTITRUNC_EXCLUDE_KEYS);
+    assert.equal(out.ok, true);
+    assert.ok(out.body.startsWith(body));
+    for (const key of L.ANTITRUNC_EXCLUDE_KEYS) {
+        assert.equal(out.body.split(/\r?\n/).filter((line) => line === `- ${key}`).length, 1, key);
+    }
+    // 带注释与空行的清单再次追加是幂等的。
+    assert.equal(L.appendExcludeKeys(out.body, L.ANTITRUNC_EXCLUDE_KEYS).body, out.body);
 });
 
 test('the cost hint describes a single model call', () => {

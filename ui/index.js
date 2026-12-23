@@ -854,8 +854,8 @@ function buildInfoDialog() {
         'Key 列表只显示名称、脱敏标识和状态，不含明文 key；插件不提供手填 key 输入框，也不使用共享 key。',
         '选择模型：确认弹窗之后，UI 先写 custom_url=https://api.apercus.ai/v1 与 custom_model 并保存，再请求插件服务端把当前网关 key 写入酒馆 Custom 源凭据（api_key_custom）。只有服务端明确拒绝（4xx 或完全未写）才回滚 custom_url/custom_model；写入部分成功、超时或其他 5xx 视为结果未知，保留网关 URL 并提示重试/退出登录清理（避免回滚到可能已收到 key 的第三方源）。只有用户在弹窗中确认“切换为 Custom”且服务端成功后，才通过酒馆原生切换入口改 chat_completion_source（不会偷偷改 source）。Custom 源 URL 由酒馆自行追加 /chat/completions。',
         '计量：余额与 H/K 只展示；K 为毫率，仅作说明，插件不做追加额计算。上下文用量为估算值，按 H 的 90%/100% 着色，不参与计费判定。',
-        '防截断分节（默认关闭）：手动生成节名单需要已授权与模型；两次 /plan 调用会消耗少量额度。注入只写 custom_include_body 的 apercus_antitrunc 两键，节名单与分层明文保存在扩展设置，不含任何凭据。',
-        '生成节名单会把脱敏后的预设摘要与条目内容发送到固定网关域名；脱敏非穷尽，预设内残留的凭据由用户自行承担。',
+        '防截断分节（默认关闭）：手动生成节名单需要已授权与模型；一次 /plan 调用会消耗少量额度。注入只改本次请求副本、不写回酒馆设置：custom_include_body 的 apercus_antitrunc 两键，加上 custom_exclude_body 里追加的工具类字段（tools、tool_choice、response_format、json_schema、functions、function_call）。节名单与分层明文保存在扩展设置，不含任何凭据。',
+        '生成节名单会把预设设置与条目内容原样发送到固定数据面域名 api.apercus.ai，不做脱敏；预设设置里的连接类字段（chat_completion_source、custom_url、custom_model、custom_include_body、custom_exclude_body、custom_include_headers、custom_prompt_post_processing、reverse_proxy、proxy_password 等）也在发送范围内，预设里不要放凭据。超出上限的部分会被截断，不放进去。',
         '网关 key 与插件登录凭据只写 SillyTavern 服务端密钥库（按用户目录隔离）；浏览器不保存、不回显任何原始 key 或登录凭据。',
         '按 SillyTavern 1.17.0 源码核对（2026-11-23），并在本地 1.17.0 实例做过安装加载冒烟（非验收）；不声明支持其他版本。',
     ]) {
@@ -3403,8 +3403,9 @@ async function clearCustomUrlAfterLoginClear(force) {
     }
 }
 
-// 唯一持久化键：sectionsCache[结构层指纹] = {sections, layers, presetName,
-// lastUsedAt}（明文、非敏感；凭据与 key 绝不进 extensionSettings）。
+// 唯一持久化键：sectionsCache[存放键] = {sections, layers, presetName,
+// lastUsedAt}（存放键通常是结构层指纹，被多个预设共用时带预设名；明文、
+// 非敏感；凭据与 key 绝不进 extensionSettings）。
 // 每预设 ≤3 条、全局 ≤20 条由 logic 在写入时按 lastUsedAt LRU 淘汰。
 function saveCacheEntry(structuralKey, entry, presetName) {
     const cache = ensureSectionsCache();
@@ -3590,7 +3591,7 @@ async function evaluateAntitrunc() {
                 applyAntitruncView(preset.name, cached, freshStructural, true);
                 return;
             }
-            touchCacheEntry(cache, cached.key);
+            touchCacheEntry(cache, cached.cacheKey);
             applyAntitruncView(preset.name, cached, cached.key, false);
             return;
         }
@@ -3839,9 +3840,6 @@ async function requestPlan(model, prompt) {
     return { ok: true, text: result.json.text, summary: null };
 }
 
-// 调用二解析失败重试一次、仍失败按全 structural 兜底的旧逻辑已删除
-// （2026-12-19 修订）：一次 /plan 同时出名单与分层，格式不对直接面板报错。
-
 function markGenerationFailed(message) {
     antitrunc.generationFailed = true;
     antitrunc.cacheHit = false;
@@ -3887,7 +3885,7 @@ async function generateSections() {
         if (cached) {
             const freshStructural = await currentPresetStructuralFingerprint(preset.name, cached.layers);
             if (freshStructural === cached.key) {
-                touchCacheEntry(cache, cached.key);
+                touchCacheEntry(cache, cached.cacheKey);
                 applyAntitruncView(preset.name, cached, cached.key, false);
                 antitruncToast('info', `已使用缓存节名单：${cached.sections.join('、')}`);
                 return;
@@ -4055,7 +4053,7 @@ async function injectAntitrunc(generateData) {
         return;
     }
 
-    // 守卫直接检查打包完的请求形态（不区分谁开的）。先做顶层检查：
+    // 守卫直接检查打包完的请求形态（不区分字段由谁写入）。先做顶层检查：
     // 即使节名单未生成/过期，也要让状态条反映当前请求的守卫事实。
     // generate_data 走默认口径：messages 缺失/非数组/空都算触发。
     const guards = L.checkAntitruncGuards(data);
@@ -4093,7 +4091,7 @@ async function injectAntitrunc(generateData) {
         showAntitruncNote('预设结构已变动，点击重新生成；生成前防截断暂停。本次未注入。');
         return;
     }
-    touchCacheEntry(cache, cached.key);
+    touchCacheEntry(cache, cached.cacheKey);
 
     // 顶层守卫已在前面检查；合并后的 custom_include_body 由 merge 再做一次
     // （合并体口径：messages 可以缺席，只有“存在但非法”才触发）。U6：只有
@@ -4124,7 +4122,9 @@ async function injectAntitrunc(generateData) {
     };
     const excluded = L.appendExcludeKeys(excludeBefore.value, L.ANTITRUNC_EXCLUDE_KEYS);
     if (!excluded.ok) {
-        showAntitruncNote('防截断分节未注入：custom_exclude_body 不是 YAML 文本，无法安全追加排除项。');
+        showAntitruncNote(excluded.reason === 'antitrunc_exclude_body_unsupported'
+            ? '防截断分节未注入：custom_exclude_body 不是「一行一个 - 字段名」的写法，插件无法安全追加排除项；改成该写法后重试。'
+            : '防截断分节未注入：custom_exclude_body 不是 YAML 文本，无法安全追加排除项。');
         return;
     }
 

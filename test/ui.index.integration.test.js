@@ -779,6 +779,25 @@ test('panel is mounted as an ST inline-drawer with a collapsible header', () => 
     assert.equal(mod.els.drawer.children[0], mod.els.headerToggle);
 });
 
+test('the boundary-note dialog describes the single as-is /plan call and request-copy injection', () => {
+    const dialog = globalThis.document.body.children.find((node) => node.tagName === 'DIALOG'
+        && textOf(node).includes('边界说明'));
+    assert.ok(dialog);
+    const text = textOf(dialog);
+    // 旧说法（两次调用、脱敏摘要、脱敏非穷尽）必须消失；「脱敏」只以明确的
+    // 否定出现（另有一处是 Key 列表的「脱敏标识」，与预设披露无关）。
+    assert.equal(text.includes('两次'), false);
+    assert.equal(text.includes('脱敏后的'), false);
+    assert.equal(text.includes('脱敏非穷尽'), false);
+    assert.ok(text.includes('不做脱敏'));
+    assert.ok(text.includes('原样'));
+    assert.ok(text.includes('一次 /plan 调用'));
+    assert.ok(text.includes('不写回酒馆设置'));
+    assert.ok(text.includes('api.apercus.ai'));
+    assert.ok(text.includes('custom_exclude_body'));
+    assert.ok(text.includes('proxy_password'));
+});
+
 // ---------- A：活动设置优先 ----------
 
 test('readSelectedPreset prefers live chatCompletionSettings over the saved preset copy', () => {
@@ -921,6 +940,26 @@ test('reverting an entry re-hits the cache; another preset never shares it', asy
     selectedName = 'Preset A';
 
     assert.equal(planCalls.length, 0);
+});
+
+test('two presets with identical entries keep their own cache entries: switching adds no model call', async () => {
+    resetAll();
+    await enableAntitrunc();
+    await generate();
+    assert.equal(planCalls.length, 1);
+
+    // 预设 B 名字不同、条目完全相同：各生成一次，互不覆盖。
+    selectedName = 'Preset B';
+    await generate();
+    assert.equal(planCalls.length, 2);
+
+    for (const name of ['Preset A', 'Preset B', 'Preset A', 'Preset B']) {
+        selectedName = name;
+        await mod.evaluateAntitrunc();
+        await settle();
+        assert.equal(mod.antitrunc.cacheHit, true, name);
+    }
+    assert.equal(planCalls.length, 2);
 });
 
 test('cache-hit race: a structural edit during evaluation is treated as expired, not valid', async () => {
@@ -1094,6 +1133,18 @@ test('re-injecting the same request does not duplicate exclude lines', async () 
     assert.equal(second.custom_exclude_body.split('\n').filter((line) => line === '- tools').length, 1);
 });
 
+test('a non-string custom_exclude_body is left untouched and blocks injection with a note', async () => {
+    resetAll();
+    await enableAntitrunc();
+    await generate();
+    const original = { tools: true };
+    const data = await inject(makeGenerateData({ custom_exclude_body: original }));
+    assert.deepEqual(data.custom_exclude_body, original);
+    assert.equal(data.custom_include_body, '');
+    assert.equal(mod.els.antitruncNote.hidden, false);
+    assert.ok(mod.els.antitruncNote.textContent.includes('不是 YAML 文本'));
+});
+
 test('every early-return path restores custom_exclude_body to its pre-injection value', async () => {
     resetAll();
     await enableAntitrunc();
@@ -1248,17 +1299,24 @@ test('first guard toast is reason-specific and only shown once until guards clea
     assert.equal(guardToasts.length, 1);
 });
 
-test('/plan installs no timeout timer: walking the old 10 seconds never aborts it', async () => {
+test('/plan installs no timeout timer: no timer is scheduled while the request is in flight', async () => {
     resetAll();
     await enableAntitrunc();
     const timers = [];
     const realSet = globalThis.window.setTimeout;
     const realClear = globalThis.window.clearTimeout;
+    const realSetInterval = globalThis.window.setInterval;
+    const realClearInterval = globalThis.window.clearInterval;
     globalThis.window.setTimeout = (handler, ms) => {
-        timers.push({ handler, ms });
+        timers.push({ kind: 'timeout', handler, ms });
         return timers.length;
     };
     globalThis.window.clearTimeout = () => {};
+    globalThis.window.setInterval = (handler, ms) => {
+        timers.push({ kind: 'interval', handler, ms });
+        return timers.length;
+    };
+    globalThis.window.clearInterval = () => {};
     let resolvePlan;
     queryFixtures.planDeferred = new Promise((resolve) => { resolvePlan = resolve; });
     planQueue.push({ text: PLAN_TEXT });
@@ -1267,17 +1325,18 @@ test('/plan installs no timeout timer: walking the old 10 seconds never aborts i
         for (let index = 0; index < 3; index += 1) await tick();
         assert.equal(planSignals.length, 1);
         assert.equal(planSignals[0], null);
-        // 走过原来的 10 秒（以及旧的 65 秒）：根本没有计时器可触发。
-        const oldTimers = timers.filter((item) => item.ms === 10000 || item.ms === 65000);
-        assert.equal(oldTimers.length, 0);
-        for (const timer of oldTimers) timer.handler();
+        // 不管是原来的 10 秒、65 秒还是别的时长：在途期间没有任何计时器。
+        assert.deepEqual(timers, []);
         resolvePlan();
         await pending;
         await settle();
         assert.equal(mod.antitrunc.cacheHit, true);
+        assert.deepEqual(timers, []);
     } finally {
         globalThis.window.setTimeout = realSet;
         globalThis.window.clearTimeout = realClear;
+        globalThis.window.setInterval = realSetInterval;
+        globalThis.window.clearInterval = realClearInterval;
     }
 });
 
@@ -1326,6 +1385,20 @@ test('suggested max_tokens is not applied when floor >= available budget (U3 def
 });
 
 // ---------- 生成失败：无回退名单 ----------
+
+test('generating with an unreadable preset makes no model call and reports the error', async () => {
+    resetAll();
+    await enableAntitrunc();
+    // 活动设置与保存副本都取不到 prompts / prompt_order。
+    ctx.chatCompletionSettings = { custom_model: 'model-a', custom_url: 'https://api.apercus.ai/v1' };
+    savedPreset = { custom_model: 'model-a' };
+    await mod.generateSections();
+    await settle();
+
+    assert.equal(planCalls.length, 0);
+    assert.equal(mod.antitrunc.generationFailed, true);
+    assert.ok(lastToast('error').message.includes('预设结构无法读取'));
+});
 
 test('generation failure keeps injection closed and writes no fallback list', async () => {
     resetAll();
