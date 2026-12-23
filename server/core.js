@@ -840,13 +840,51 @@ function createCore(deps) {
     const now = (deps && deps.now) || Date.now;
     // 写路径只认注入（index.js 注入 secrets-binding 适配器）；缺省/非法一律按
     // null 处理——approved 因无处落盘而 fail-closed，绝不假装已授权。
-    const writeBinding = deps && typeof deps.writeBinding === 'function' ? deps.writeBinding : null;
+    //
+    // 四个会写 apercus_gateway 信封的适配器入口都包一层：写入成功即作废旧绑定
+    // 「已确认清干净」的结论（见 lastCleanClearing）。否则一次干净 logout 之后
+    // 重新登录、信封再被外部删除时，旧结论会被误复用到新绑定上，UI 因此不强清
+    // 残留的插件 Custom key。入口是 writeBinding（领取写库）、refreshKey
+    // （续期/刷新）、backfillAuthGeneration（补代际）与 writeCustomSourceKey
+    // （apply-model 写 custom_keys 归属及其回滚）。
+    const writeBindingRaw = deps && typeof deps.writeBinding === 'function'
+        ? deps.writeBinding
+        : null;
+    const writeBinding = writeBindingRaw ? async (directories, record) => {
+        const result = await writeBindingRaw(directories, record);
+        if (result === true || (isPlainObject(result) && result.ok === true)) {
+            forgetLastCleanClearing(directories);
+        }
+        return result;
+    } : null;
     const clearBinding = deps && typeof deps.clearBinding === 'function' ? deps.clearBinding : null;
-    const refreshKey = deps && typeof deps.refreshKey === 'function' ? deps.refreshKey : null;
+    const refreshKeyRaw = deps && typeof deps.refreshKey === 'function' ? deps.refreshKey : null;
+    const refreshKey = refreshKeyRaw ? async (directories, key, username, options) => {
+        const result = await refreshKeyRaw(directories, key, username, options);
+        // 判据与 normalizeRefreshResult 一致（true / {ok:true} 也算已写）。
+        const normalized = normalizeRefreshResult(result);
+        if (normalized.envelope && !normalized.conflict) {
+            forgetLastCleanClearing(directories);
+        }
+        return result;
+    } : null;
     // B3 Custom 源 key 写入只经 /apply-model（用户确认后）；缺省时该路由
     // fail-closed 返回 502 custom_source_write_failed。
-    const writeCustomSourceKey = deps && typeof deps.writeCustomSourceKey === 'function'
+    const writeCustomSourceKeyRaw = deps && typeof deps.writeCustomSourceKey === 'function'
         ? deps.writeCustomSourceKey
+        : null;
+    const writeCustomSourceKey = writeCustomSourceKeyRaw
+        ? async (directories, key, options) => {
+            const result = await writeCustomSourceKeyRaw(directories, key, options);
+            // 适配器返回 {ok, conflict, customWritten, envelopeWritten}（旧适配器可能
+            // 仍返回 boolean）：只要适配器报告写过信封（含幂等路径与回滚失败后的
+            // partial）就作废旧结论；判据与 normalizeCustomWriteResult 一致。
+            const normalized = normalizeCustomWriteResult(result);
+            if (normalized.envelopeWritten === true) {
+                forgetLastCleanClearing(directories);
+            }
+            return result;
+        }
         : null;
     // 安全前置读（可选）：用户当前 settings.json 的 custom_url。缺省时不做
     // 来源校验（测试/旧装配）；生产装配由 secrets-binding 适配器提供。
@@ -870,8 +908,19 @@ function createCore(deps) {
         : null;
     // 惰性回填：给没有 auth_generation 的老信封补一个。缺省（旧适配器/测试）
     // 时摘要面按「代际为空不取数」处理，不阻塞其他面。
-    const backfillAuthGeneration = deps && typeof deps.backfillAuthGeneration === 'function'
+    const backfillAuthGenerationRaw = deps && typeof deps.backfillAuthGeneration === 'function'
         ? deps.backfillAuthGeneration
+        : null;
+    const backfillAuthGeneration = backfillAuthGenerationRaw
+        ? async (directories, credential) => {
+            const generation = await backfillAuthGenerationRaw(directories, credential);
+            // 非空既可能是刚写盘，也可能是「已有代际、本次未写」。无法区分，
+            // 一律作废旧结论：方向保守且无害（最多多一次 ownership 判定）。
+            if (typeof generation === 'string' && generation !== '') {
+                forgetLastCleanClearing(directories);
+            }
+            return generation;
+        }
         : null;
     // W10：无信封时探测 Custom 命名空间是否仍有条目；缺省时 release 不能
     // 断言“已无归属”，按 read_failed 保守处理。
@@ -970,6 +1019,18 @@ function createCore(deps) {
     // custom_cleared=false（UI 随即强清用户自配的第三方 URL/模型）。logout 先等
     // 这条 promise 落定，再决定清理与归属。
     const invalidationClearing = new Map();
+    // 最近一次已确认清干净的清理结论（每 root 一条）。信封清空后 clearBinding
+    // 失去 Custom 归属依据，会把剩下的用户自有条目判成 uncertain，logout 随之
+    // 报 custom_cleared=false，UI 就强清用户自己的 Custom URL/模型。锁内若读到
+    // 信封已空、且同 root 刚刚确认清干净，直接复用该结论：没有待清的东西。
+    const lastCleanClearing = new Map();
+
+    // 信封被（重新）写入时调用：旧结论只对旧绑定成立，必须丢掉。
+    function forgetLastCleanClearing(directories) {
+        if (directories && typeof directories.root === 'string') {
+            lastCleanClearing.delete(directories.root);
+        }
+    }
 
     function beginLogout(root) {
         logoutInFlight.set(root, (logoutInFlight.get(root) || 0) + 1);
@@ -1311,6 +1372,13 @@ function createCore(deps) {
                 if (invalidationClearing.get(root) === clearing) {
                     invalidationClearing.delete(root);
                 }
+            }
+            // 记住已确认清干净的结论：随后开始的 logout 面对空信封时可复用，
+            // 不必对着用户自有条目重判归属。失败则作废旧结论（保守）。
+            if (outcome && outcome.envelope && outcome.custom && !outcome.customUncertain) {
+                lastCleanClearing.set(root, outcome);
+            } else {
+                lastCleanClearing.delete(root);
             }
         }
         // 登录失效清理同样要撤销该会话里未落盘的 approved 凭据（它可能刚签发）。
@@ -2696,11 +2764,39 @@ function createCore(deps) {
                         cleared = normalizeClearResult(
                             await withRootLock(root, async () => {
                                 recordAtClear = await readBindingRecordFor(directories);
-                                return clearBinding(directories);
+                                // 信封已空时判不出 Custom 归属。若同 root 刚刚确认
+                                // 清干净（并发 logout 或先前的失效清理），且此刻仍
+                                // 确实为空，直接复用结论：不能再对空信封重清一次，
+                                // 把一次成功误报成 custom_cleared=false（UI 会强清
+                                // 用户自己的 Custom URL/模型）。
+                                const lastClean = recordAtClear === null
+                                    ? lastCleanClearing.get(root)
+                                    : null;
+                                if (lastClean) {
+                                    // 必须真正读到空（四态），读盘失败不能当成没有绑定。
+                                    let state = null;
+                                    if (readBindingState) {
+                                        try {
+                                            state = await readBindingState(directories);
+                                        } catch {
+                                            state = null;
+                                        }
+                                    }
+                                    if (state && state.status === 'empty') return lastClean;
+                                }
+                                const outcome = normalizeClearResult(await clearBinding(directories));
+                                if (outcome.envelope && outcome.custom && !outcome.customUncertain) {
+                                    lastCleanClearing.set(root, outcome);
+                                } else {
+                                    lastCleanClearing.delete(root);
+                                }
+                                return outcome;
                             }),
                         );
                     }
                 } catch {
+                    // 清理异常＝本次结果未知：旧结论也不能再代表当前绑定，作废。
+                    lastCleanClearing.delete(root);
                     cleared = { envelope: false, custom: false };
                 }
             }
@@ -2727,6 +2823,10 @@ function createCore(deps) {
                     // 没有待清的东西，不能把已确认的结论降级成 custom_cleared=false
                     // （那会让 UI 恢复「每次重绘强清用户配置」的自锁）。原样
                     // 保留已有标记。
+                    //
+                    // 注入 readBindingState 且锁内确有 lastCleanClearing 时，上面的
+                    // 复用分支已提前返回，本分支到不了；它只在未注入 readBindingState
+                    // （旧适配器/测试）或带外删除信封、无可复用结论时兜底。
                     markConnectInvalid(
                         root,
                         Number.POSITIVE_INFINITY,
@@ -2745,6 +2845,10 @@ function createCore(deps) {
                     // 没有过插件绑定，此时写永久标记只会让 /status 永远停在
                     // invalid，UI 按 custom_cleared=false 反复清空用户自己的
                     // Custom 配置——一次退出变成永久自锁。
+                    //
+                    // 注入 readBindingState 且锁内确有 lastCleanClearing 时，上面的
+                    // 复用分支会提前返回，本分支只在未注入 readBindingState（旧适配器
+                    // /测试）、带外删除信封且无可复用结论，或清盘时仍有信封时到达。
                     markConnectInvalid(
                         root,
                         Number.POSITIVE_INFINITY,
