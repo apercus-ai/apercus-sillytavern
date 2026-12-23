@@ -19,114 +19,94 @@ function entry(name, content, enabled) {
     return { name, content, enabled: enabled === true };
 }
 
-// ===== 两段提示词 =====
+// ===== 一次出题提示词 =====
 
-test('call-one prompt keeps the spec text verbatim and appends the F3 input block', () => {
-    const expected = '你是分节配置器。你的输出会作为节名单交给网关：网关把单次回复\n'
-        + '按清单拆成多节，逐节生成、逐节交付给用户（每节约 800–1000 字），\n'
-        + '使长回复不被截断、用户也无需等整篇写完。\n'
-        + '\n'
-        + '依据该预设规划节名单：\n'
-        + '- 节数：按预设对单次回复体量的要求估算——总字数除以每节约 900 字、\n'
-        + '  向上取整；预设要求的固定部件（总结、选项等）计入总长。\n'
-        + '- 节名：描述该节承担的写作任务（铺垫、推进、收束一类），不写具体\n'
-        + '  剧情与专名——保持通用，预设内容小幅调整时名单依然适用。\n'
-        + '- 按叙事顺序排列，覆盖从开场到收束。\n'
-        + '\n'
-        + '只输出 JSON：\n'
-        + '{"sections":["节名1","节名2"]}'
-        + '\n\n'
-        + '预设内容（可能被截断，≤16000 字符）：\n"""\n'
-        + 'SUMMARY-TEXT'
-        + '\n"""';
-    assert.equal(L.buildSectionsPrompt('SUMMARY-TEXT'), expected);
-});
-
-test('call-one prompt caps the preset summary at 16000 characters and marks truncation (F8)', () => {
-    const head = 'a'.repeat(L.ANTITRUNC_SUMMARY_MAX_CHARS);
-    const prompt = L.buildSectionsPrompt(`${head}TAIL-MUST-BE-CUT`);
-    assert.equal(prompt.includes(head), true);
-    assert.equal(prompt.includes('TAIL-MUST-BE-CUT'), false);
-    // F8：截断标记在输入块末尾（关闭三引号之前），规格提示词其余部分全文保留。
-    assert.equal(prompt.includes(`${head}${L.ANTITRUNC_LAYERS_TRUNCATED_MARK}\n"""`), true);
-    assert.equal(prompt.startsWith('你是分节配置器。'), true);
-    assert.ok(prompt.includes('{"sections":["节名1","节名2"]}'), true);
-
-    const exactly = L.buildSectionsPrompt(head);
-    assert.equal(exactly.includes(L.ANTITRUNC_LAYERS_TRUNCATED_MARK), false);
-
-    const empty = L.buildSectionsPrompt(undefined);
-    assert.ok(empty.includes('预设内容（可能被截断，≤16000 字符）：\n"""\n\n"""'));
-});
-
-test('call-two prompt keeps the numbered classifier text and JSON example verbatim', () => {
-    const expectedHead = '你是分类器。以下是角色扮演预设的编号条目清单（含已关闭的）。逐条\n'
-        + '判断：修改或开关该条目之后，现有的节名单是否需要重新规划？需要 →\n'
-        + 'structural；不需要 → content。值只能是 structural 或 content。\n'
-        + '（典型 structural：约定回复组成/固定部件、长度、思考步骤、输出格式\n'
-        + '的条目。）\n'
-        + '\n'
-        + '只输出 JSON，layers 的键＝条目编号：\n'
-        + '{"layers":{"0":"structural","1":"content"}}\n'
-        + '\n'
-        + '条目清单（含已关闭，启用条目优先保留；≤16000 字符，截断处以\n'
-        + '〔已截断〕标记）：\n'
-        + '"""\n';
-    const prompt = L.buildLayersPrompt([entry('Main Prompt', 'content-body', true)]);
-    // 全文等值：固定提示词 + 单条目编号行。
-    assert.equal(prompt, expectedHead + '[0] Main Prompt：content-body' + '\n"""');
-    // 示例不得出现会被模型当字面值的 "structural 或 content"。
-    assert.equal(prompt.includes('"structural 或 content"'), false);
-});
-
-test('call-two includes disabled entries, prioritizes enabled entries, and marks truncation', () => {
-    const small = L.buildLayersPrompt([
-        entry('Disabled Entry', 'DISABLED-CONTENT', false),
-        entry('Enabled Entry', 'ENABLED-CONTENT', true),
-    ]);
-    // 清单编号按输出顺序 0..n-1；启用条目排在前（稳定下标仍由解析侧映射）。
-    assert.ok(small.includes('[0] Enabled Entry：ENABLED-CONTENT'));
-    assert.ok(small.includes('[1] Disabled Entry：DISABLED-CONTENT'));
-    assert.ok(small.indexOf('[0] Enabled Entry') < small.indexOf('[1] Disabled Entry'));
-
-    const huge = L.buildLayersPromptWithMeta([
-        entry('Enabled Huge', 'E'.repeat(30000), true),
-        entry('Disabled Tail', 'D', false),
-    ], 500);
-    assert.ok(huge.prompt.includes('[0] Enabled Huge：'));
-    assert.equal(huge.prompt.includes('Disabled Tail'), false);
-    assert.ok(huge.prompt.includes(L.ANTITRUNC_LAYERS_TRUNCATED_MARK));
-    // 截断点及其后的条目全部标记：解析时强制 structural（含未列出的 Tail）。
-    assert.deepEqual(huge.truncatedIndexes, [0, 1]);
-    // 条目清单段受 500 字符预算约束；固定提示词只有几百字符。
-    assert.ok(huge.prompt.length <= 500 + 700, `prompt too long: ${huge.prompt.length}`);
-});
-
-test('call-two marks the current stable index even when the truncation marker itself cannot fit (U8)', () => {
+test('plan prompt keeps the fixed spec text and numbers entries by stable index', () => {
     const entries = [
-        entry('Enabled Huge', 'E'.repeat(30000), true),
-        entry('Disabled Tail', 'D', false),
+        entry('Disabled', 'disabled-content', false),
+        entry('Enabled', 'enabled-content', true),
     ];
-    // 预算连“[0] Enabled Huge：〔已截断〕”都放不下。
-    const tiny = L.buildLayersPromptWithMeta(entries, 5);
-    assert.equal(tiny.prompt.includes('[0] Enabled Huge'), false);
-    assert.deepEqual(tiny.truncatedIndexes, [0, 1]);
-
-    const single = L.buildLayersPromptWithMeta([entries[0]], 1);
-    assert.deepEqual(single.truncatedIndexes, [0]);
+    const { prompt } = L.buildPlanPrompt({ temperature: 0.8 }, entries);
+    assert.ok(prompt.startsWith('你是分节配置器。你的输出会作为节名单交给网关：网关把单次回复\n'));
+    assert.ok(prompt.includes('依据该预设做两件事：'));
+    assert.ok(prompt.includes('{"sections":["节名1","节名2"],"layers":{"3":"content","17":"content"}}'));
+    // 编号＝稳定下标（含已关闭条目），启用条目只是排在前面。
+    assert.ok(prompt.includes('[1]（启用）Enabled：enabled-content'));
+    assert.ok(prompt.includes('[0]（关闭）Disabled：disabled-content'));
+    assert.ok(prompt.indexOf('[1]（启用）') < prompt.indexOf('[0]（关闭）'));
 });
 
-test('call-two redacts secret-shaped values in entry names and contents before sending', () => {
-    const prompt = L.buildLayersPrompt([
-        entry('Main', 'use key=supersecret and sk-abcdef123456 and Bearer tok.123', true),
-        entry('sk-nameabcdef123456', 'plain content', true),
-        entry('api_key=name-secret', 'plain content', true),
-    ]);
-    for (const secret of ['supersecret', 'sk-abcdef123456', 'tok.123', 'sk-nameabcdef123456', 'name-secret']) {
-        assert.equal(prompt.includes(secret), false, secret);
+test('plan prompt serializes the preset settings as-is without prompts/prompt_order', () => {
+    const preset = {
+        temperature: 0.7,
+        custom_url: 'https://example.invalid/secret',
+        prompts: [{ identifier: 'main', name: 'Main', content: 'MAIN-CONTENT' }],
+        prompt_order: [{ character_id: 100001, order: [{ identifier: 'main', enabled: true }] }],
+    };
+    const { prompt } = L.buildPlanPrompt(preset, L.presetEntries(preset));
+    assert.ok(prompt.includes('"temperature":0.7'));
+    // 不脱敏：设置对象原样进提示词（README 已披露会发往 api.apercus.ai）。
+    assert.ok(prompt.includes('"custom_url":"https://example.invalid/secret"'));
+    // prompts / prompt_order 不重复放：条目在第三段原样列出。
+    assert.equal(prompt.includes('"prompts"'), false);
+    assert.equal(prompt.includes('"prompt_order"'), false);
+    assert.ok(prompt.includes('[0]（启用）Main：MAIN-CONTENT'));
+});
+
+test('plan prompt caps the settings block at 8000 characters and marks truncation', () => {
+    const preset = { huge: 'x'.repeat(L.ANTITRUNC_SETTINGS_INPUT_MAX_CHARS + 500) };
+    const { prompt } = L.buildPlanPrompt(preset, []);
+    // 设置段被截到 8000 字符（序列化前缀占几个字符），并带截断标记。
+    assert.ok(prompt.includes('x'.repeat(L.ANTITRUNC_SETTINGS_INPUT_MAX_CHARS - 20)));
+    assert.equal(prompt.includes('x'.repeat(L.ANTITRUNC_SETTINGS_INPUT_MAX_CHARS + 500)), false);
+    // 截断标记在设置段的三引号之内。
+    assert.ok(prompt.includes(`x${L.ANTITRUNC_TRUNCATED_MARK}\n"""`));
+});
+
+test('plan prompt drops entries that do not fit and marks truncation', () => {
+    const entries = [
+        entry('Enabled First', 'E'.repeat(20000), true),
+        entry('Disabled Tail', 'D'.repeat(40000), false),
+    ];
+    const result = L.buildPlanPrompt({}, entries);
+    assert.ok(result.prompt.includes('[0]（启用）Enabled First：'));
+    assert.equal(result.prompt.includes('Disabled Tail'), false);
+    assert.ok(result.prompt.includes(L.ANTITRUNC_TRUNCATED_MARK));
+    // 截断点及其后的条目全部标记：解析时强制 structural。
+    assert.deepEqual(result.truncatedIndexes, [1]);
+});
+
+test('plan prompt stays within 32768 characters and 60KiB after JSON escaping', () => {
+    // 最坏情况：中文设置段 + 大量中文条目，转义后每字 6 字节。
+    const prompts = [];
+    const order = [];
+    for (let index = 0; index < 200; index += 1) {
+        prompts.push({ identifier: `p${index}`, name: `条目${index}`, content: '汉'.repeat(500) });
+        order.push({ identifier: `p${index}`, enabled: index % 2 === 0 });
     }
-    assert.ok(prompt.includes('[REDACTED]'));
-    assert.ok(prompt.includes('[1] [REDACTED]：'));
+    const preset = {
+        temperature: 0.7,
+        note: '设'.repeat(30000),
+        prompts,
+        prompt_order: [{ character_id: 100001, order }],
+    };
+    const entries = L.presetEntries(preset);
+    assert.equal(entries.length, 200);
+    const { prompt } = L.buildPlanPrompt(preset, entries);
+    assert.ok(prompt.length <= L.ANTITRUNC_PLAN_PROMPT_MAX_CHARS, `chars ${prompt.length}`);
+    const escapedBytes = Buffer.byteLength(JSON.stringify(prompt), 'utf8');
+    assert.ok(escapedBytes <= L.ANTITRUNC_PLAN_PROMPT_MAX_ESCAPED_BYTES, `bytes ${escapedBytes}`);
+    // 最坏情况下模型名（≤512）与 JSON 外壳仍让完整请求体 ≤64KiB。
+    const body = JSON.stringify({ model: 'm'.repeat(512), prompt });
+    assert.ok(Buffer.byteLength(body, 'utf8') <= 64 * 1024, `body ${Buffer.byteLength(body)}`);
+});
+
+test('a plain ASCII preset is not over-truncated by the escaped-byte budget', () => {
+    const entries = [entry('A', 'a'.repeat(100), true), entry('B', 'b', false)];
+    const { prompt, truncatedIndexes } = L.buildPlanPrompt({ temperature: 1 }, entries);
+    assert.deepEqual(truncatedIndexes, []);
+    assert.ok(prompt.includes('[0]（启用）A：'));
+    assert.ok(prompt.includes('[1]（关闭）B：b'));
 });
 
 // ===== 预设条目模型 =====
@@ -189,44 +169,15 @@ test('presetEntries fails closed on any unexpected shape, dangling identifier, o
     }
 });
 
-// ===== 摘要脱敏 =====
+// ===== 不脱敏（2026-12-19 修订）=====
 
-test('summary redaction drops credential-named fields and rewrites secret-shaped values', () => {
-    const preset = {
-        api_key: 'sk-live-abcdef123456',
-        authToken: 'Bearer abc.def.ghi',
-        proxy_password: 'p',
-        custom_include_body: '{}',
-        custom_url: 'https://example.invalid',
-        keep: 42,
-        nested: { password: 'p', token: 't', ok: 'fine' },
-        prompts: [{
-            identifier: 'main',
-            name: 'Main',
-            content: 'use key=supersecret and api_key=anothersecret and sk-abcdef123456 and Bearer tok.123',
-        }],
-    };
-    const out = L.redactPresetForSummary(preset);
-    for (const key of ['api_key', 'authToken', 'proxy_password', 'custom_include_body', 'custom_url']) {
-        assert.equal(Object.hasOwn(out, key), false, key);
+test('preset redaction helpers are gone: preset content goes to the prompt as-is', () => {
+    for (const name of ['redactPresetForSummary', 'redactSecretPatterns', 'redactEntryText']) {
+        assert.equal(Object.hasOwn(L, name), false, name);
     }
-    assert.equal(out.keep, 42);
-    assert.deepEqual(out.nested, { ok: 'fine' });
-    const content = out.prompts[0].content;
-    for (const secret of ['supersecret', 'anothersecret', 'sk-abcdef123456', 'tok.123']) {
-        assert.equal(content.includes(secret), false, secret);
-    }
-    assert.ok(content.includes('[REDACTED]'));
-    // 原对象不被修改。
-    assert.equal(preset.prompts[0].content.includes('supersecret'), true);
-});
-
-test('redactSecretPatterns covers sk-, Bearer, and key assignments', () => {
-    const text = 'a sk-abcdef123456 b Bearer abc.def c key=value1 d api_key=value2';
-    const out = L.redactSecretPatterns(text);
-    for (const secret of ['sk-abcdef123456', 'abc.def', 'value1', 'value2']) {
-        assert.equal(out.includes(secret), false, secret);
-    }
+    const preset = { api_key: 'sk-live-abcdef123456', prompts: [], prompt_order: [] };
+    const { prompt } = L.buildPlanPrompt(preset, []);
+    assert.ok(prompt.includes('sk-live-abcdef123456'));
 });
 
 // ===== 节名单校验器 =====
@@ -280,66 +231,66 @@ test('parseSections reports every malformed shape without inventing a fallback l
     assert.equal(Object.hasOwn(L, 'ANTITRUNC_FALLBACK_SECTIONS'), false);
 });
 
-// ===== layers 解析 =====
+// ===== 一次出题响应解析 =====
 
-test('parseLayers maps by entry number and treats unknown values as structural', () => {
-    const entries = [
-        entry('A', 'ca', true),
-        entry('B', 'cb', true),
-        entry('C', 'cc', true),
-        entry('Missing', 'cm', true),
-    ];
-    const parsed = L.parseLayers(
-        '```json\n{"layers":{"0":"content","1":"structural","2":"bogus","99":"content","-1":"content","Unknown":"content"}}\n```',
+test('parsePlan accepts fenced JSON with sections and layers', () => {
+    const entries = [entry('A', 'ca', true), entry('B', 'cb', true), entry('C', 'cc', false)];
+    const parsed = L.parsePlan(
+        '```json\n{"sections":["开场","收束"],"layers":{"0":"content","1":"structural"}}\n```',
         entries,
     );
     assert.equal(parsed.ok, true);
-    assert.deepEqual(parsed.layers, {
-        '0': 'content',
-        '1': 'structural',
-        '2': 'structural',
-        '3': 'structural',
-    });
+    assert.deepEqual(parsed.sections, ['开场', '收束']);
+    assert.deepEqual(parsed.layers, { '0': 'content', '1': 'structural', '2': 'structural' });
+});
+
+test('parsePlan treats illegal, out-of-range, and unlisted layers as structural without error', () => {
+    const entries = [entry('A', 'a', true), entry('B', 'b', true)];
+    const parsed = L.parsePlan(
+        '{"sections":["A","B"],"layers":{"0":"bogus","1":42,"99":"content","-1":"content","Unknown":"content"}}',
+        entries,
+    );
+    assert.equal(parsed.ok, true);
+    assert.deepEqual(parsed.layers, { '0': 'structural', '1': 'structural' });
     assert.equal(Object.hasOwn(parsed.layers, '99'), false);
-    assert.equal(Object.hasOwn(parsed.layers, 'Unknown'), false);
 });
 
-test('parseLayers gives duplicate-name entries their own chapter by number', () => {
+test('parsePlan gives duplicate-name entries their own chapter by number', () => {
     const entries = [entry('Dup', 'one', true), entry('Dup', 'two', false)];
-    const parsed = L.parseLayers('{"layers":{"0":"content","1":"structural"}}', entries);
+    const parsed = L.parsePlan('{"sections":["A","B"],"layers":{"1":"content"}}', entries);
     assert.equal(parsed.ok, true);
-    assert.deepEqual(parsed.layers, { '0': 'content', '1': 'structural' });
-});
-
-test('parseLayers maps output numbers back to stable entry indexes across enable order', () => {
-    // 输入顺序：禁用条目在稳定下标 0，启用条目在 1；清单输出把启用项排到 [0]。
-    const entries = [entry('Disabled', 'd', false), entry('Enabled', 'e', true)];
-    const parsed = L.parseLayers('{"layers":{"0":"content","1":"structural"}}', entries);
-    assert.equal(parsed.ok, true);
-    // [0]＝Enabled（稳定下标 1，content）；[1]＝Disabled（稳定下标 0，structural）。
     assert.deepEqual(parsed.layers, { '0': 'structural', '1': 'content' });
 });
 
-test('parseLayers forces truncated entries to structural even if the model labels them', () => {
+test('parsePlan forces truncated entries to structural even if the model labels them', () => {
     const entries = [entry('A', 'a', true), entry('B', 'b', false)];
-    const parsed = L.parseLayers('{"layers":{"0":"content","1":"content"}}', entries, {
+    const parsed = L.parsePlan('{"sections":["A","B"],"layers":{"0":"content","1":"content"}}', entries, {
         truncatedIndexes: [0],
     });
     assert.equal(parsed.ok, true);
     assert.deepEqual(parsed.layers, { '0': 'structural', '1': 'content' });
 });
 
-test('parseLayers falls back to all-structural on parse failure', () => {
-    const entries = [entry('A', 'a', true), entry('B', 'b', false), entry('Dup', 'd1', true), entry('Dup', 'd2', true)];
-    const allStructural = { '0': 'structural', '1': 'structural', '2': 'structural', '3': 'structural' };
-    for (const text of [null, '', '{bad', '[]', '{"layers":[]}']) {
-        const parsed = L.parseLayers(text, entries);
+test('parsePlan errors only on JSON failure, invalid sections, or missing/non-object layers', () => {
+    const entries = [entry('A', 'a', true)];
+    const cases = [
+        [null, 'sections_not_text'],
+        ['', 'sections_empty'],
+        ['{bad', 'sections_json_invalid'],
+        ['{"layers":{}}', 'sections_shape_invalid'],
+        ['{"sections":["only-one"],"layers":{}}', 'sections_too_few'],
+        ['{"sections":["A","A"],"layers":{}}', 'sections_duplicate'],
+        ['{"sections":["A","B"]}', 'layers_shape_invalid'],
+        ['{"sections":["A","B"],"layers":[]}', 'layers_shape_invalid'],
+        ['{"sections":["A","B"],"layers":"x"}', 'layers_shape_invalid'],
+        ['[]', 'sections_shape_invalid'],
+    ];
+    for (const [text, reason] of cases) {
+        const parsed = L.parsePlan(text, entries);
         assert.equal(parsed.ok, false, String(text));
-        assert.deepEqual(parsed.layers, allStructural);
+        assert.equal(parsed.reason, reason, String(text));
+        assert.deepEqual(parsed.sections, [], String(text));
     }
-    const emptyLayers = L.parseLayers('{"layers":{}}', entries);
-    assert.equal(emptyLayers.ok, true);
-    assert.deepEqual(emptyLayers.layers, allStructural);
 });
 
 test('isValidSectionList enforces the same contract on cached lists', () => {
@@ -351,25 +302,22 @@ test('isValidSectionList enforces the same contract on cached lists', () => {
     assert.equal(L.isValidSectionList('nope'), false);
 });
 
-// ===== 分层指纹 =====
+// ===== 结构层指纹 =====
 
-test('layered vs structural fingerprint: content-layer edits only rerun call two', async () => {
+test('structural fingerprint ignores content-layer edits and follows structural edits', async () => {
     const layers = { '0': 'structural', '1': 'content' };
     const before = [entry('A', 'alpha', true), entry('B', 'beta', true)];
-    const beforeLayered = await L.layeredFingerprint(before);
     const beforeStructural = await L.structuralFingerprint(before, layers);
-    assert.match(beforeLayered, /^[0-9a-f]{64}$/);
     assert.match(beforeStructural, /^[0-9a-f]{64}$/);
 
     const contentEdit = [entry('A', 'alpha', true), entry('B', 'beta-changed', true)];
-    assert.notEqual(await L.layeredFingerprint(contentEdit), beforeLayered);
     assert.equal(await L.structuralFingerprint(contentEdit, layers), beforeStructural);
 
     const structuralEdit = [entry('A', 'alpha-changed', true), entry('B', 'beta-changed', true)];
     assert.notEqual(await L.structuralFingerprint(structuralEdit, layers), beforeStructural);
 });
 
-test('fingerprints include prompt_order sequence: pure reorder changes both fingerprints (U5)', async () => {
+test('fingerprints include prompt_order sequence: pure reorder changes the structural fingerprint (U5)', async () => {
     const prompts = [
         { identifier: 'main', name: 'Main', content: 'main-content' },
         { identifier: 'style', name: 'Style', content: 'style-content' },
@@ -393,7 +341,6 @@ test('fingerprints include prompt_order sequence: pure reorder changes both fing
     assert.deepEqual(entriesA.map((entry) => entry.identifier), ['main', 'style']);
     assert.deepEqual(entriesB.map((entry) => entry.identifier), ['style', 'main']);
     // 名称/内容/启用完全不变，只有执行顺序变化。
-    assert.notEqual(await L.layeredFingerprint(entriesA), await L.layeredFingerprint(entriesB));
     const layers = { '0': 'structural', '1': 'structural' };
     assert.notEqual(await L.structuralFingerprint(entriesA, layers), await L.structuralFingerprint(entriesB, layers));
 });
@@ -402,7 +349,6 @@ test('structural fingerprint excludes disabled entries and defaults unknown entr
     const layers = { '0': 'structural', '1': 'content' };
     const enabled = [entry('A', 'alpha', true), entry('B', 'beta', true)];
     const disabled = [entry('A', 'alpha', false), entry('B', 'beta', true)];
-    assert.equal(await L.layeredFingerprint(disabled), await L.layeredFingerprint(enabled));
     assert.notEqual(await L.structuralFingerprint(disabled, layers), await L.structuralFingerprint(enabled, layers));
 
     const newEntry = [...enabled, entry('New', 'gamma', true)];
@@ -425,9 +371,10 @@ test('structural fingerprint excludes disabled entries and defaults unknown entr
 });
 
 test('fingerprints are unambiguous across name/content boundaries', async () => {
+    const layers = { '0': 'structural' };
     assert.notEqual(
-        await L.layeredFingerprint([entry('a', 'bc', true)]),
-        await L.layeredFingerprint([entry('ab', 'c', true)]),
+        await L.structuralFingerprint([entry('a', 'bc', true)], layers),
+        await L.structuralFingerprint([entry('ab', 'c', true)], layers),
     );
 });
 
@@ -435,8 +382,7 @@ test('fingerprints fail closed when crypto.subtle is unavailable', async () => {
     const descriptor = Object.getOwnPropertyDescriptor(globalThis, 'crypto');
     try {
         Object.defineProperty(globalThis, 'crypto', { value: undefined, configurable: true });
-        assert.equal(await L.layeredFingerprint([entry('A', 'a', true)]), null);
-        assert.equal(await L.structuralFingerprint([entry('A', 'a', true)], { A: 'structural' }), null);
+        assert.equal(await L.structuralFingerprint([entry('A', 'a', true)], { '0': 'structural' }), null);
     } finally {
         Object.defineProperty(globalThis, 'crypto', descriptor);
     }
@@ -444,17 +390,14 @@ test('fingerprints fail closed when crypto.subtle is unavailable', async () => {
 
 // ===== 守卫矩阵 =====
 
-test('guard matrix covers tools/functions/function_call/response_format/json_schema only', () => {
+test('guard matrix no longer blocks tool-declaration fields (they are stripped)', () => {
     assert.deepEqual(
         L.checkAntitruncGuards({ messages: [{ role: 'user', content: 'x' }] }),
         { ok: true, reason: null },
     );
-    // json_schema 是插件自加：ST 后端会把它映射成上游 response_format，
-    // 最终请求命中放弃集，因此守卫必须提前拦截。
-    for (const key of ['tools', 'functions', 'function_call', 'response_format', 'json_schema']) {
-        const result = L.checkAntitruncGuards({ [key]: [], messages: [] });
-        assert.equal(result.ok, false, key);
-        assert.equal(result.reason, `antitrunc_guard_${key}`);
+    for (const key of ['tools', 'functions', 'function_call', 'response_format', 'json_schema', 'tool_choice']) {
+        const result = L.checkAntitruncGuards({ [key]: [], messages: [{ role: 'user' }] });
+        assert.equal(result.ok, true, key);
     }
 });
 
@@ -609,11 +552,21 @@ test('merge refuses invalid JSON and invalid section lists without writing', () 
     }
 });
 
-test('merge refuses to write when user fields would trigger the gateway guard', () => {
+test('merge no longer refuses tool-declaration fields in the user body, but still refuses n/messages', () => {
     const merged = L.mergeAntitruncBody('{"tools":[{"type":"function"}]}', SECTIONS);
-    assert.equal(merged.ok, false);
-    assert.equal(merged.skipped, true);
-    assert.equal(merged.reason, 'antitrunc_guard_tools');
+    assert.equal(merged.ok, true);
+    assert.equal(JSON.parse(merged.body).tools.length, 1);
+
+    for (const [body, reason] of [
+        ['{"n":2}', 'antitrunc_guard_n'],
+        ['{"messages":[]}', 'antitrunc_guard_messages'],
+        ['{"messages":"nope"}', 'antitrunc_guard_messages'],
+    ]) {
+        const result = L.mergeAntitruncBody(body, SECTIONS);
+        assert.equal(result.ok, false, body);
+        assert.equal(result.skipped, true, body);
+        assert.equal(result.reason, reason, body);
+    }
 });
 
 // ===== 插件旧键清理（评审 B）=====
@@ -710,17 +663,12 @@ test('panel state helper exposes five states and stable priority', () => {
     assert.equal(L.antitruncPanelState(null).state, '未生成');
 
     // 守卫文案按 reason 显示具体字段（评审 I）。
-    const guarded = L.antitruncPanelState({ guardBlocked: true, guardReason: 'antitrunc_guard_tools' });
-    assert.equal(guarded.message, '防截断不生效：检测到 tools（工具）。');
     assert.equal(L.antitruncPanelState({
         guardBlocked: true, guardReason: 'antitrunc_guard_messages',
     }).message, '防截断不生效：检测到 messages（消息）缺失或为空。');
     assert.equal(L.antitruncPanelState({
         guardBlocked: true, guardReason: 'antitrunc_guard_n',
     }).message, '防截断不生效：检测到 n（候选数）不为 1。');
-    assert.equal(L.antitruncPanelState({
-        guardBlocked: true, guardReason: 'antitrunc_guard_function_call',
-    }).message, '防截断不生效：检测到 function_call（函数调用）。');
 
     // 优先级：守卫 > 失败 > 过期 > 有效 > 未生成。
     assert.equal(L.antitruncPanelState({
@@ -732,13 +680,8 @@ test('panel state helper exposes five states and stable priority', () => {
     assert.equal(L.antitruncPanelState({ fingerprintExpired: true, cacheHit: true }).state, '过期');
 });
 
-test('guard message names the exact blocked field for every reason', () => {
+test('guard message names the exact blocked field for the remaining reasons', () => {
     const expectations = {
-        'antitrunc_guard_tools': 'tools（工具）',
-        'antitrunc_guard_functions': 'functions（函数）',
-        'antitrunc_guard_function_call': 'function_call（函数调用）',
-        'antitrunc_guard_response_format': 'response_format（输出格式）',
-        'antitrunc_guard_json_schema': 'json_schema（结构化输出映射到 response_format）',
         'antitrunc_guard_n': 'n（候选数）不为 1',
         'antitrunc_guard_messages': 'messages（消息）缺失或为空',
     };
@@ -749,7 +692,9 @@ test('guard message names the exact blocked field for every reason', () => {
     assert.equal(L.antitruncGuardMessage('antitrunc_settings_invalid'),
         '防截断不生效：请求设置无法识别。');
     assert.equal(L.antitruncGuardMessage('unknown'), '防截断不生效：检测到 网关放弃集字段。');
-    assert.equal(L.antitruncGuardField('antitrunc_guard_tools'), 'tools');
+    // 工具类字段已剥离，不再有专属文案。
+    assert.equal(L.antitruncGuardMessage('antitrunc_guard_tools'), '防截断不生效：检测到 网关放弃集字段。');
+    assert.equal(L.antitruncGuardField('antitrunc_guard_n'), 'n');
     assert.equal(L.antitruncGuardField('nope'), null);
 });
 
@@ -798,41 +743,41 @@ test('gateway custom target gate requires custom source and the fixed https host
     assert.equal(L.isGatewayCustomTarget(null), false);
 });
 
-test('cache helpers round-trip by layered fingerprint and prune duplicates', () => {
+test('cache lookup matches a preset entry only when its own layers reproduce the stored key', async () => {
+    const entries = [entry('A', 'a', true), entry('B', 'b', true)];
+    const layers = { '0': 'structural', '1': 'content' };
+    const key = await L.structuralFingerprint(entries, layers);
     const cache = {};
-    const layers = { A: 'structural', B: 'content' };
-    assert.equal(L.writeAntitruncCacheEntry(cache, 'key-1', {
+    assert.equal(L.writeAntitruncCacheEntry(cache, key, {
         sections: SECTIONS,
         layers,
-        layeredFingerprint: 'layered-1',
+        presetName: 'Preset P',
+        lastUsedAt: 100,
     }), true);
-    assert.equal(L.writeAntitruncCacheEntry(cache, 'key-2', {
-        sections: ['A', 'B'],
-        layers,
-        layeredFingerprint: 'layered-1',
-    }), true);
-    assert.equal(L.pruneAntitruncCache(cache, 'layered-1'), 2);
-    assert.deepEqual(cache, {});
-
-    L.writeAntitruncCacheEntry(cache, 'key-1', {
-        sections: SECTIONS,
-        layers,
-        layeredFingerprint: 'layered-1',
-    });
-    const found = L.findAntitruncCacheEntry(cache, 'layered-1');
+    const found = await L.findAntitruncCacheEntry(cache, 'Preset P', entries);
     assert.deepEqual(found, {
-        key: 'key-1',
+        key,
         sections: SECTIONS,
         layers,
-        layeredFingerprint: 'layered-1',
+        presetName: 'Preset P',
+        lastUsedAt: 100,
     });
     found.sections[0] = 'mutated';
-    assert.equal(cache['key-1'].sections[0], '开场');
-    assert.equal(L.findAntitruncCacheEntry(cache, 'layered-2'), null);
+    assert.equal(cache[key].sections[0], '开场');
+
+    // 结构层条目改动 → 不命中；改回原样 → 重新命中。
+    const structurallyChanged = [entry('A', 'a-changed', true), entry('B', 'b', true)];
+    assert.equal(await L.findAntitruncCacheEntry(cache, 'Preset P', structurallyChanged), null);
+    assert.notEqual(await L.findAntitruncCacheEntry(cache, 'Preset P', entries), null);
+
+    // 另一个预设即使条目相同也不命中同一条缓存。
+    assert.equal(await L.findAntitruncCacheEntry(cache, 'Preset Q', entries), null);
+
+    // 名单非法不写入。
     assert.equal(L.writeAntitruncCacheEntry(cache, 'key-3', {
         sections: ['bad'],
         layers,
-        layeredFingerprint: 'layered-3',
+        presetName: 'Preset P',
     }), false);
 });
 
@@ -843,7 +788,6 @@ test('cache limits: at most 3 entries per preset with LRU eviction', () => {
         L.writeAntitruncCacheEntry(cache, `p-${index}`, {
             sections: ['A', 'B'],
             layers,
-            layeredFingerprint: `layered-p-${index}`,
             presetName: 'Preset P',
             lastUsedAt: 100 + index,
         });
@@ -855,7 +799,6 @@ test('cache limits: at most 3 entries per preset with LRU eviction', () => {
     L.writeAntitruncCacheEntry(cache, 'p-4', {
         sections: ['A', 'B'],
         layers,
-        layeredFingerprint: 'layered-p-4',
         presetName: 'Preset P',
         lastUsedAt: 600,
     });
@@ -869,7 +812,6 @@ test('cache limits: global cap is 20 entries across presets', () => {
         L.writeAntitruncCacheEntry(cache, `g-${index}`, {
             sections: ['A', 'B'],
             layers,
-            layeredFingerprint: `layered-g-${index}`,
             presetName: `Preset ${index}`,
             lastUsedAt: 1000 + index,
         });
@@ -889,7 +831,6 @@ test('cache limit defaults are exported and can be tightened for tests', () => {
         L.writeAntitruncCacheEntry(cache, `t-${index}`, {
             sections: ['A', 'B'],
             layers,
-            layeredFingerprint: `layered-t-${index}`,
             presetName: 'Tight',
             lastUsedAt: index,
         }, { maxPerPreset: 2, maxGlobal: 20 });
@@ -904,9 +845,7 @@ test('merge runs guards on the idempotent same-name-key branch too (F6)', async 
         [L.ANTITRUNC_BODY_SECTIONS]: SECTIONS,
     });
     const cases = [
-        // 幂等同名键分支同样检查合并后对象的放弃集字段。
-        [{ ...JSON.parse(already), tools: [] }, 'antitrunc_guard_tools'],
-        [{ ...JSON.parse(already), functions: [] }, 'antitrunc_guard_functions'],
+        // 幂等同名键分支同样检查合并后对象的放弃集字段（工具类已剥离，只剩 n/messages）。
         [{ ...JSON.parse(already), n: 2 }, 'antitrunc_guard_n'],
         [{ ...JSON.parse(already), n: '1' }, 'antitrunc_guard_n'],
         [{ ...JSON.parse(already), messages: [] }, 'antitrunc_guard_messages'],
@@ -930,4 +869,36 @@ test('merge runs guards on the idempotent same-name-key branch too (F6)', async 
     const ok = L.mergeAntitruncBody(clean, SECTIONS);
     assert.equal(ok.ok, true);
     assert.equal(ok.body, clean);
+});
+
+// ===== custom_exclude_body 拼接 =====
+
+test('appendExcludeKeys appends the six tool keys as a YAML array and keeps user lines', () => {
+    const out = L.appendExcludeKeys('- stream_options\n- user_key', L.ANTITRUNC_EXCLUDE_KEYS);
+    assert.equal(out.ok, true);
+    assert.equal(out.body,
+        '- stream_options\n- user_key\n- tools\n- tool_choice\n- response_format\n'
+        + '- json_schema\n- functions\n- function_call');
+});
+
+test('appendExcludeKeys is idempotent and preserves an existing list verbatim', () => {
+    const once = L.appendExcludeKeys('', L.ANTITRUNC_EXCLUDE_KEYS);
+    const twice = L.appendExcludeKeys(once.body, L.ANTITRUNC_EXCLUDE_KEYS);
+    assert.equal(twice.ok, true);
+    assert.equal(twice.body, once.body);
+
+    const withTrailing = L.appendExcludeKeys('- tools\n', L.ANTITRUNC_EXCLUDE_KEYS);
+    assert.ok(withTrailing.body.startsWith('- tools\n'));
+    assert.equal(withTrailing.body.split('\n').filter((line) => line === '- tools').length, 1);
+});
+
+test('appendExcludeKeys refuses a non-string body instead of overwriting it', () => {
+    const out = L.appendExcludeKeys({ tools: true }, L.ANTITRUNC_EXCLUDE_KEYS);
+    assert.equal(out.ok, false);
+    assert.equal(out.reason, 'antitrunc_exclude_body_invalid');
+});
+
+test('the cost hint describes a single model call', () => {
+    assert.ok(L.ANTITRUNC_COST_HINT.includes('一次模型调用'));
+    assert.equal(L.ANTITRUNC_COST_HINT.includes('两次'), false);
 });

@@ -843,19 +843,33 @@ export function joinMessageText(messages, textField) {
 
 // ===== B2 防截断分节（纯逻辑；DOM/事件/存储都在 ui/index.js）=====
 //
-// 2026-11-19 规格：插件只负责“喂单”——两次出题、结构层指纹、三道闸注入、
-// 守卫与面板状态。硬防截断在网关；本模块不提供任何回退/默认名单。
+// 2026-12-19 规格修订：插件只负责“喂单”——一次出题（同时出节名单与分层）、
+// 结构层指纹、三道闸注入、守卫与面板状态。硬防截断在网关；本模块不提供任何
+// 回退/默认名单，预设变化也不调模型。
 //
 // 缓存形如 extensionSettings.apercusGateway.sectionsCache[结构层指纹] =
-// { sections, layers, layeredFingerprint }。只存节名单与分层（明文、非敏感），
-// 登录凭据与 key 绝不进 extensionSettings。
+// { sections, layers, presetName, lastUsedAt }。只存节名单与分层（明文、
+// 非敏感），登录凭据与 key 绝不进 extensionSettings。
 
-export const ANTITRUNC_SUMMARY_MAX_CHARS = 16000;
-export const ANTITRUNC_LAYERS_INPUT_MAX_CHARS = 16000;
+// 2026-12-19 修订：一次 /plan 同时出节名单与分层。设置段 ≤8000 字符，整段
+// 提示词 ≤32768 字符且 JSON 转义后 ≤60KiB（/plan 体上限 64KiB，留转义余量）。
+export const ANTITRUNC_SETTINGS_INPUT_MAX_CHARS = 8000;
+export const ANTITRUNC_PLAN_PROMPT_MAX_CHARS = 32768;
+export const ANTITRUNC_PLAN_PROMPT_MAX_ESCAPED_BYTES = 60 * 1024;
 export const ANTITRUNC_CACHE_NAMESPACE = 'apercusGateway';
 export const ANTITRUNC_BODY_FLAG = 'apercus_antitrunc';
 export const ANTITRUNC_BODY_SECTIONS = 'apercus_antitrunc_sections';
-export const ANTITRUNC_COST_HINT = '生成节名单需要两次模型调用（先出清单，再做结构分层），将消耗少量额度。';
+// 注入时并入本次请求副本 custom_exclude_body 的顶层键（ST Custom 源在发出
+// 前按该清单删键）：脚本/酒馆助手声明的工具在网关看不到。
+export const ANTITRUNC_EXCLUDE_KEYS = Object.freeze([
+    'tools',
+    'tool_choice',
+    'response_format',
+    'json_schema',
+    'functions',
+    'function_call',
+]);
+export const ANTITRUNC_COST_HINT = '生成节名单与分层需要一次模型调用，将消耗少量额度。';
 export const GATEWAY_DATA_HOST = 'api.apercus.ai';
 
 export const ANTITRUNC_STATE = Object.freeze({
@@ -874,17 +888,9 @@ const ANTITRUNC_STATE_MESSAGES = Object.freeze({
     [ANTITRUNC_STATE.GUARDED]: '防截断不生效：检测到网关放弃集字段。',
 });
 
-// 守卫文案按 reason 显示具体字段（评审 I）：状态条与首次 toast 共用同一份
-// 映射，不再一律说“函数调用开启”。
+// 守卫文案按 reason 显示具体字段：工具类字段已由插件并入
+// custom_exclude_body 剥离，不再作为拦截条件；只剩 n 与 messages。
 const ANTITRUNC_GUARD_FIELD_LABELS = Object.freeze({
-    tools: 'tools（工具）',
-    functions: 'functions（函数）',
-    function_call: 'function_call（函数调用）',
-    response_format: 'response_format（输出格式）',
-    // 插件自加（ST 侧映射），非 api.md 原文：ST 1.17.0 chat-completions.js:
-    // 2362-2370 把 json_schema 转成上游 response_format；最终请求因此命中
-    // 放弃集，守卫必须在插件侧提前拦截。
-    json_schema: 'json_schema（结构化输出映射到 response_format）',
     n: 'n（候选数）不为 1',
     messages: 'messages（消息）缺失或为空',
 });
@@ -921,43 +927,36 @@ const SECTION_MAX_BYTES = 64;
 const SECTION_ENCODER = new TextEncoder();
 const PRESET_GLOBAL_ORDER_ID = 100001;
 
-// 调用一（主，出清单）提示词：plugin-batch.md B2 节 2026-11-19 版逐字。
-const ANTITRUNC_SECTIONS_PROMPT = '你是分节配置器。你的输出会作为节名单交给网关：网关把单次回复\n'
+// 一次出题提示词：plugin-batch.md B2 节 2026-12-19 修订版逐字。固定说明之
+// 后依次拼设置段（原样序列化，prompts / prompt_order 不重复放）与编号条目
+// 清单；两段各有字符预算，整段另受字符与转义字节双上限约束。
+const ANTITRUNC_PLAN_PROMPT_HEAD = '你是分节配置器。你的输出会作为节名单交给网关：网关把单次回复\n'
     + '按清单拆成多节，逐节生成、逐节交付给用户（每节约 800–1000 字），\n'
     + '使长回复不被截断、用户也无需等整篇写完。\n'
     + '\n'
-    + '依据该预设规划节名单：\n'
-    + '- 节数：按预设对单次回复体量的要求估算——总字数除以每节约 900 字、\n'
-    + '  向上取整；预设要求的固定部件（总结、选项等）计入总长。\n'
-    + '- 节名：描述该节承担的写作任务（铺垫、推进、收束一类），不写具体\n'
-    + '  剧情与专名——保持通用，预设内容小幅调整时名单依然适用。\n'
-    + '- 按叙事顺序排列，覆盖从开场到收束。\n'
+    + '依据该预设做两件事：\n'
+    + '- 节名单：节数按预设对单次回复体量的要求估算——总字数除以每节约\n'
+    + '  900 字、向上取整，预设要求的固定部件（总结、选项等）计入总长；\n'
+    + '  节名描述该节承担的写作任务（铺垫、推进、收束一类），不写具体剧情\n'
+    + '  与专名——保持通用，预设内容小幅调整时名单依然适用；按叙事顺序\n'
+    + '  排列，覆盖从开场到收束。\n'
+    + '- 条目分层：对下面条目清单（含已关闭的）逐条判断——修改或开关该\n'
+    + '  条目之后，现有的节名单是否需要重新规划？需要 → structural；\n'
+    + '  不需要 → content。（典型 structural：约定回复组成/固定部件、长度、\n'
+    + '  思考步骤、输出格式的条目。）\n'
     + '\n'
-    + '只输出 JSON：\n'
-    + '{"sections":["节名1","节名2"]}';
+    + '只输出 JSON。layers 的键＝条目编号，值只能是 structural 或 content；\n'
+    + '只需列出判为 content 的条目，未列出的按 structural 处理：\n'
+    + '{"sections":["节名1","节名2"],"layers":{"3":"content","17":"content"}}\n'
+    + '\n';
 
-// F3：调用一末尾的固定输入段（预设摘要 ≤16000 字符）。
-const ANTITRUNC_SECTIONS_INPUT_HEAD = '预设内容（可能被截断，≤16000 字符）：\n"""\n';
-const ANTITRUNC_SECTIONS_INPUT_TAIL = '\n"""';
+const ANTITRUNC_SETTINGS_INPUT_HEAD = `预设设置（原样，可能被截断，≤${ANTITRUNC_SETTINGS_INPUT_MAX_CHARS} 字符，截断处以〔已截断〕标记）：\n"""\n`;
+const ANTITRUNC_SETTINGS_INPUT_TAIL = '\n"""\n\n';
+const ANTITRUNC_ENTRIES_INPUT_HEAD = '条目清单（含已关闭；方括号里是条目编号；启用条目优先保留；放不下的\n'
+    + '条目不列出，截断处以〔已截断〕标记）：\n"""\n';
+const ANTITRUNC_ENTRIES_INPUT_TAIL = '\n"""';
 
-// 调用二（次，结构分层）提示词：plugin-batch.md B2 节（ac646e5）逐字。
-// 输入为全部条目（含已关闭）的编号清单；layers 的键＝清单里的条目编号。
-export const ANTITRUNC_LAYERS_TRUNCATED_MARK = '〔已截断〕';
-
-const ANTITRUNC_LAYERS_PROMPT_HEAD = '你是分类器。以下是角色扮演预设的编号条目清单（含已关闭的）。逐条\n'
-    + '判断：修改或开关该条目之后，现有的节名单是否需要重新规划？需要 →\n'
-    + 'structural；不需要 → content。值只能是 structural 或 content。\n'
-    + '（典型 structural：约定回复组成/固定部件、长度、思考步骤、输出格式\n'
-    + '的条目。）\n'
-    + '\n'
-    + '只输出 JSON，layers 的键＝条目编号：\n'
-    + '{"layers":{"0":"structural","1":"content"}}\n'
-    + '\n'
-    + '条目清单（含已关闭，启用条目优先保留；≤16000 字符，截断处以\n'
-    + '〔已截断〕标记）：\n'
-    + '"""\n';
-
-const ANTITRUNC_LAYERS_PROMPT_TAIL = '\n"""';
+export const ANTITRUNC_TRUNCATED_MARK = '〔已截断〕';
 
 /** @param {unknown} value */
 function setOwn(target, key, value) {
@@ -967,77 +966,6 @@ function setOwn(target, key, value) {
         configurable: true,
         writable: true,
     });
-}
-
-/** @param {unknown} value */
-function isString(value) {
-    return typeof value === 'string';
-}
-
-// ---- 摘要脱敏：key 名过滤 + 值模式替换（非穷尽，残余接受）----
-
-const PRESET_SUMMARY_DROP_KEYS = new Set([
-    'custom_url',
-    'custom_include_body',
-    'custom_include_headers',
-    'custom_exclude_body',
-    'proxy_password',
-    'reverse_proxy',
-]);
-const PRESET_SUMMARY_CREDENTIAL_RE = /key|token|secret|password|auth/i;
-
-const SECRET_VALUE_PATTERNS = Object.freeze([
-    [/Bearer\s+[^\s"'<>]+/gi, 'Bearer [REDACTED]'],
-    [/\b(?:api[_-]?key|key)\s*=\s*[^\s&"',;<>]+/gi, '[REDACTED]'],
-    [/\bsk-[A-Za-z0-9_-]{6,}\b/g, '[REDACTED]'],
-]);
-
-/**
- * 把字符串里的常见密钥形态替换为占位符。非穷尽；调用方不得据此认为摘要
- * 一定不含凭据（README 已登记预设内容出本机的残余接受）。
- * @param {unknown} text
- */
-export function redactSecretPatterns(text) {
-    if (typeof text !== 'string' || text.length === 0) return text;
-    let value = text;
-    for (const [pattern, replacement] of SECRET_VALUE_PATTERNS) {
-        value = value.replace(pattern, replacement);
-    }
-    return value;
-}
-
-function redactPresetValue(value, depth) {
-    if (depth > 6) return null;
-    if (Array.isArray(value)) {
-        return value.map((item) => redactPresetValue(item, depth + 1));
-    }
-    if (value !== null && typeof value === 'object') {
-        const out = {};
-        for (const [fieldName, fieldValue] of Object.entries(value)) {
-            if (PRESET_SUMMARY_DROP_KEYS.has(fieldName)
-                || PRESET_SUMMARY_CREDENTIAL_RE.test(fieldName)) {
-                continue;
-            }
-            setOwn(out, fieldName, redactPresetValue(fieldValue, depth + 1));
-        }
-        return out;
-    }
-    if (typeof value === 'string') {
-        return redactSecretPatterns(value);
-    }
-    if (typeof value === 'number' || typeof value === 'boolean' || value === null) {
-        return value;
-    }
-    return null;
-}
-
-/**
- * 摘要投影：先剔除凭据类字段名，再对字符串值做密钥形态替换。返回新对象，
- * 不改写入参。
- * @param {unknown} value
- */
-export function redactPresetForSummary(value) {
-    return redactPresetValue(value, 0);
 }
 
 // ---- 预设条目模型（依据 SillyTavern 1.17.0 预设结构）----
@@ -1108,30 +1036,11 @@ export function presetEntries(presetJson) {
     return entries;
 }
 
-// ---- 两段提示词构建器 ----
-
-/**
- * 调用一：规格原文 + F3 输入段。摘要超过 16000 字符截断，并在输入块末尾
- * （关闭三引号之前）追加〔已截断〕；规格提示词其余部分保持全文。
- * @param {unknown} presetSummary
- */
-export function buildSectionsPrompt(presetSummary) {
-    const raw = typeof presetSummary === 'string' ? presetSummary : '';
-    const truncated = raw.length > ANTITRUNC_SUMMARY_MAX_CHARS;
-    const summary = truncated ? raw.slice(0, ANTITRUNC_SUMMARY_MAX_CHARS) : raw;
-    const marker = truncated ? ANTITRUNC_LAYERS_TRUNCATED_MARK : '';
-    return `${ANTITRUNC_SECTIONS_PROMPT}\n\n${ANTITRUNC_SECTIONS_INPUT_HEAD}${summary}${marker}${ANTITRUNC_SECTIONS_INPUT_TAIL}`;
-}
-
-// 名称与内容共用同一脱敏入口：字符串没有字段名，key 名过滤不适用，
-// 但 sk-/Bearer/key=/api_key= 等值模式必须同样替换后再发送。
-function redactEntryText(value) {
-    return redactSecretPatterns(typeof value === 'string' ? value : '');
-}
+// ---- 一次出题提示词构建器 ----
 
 // 稳定下标＝条目在 entries（过滤后的全部条目，含已关闭）里的位置，layers
-// 持久化用它，开关条目之间不漂移。调用二清单的输出编号按输出顺序 0..n-1，
-// 并把启用条目排在前（预算截断时优先保留启用条目，规格要求）。
+// 持久化与提示词编号都用它，开关条目之间不漂移。条目清单把启用条目排在前
+// （预算截断时优先保留启用条目），但每行仍标自己的稳定下标。
 function layersEntryList(entries) {
     const list = [];
     if (!Array.isArray(entries)) return list;
@@ -1151,64 +1060,102 @@ function layersPriorityOrder(list) {
     return enabled.concat(disabled);
 }
 
-/**
- * 调用二输入：规格提示词 + 全部条目（含已关闭）的编号清单。清单编号按输出
- * 顺序 0..n-1（启用条目排在前），但插件仍按条目稳定下标保存 layers。
- * 清单预算默认 ≤16000 字符；启用条目优先保留，超预算处标〔已截断〕，其后
- * 条目不出现在清单（解析时默认 structural）。名称与内容经值模式脱敏后再发送。
- * 返回 prompt 与 truncatedIndexes（条目稳定下标；调用方解析 layers 时透传，
- * 强制截断条目按 structural 处理）。
- * @param {unknown} entries
- * @param {number} [maxChars]
- */
-export function buildLayersPromptWithMeta(entries, maxChars = ANTITRUNC_LAYERS_INPUT_MAX_CHARS) {
-    const budget = Number.isInteger(maxChars) && maxChars > 0
-        ? maxChars
-        : ANTITRUNC_LAYERS_INPUT_MAX_CHARS;
+// prompts / prompt_order 不放进设置段：条目在下面原样列出，重复放只会挤占
+// 预算。其余字段原样序列化（不脱敏，README 已披露会发往 api.apercus.ai）。
+function serializePresetSettings(presetJson) {
+    if (!isPlainObject(presetJson)) return '';
+    const settings = {};
+    for (const [key, value] of Object.entries(presetJson)) {
+        if (key === 'prompts' || key === 'prompt_order') continue;
+        setOwn(settings, key, value);
+    }
+    try {
+        const serialized = JSON.stringify(settings);
+        return typeof serialized === 'string' ? serialized : '';
+    } catch {
+        return '';
+    }
+}
+
+function escapedUtf8Bytes(text) {
+    return SECTION_ENCODER.encode(JSON.stringify(text)).length;
+}
+
+// 编号条目清单：每行 `[稳定下标]（启用/关闭）名称：内容`，启用条目在前。
+// 放不下的条目不列出并标〔已截断〕；返回截断条目稳定下标，解析时强制
+// structural（模型看不到的条目不能给出 content）。
+function buildEntryList(entries, maxChars) {
     const list = layersEntryList(entries);
     const order = layersPriorityOrder(list);
     const lines = [];
     const truncatedIndexes = [];
     let used = 0;
+    let truncated = false;
     for (let position = 0; position < order.length; position += 1) {
         const stableIndex = order[position];
         const entry = list[stableIndex];
-        const name = redactEntryText(typeof entry.name === 'string' ? entry.name : '');
-        const content = redactSecretPatterns(typeof entry.content === 'string' ? entry.content : '');
-        const prefix = `[${position}] ${name}：`;
-        const full = `${prefix}${content}\n`;
-        if (used + full.length <= budget) {
-            lines.push(full);
-            used += full.length;
+        const name = typeof entry.name === 'string' ? entry.name : '';
+        const content = typeof entry.content === 'string' ? entry.content : '';
+        const flag = entry.enabled === true ? '启用' : '关闭';
+        const line = `[${stableIndex}]（${flag}）${name}：${content}\n`;
+        if (used + line.length <= maxChars) {
+            lines.push(line);
+            used += line.length;
             continue;
         }
-        const marked = `${prefix}${ANTITRUNC_LAYERS_TRUNCATED_MARK}\n`;
-        if (used + marked.length <= budget) {
-            const available = budget - used - marked.length;
-            lines.push(`${prefix}${content.slice(0, Math.max(0, available))}${ANTITRUNC_LAYERS_TRUNCATED_MARK}\n`);
-        }
-        // 当前条目无论“放得下标记行”还是“连标记行都放不下”，都已被截断：
-        // stableIndex 必须进 truncatedIndexes（U8）。
-        truncatedIndexes.push(stableIndex);
-        // 截断点之后的条目都不进清单：全部按 structural 兜底，防止模型对
-        // 未列出的编号给出 content。
-        for (let rest = position + 1; rest < order.length; rest += 1) {
+        truncated = true;
+        for (let rest = position; rest < order.length; rest += 1) {
             truncatedIndexes.push(order[rest]);
         }
         break;
     }
-    const body = lines.join('').replace(/\n$/, '');
-    const prompt = ANTITRUNC_LAYERS_PROMPT_HEAD + body + ANTITRUNC_LAYERS_PROMPT_TAIL;
-    return { prompt, truncatedIndexes };
+    if (truncated && used + ANTITRUNC_TRUNCATED_MARK.length <= maxChars) {
+        lines.push(ANTITRUNC_TRUNCATED_MARK);
+    }
+    return { body: lines.join('').replace(/\n$/, ''), truncatedIndexes };
+}
+
+function assemblePlanPrompt(settings, entriesBody) {
+    return ANTITRUNC_PLAN_PROMPT_HEAD
+        + ANTITRUNC_SETTINGS_INPUT_HEAD + settings + ANTITRUNC_SETTINGS_INPUT_TAIL
+        + ANTITRUNC_ENTRIES_INPUT_HEAD + entriesBody + ANTITRUNC_ENTRIES_INPUT_TAIL;
 }
 
 /**
- * 兼容入口：只要调用二提示词字符串。
+ * 一次出题的完整提示词：固定说明＋预设设置（原样，≤8000 字符）＋编号条目
+ * 清单。整段 ≤32768 字符且 JSON 转义后 ≤60KiB（两个上限取先到的）：条目
+ * 清单的字符预算按剩余空间算，超出字节上限时二分收缩条目预算（启用条目
+ * 优先保留）。返回 prompt 与 truncatedIndexes（透传给 parsePlan）。
+ * @param {unknown} presetJson
  * @param {unknown} entries
- * @param {number} [maxChars]
  */
-export function buildLayersPrompt(entries, maxChars = ANTITRUNC_LAYERS_INPUT_MAX_CHARS) {
-    return buildLayersPromptWithMeta(entries, maxChars).prompt;
+export function buildPlanPrompt(presetJson, entries) {
+    const rawSettings = serializePresetSettings(presetJson);
+    const settings = rawSettings.length > ANTITRUNC_SETTINGS_INPUT_MAX_CHARS
+        ? rawSettings.slice(0, ANTITRUNC_SETTINGS_INPUT_MAX_CHARS) + ANTITRUNC_TRUNCATED_MARK
+        : rawSettings;
+    const fixedChars = assemblePlanPrompt(settings, '').length;
+    const charBudget = Math.max(0, ANTITRUNC_PLAN_PROMPT_MAX_CHARS - fixedChars);
+    const fits = (budget) => escapedUtf8Bytes(
+        assemblePlanPrompt(settings, buildEntryList(entries, budget).body),
+    ) <= ANTITRUNC_PLAN_PROMPT_MAX_ESCAPED_BYTES;
+    let low = 0;
+    let high = charBudget;
+    if (!fits(0)) {
+        low = 0;
+        high = 0;
+    } else {
+        while (low < high) {
+            const mid = Math.ceil((low + high) / 2);
+            if (fits(mid)) low = mid;
+            else high = mid - 1;
+        }
+    }
+    const listed = buildEntryList(entries, low);
+    return {
+        prompt: assemblePlanPrompt(settings, listed.body),
+        truncatedIndexes: listed.truncatedIndexes,
+    };
 }
 
 // ---- 校验器 / layers 解析 ----
@@ -1297,62 +1244,66 @@ export function parseSections(text) {
     return { ok: true, reason: null, sections };
 }
 
-/** 全部条目按 structural 处理的 layers（保守兜底；键＝条目编号）。 */
-export function allStructuralLayers(entries) {
-    const layers = {};
+/**
+ * layers 归一化（编号制）：键＝条目稳定下标（见 presetEntries）。只有字面
+ * 'content' 判为内容层；未列出、值非法、编号越界/非法、被输入截断的条目
+ * 一律 structural（保守取向：漏提醒是事故、多提醒只是烦一下）。
+ * @param {unknown} raw
+ * @param {unknown} entries
+ * @param {unknown} [truncatedIndexes]
+ */
+function normalizeLayers(raw, entries, truncatedIndexes) {
     const list = layersEntryList(entries);
+    const truncated = new Set();
+    if (Array.isArray(truncatedIndexes)) {
+        for (const index of truncatedIndexes) {
+            if (Number.isInteger(index) && index >= 0) truncated.add(index);
+        }
+    }
+    const layers = {};
     for (let index = 0; index < list.length; index += 1) {
-        setOwn(layers, String(index), 'structural');
+        const key = String(index);
+        const value = !truncated.has(index) && isPlainObject(raw) && Object.hasOwn(raw, key)
+            ? raw[key]
+            : undefined;
+        setOwn(layers, key, value === 'content' ? 'content' : 'structural');
     }
     return layers;
 }
 
 /**
- * layers 解析（编号制）：剥围栏 → JSON.parse → layers 普通对象；键＝调用二
- * 清单里的输出编号（0..n-1，启用条目在前），按编号映射回条目稳定下标保存。
- * 值只能是 structural / content（其他值按 structural）。非法/越界编号
- * （对不上条目）、缺失键、被输入截断的条目（options.truncatedIndexes 为
- * 稳定下标）一律 structural——conservative 取向一致。
- * 解析失败 → ok:false 且全 structural（由上层重试一次后按此结果使用）。
+ * 一次出题响应解析：剥围栏 → JSON.parse。sections 复用 parseSections 的
+ * 全部契约校验；layers 必须是普通对象。会报错的只有三种：JSON 解析失败、
+ * sections 不合约、layers 缺失或不是对象。layers 的值非法、编号越界、
+ * 条目没列出都按 structural，不报错。无回退名单、无默认名单。
  * @param {unknown} text
  * @param {unknown} entries
  * @param {{truncatedIndexes?: number[]}} [options]
  */
-export function parseLayers(text, entries, options) {
-    const list = layersEntryList(entries);
-    const order = layersPriorityOrder(list);
-    const truncated = new Set();
-    if (isPlainObject(options) && Array.isArray(options.truncatedIndexes)) {
-        for (const index of options.truncatedIndexes) {
-            if (Number.isInteger(index) && index >= 0) truncated.add(index);
-        }
+export function parsePlan(text, entries, options) {
+    const sections = parseSections(text);
+    if (!sections.ok) {
+        return { ok: false, reason: sections.reason, sections: [], layers: {} };
     }
-    const fallback = () => allStructuralLayers(entries);
-    if (typeof text !== 'string') return { ok: false, reason: 'layers_not_text', layers: fallback() };
-    const stripped = stripCodeFence(text);
-    if (stripped.length === 0) return { ok: false, reason: 'layers_empty', layers: fallback() };
+    // parseSections 已确认剥围栏后是可解析的 JSON 对象；这里再取一次 layers。
     let parsed;
     try {
-        parsed = JSON.parse(stripped);
+        parsed = JSON.parse(stripCodeFence(text));
     } catch {
-        return { ok: false, reason: 'layers_json_invalid', layers: fallback() };
+        return { ok: false, reason: 'plan_json_invalid', sections: [], layers: {} };
     }
     if (!isPlainObject(parsed) || !isPlainObject(parsed.layers)) {
-        return { ok: false, reason: 'layers_shape_invalid', layers: fallback() };
+        return { ok: false, reason: 'layers_shape_invalid', sections: [], layers: {} };
     }
-    const raw = parsed.layers;
-    const layers = {};
-    for (let position = 0; position < order.length; position += 1) {
-        const stableIndex = order[position];
-        const key = String(stableIndex);
-        if (truncated.has(stableIndex)) {
-            setOwn(layers, key, 'structural');
-            continue;
-        }
-        const value = Object.hasOwn(raw, String(position)) ? raw[String(position)] : undefined;
-        setOwn(layers, key, value === 'content' ? 'content' : 'structural');
-    }
-    return { ok: true, reason: null, layers };
+    const truncatedIndexes = isPlainObject(options) && Array.isArray(options.truncatedIndexes)
+        ? options.truncatedIndexes
+        : [];
+    return {
+        ok: true,
+        reason: null,
+        sections: sections.sections,
+        layers: normalizeLayers(parsed.layers, entries, truncatedIndexes),
+    };
 }
 
 // ---- 指纹（F1 分层方案）----
@@ -1377,27 +1328,10 @@ async function sha256Hex(text) {
 }
 
 /**
- * 分层指纹：哈希全部条目（含已关闭）的名称＋内容。只用于决定何时重跑调用二；
- * 任何名称/内容变动都会变（启用/关闭不变，故纯开关不重跑）。
- * @param {unknown} entries
- * @returns {Promise<string | null>}
- */
-export async function layeredFingerprint(entries) {
-    if (!Array.isArray(entries)) return null;
-    const parts = [];
-    for (const entry of entries) {
-        if (!isPlainObject(entry) || typeof entry.name !== 'string' || typeof entry.content !== 'string') {
-            return null;
-        }
-        parts.push(entryDigestPart(entry));
-    }
-    return sha256Hex(parts.join('\n'));
-}
-
-/**
  * 结构层指纹：哈希（启用中 ∩ structural）条目的名称＋内容。用于决定是否提醒
- * 重新生成。层按条目编号查（编号＝entries 过滤后数组下标，开关条目不改变
- * 编号）；缺失/非法标注、重名条目未标注的项一律按 structural。
+ * 重新生成缓存是否仍对应当前预设。层按条目编号查（编号＝entries 过滤后数组
+ * 下标，开关条目不改变编号）；缺失/非法标注、重名条目未标注的项一律按
+ * structural。
  * @param {unknown} entries
  * @param {unknown} layers
  * @returns {Promise<string | null>}
@@ -1428,23 +1362,13 @@ export async function structuralFingerprint(entries, layers) {
 
 // ---- 守卫矩阵 ----
 
-// 口径：api.md v1.32 放弃集原文（plugin-batch B2 ④，ac646e5）——
-// tools / functions / function_call / response_format 任一、n 存在且非字面 1、
-// messages 缺失·非数组·空。tool_choice 不在放弃集：网关激活时强制改写成
-// 自有工具、客户端值被覆盖，单独出现不触发。
-// json_schema 为插件自加（非 api.md 原文）：ST 1.17.0 后端会把 json_schema
-// 映射成上游 response_format（chat-completions.js:2362-2370），最终请求因此
-// 命中放弃集，必须在打包阶段拦住。
-const GUARD_BLOCKED_KEYS = Object.freeze([
-    'tools',
-    'functions',
-    'function_call',
-    'response_format',
-    'json_schema',
-]);
+// 2026-12-19 修订后，工具类字段（tools / tool_choice / functions /
+// function_call / response_format / json_schema）由插件并入本次请求副本的
+// custom_exclude_body 剥离，到不了网关，不再作为拦截条件。只剩 api.md v1.32
+// 放弃集里插件不剥离的两项：n 存在且非字面 1、messages 缺失·非数组·空。
 
 /**
- * 检查打包完的请求形态（不区分谁开的 tools）。命中 → ok:false + reason。
+ * 检查打包完的请求形态。命中 → ok:false + reason。
  * n 必须字面 1 或缺席。messages 默认必须存在且为非空数组（对齐 api.md 放弃集：
  * 缺失/非数组/空都触发）；合并体检查传 {requireMessages:false}，此时仅
  * “存在但非法”才触发。
@@ -1454,11 +1378,6 @@ const GUARD_BLOCKED_KEYS = Object.freeze([
 export function checkAntitruncGuards(settings, options) {
     if (!isPlainObject(settings)) {
         return { ok: false, reason: 'antitrunc_settings_invalid' };
-    }
-    for (const key of GUARD_BLOCKED_KEYS) {
-        if (settings[key] !== undefined) {
-            return { ok: false, reason: `antitrunc_guard_${key}` };
-        }
     }
     if (settings.n !== undefined && settings.n !== 1) {
         return { ok: false, reason: 'antitrunc_guard_n' };
@@ -1635,6 +1554,38 @@ export function mergeAntitruncBody(existingBodyString, sections, options) {
     return { ok: true, skipped: false, reason: null, body: JSON.stringify(merged) };
 }
 
+/**
+ * 把工具类顶层键并入 custom_exclude_body（ST 界面约定的 YAML 数组，一行一个
+ * 键）。用户已有内容原样保留；已在清单里的键不重复追加（重复注入是幂等的）。
+ * 非字符串且非空值无法安全拼接 → ok:false（调用方放弃注入，不覆盖用户内容）。
+ * @param {unknown} existingBody
+ * @param {readonly string[]} keys
+ */
+export function appendExcludeKeys(existingBody, keys) {
+    if (existingBody !== undefined && existingBody !== null && typeof existingBody !== 'string') {
+        return { ok: false, reason: 'antitrunc_exclude_body_invalid', body: existingBody };
+    }
+    const base = typeof existingBody === 'string' ? existingBody : '';
+    const lines = base.length > 0 ? base.split('\n') : [];
+    const present = new Set();
+    for (const line of lines) {
+        const trimmed = line.trim();
+        if (trimmed.length === 0) continue;
+        present.add(trimmed.startsWith('-') ? trimmed.slice(1).trim() : trimmed);
+    }
+    const appended = [];
+    if (Array.isArray(keys)) {
+        for (const key of keys) {
+            if (typeof key !== 'string' || key.length === 0 || present.has(key)) continue;
+            present.add(key);
+            appended.push(`- ${key}`);
+        }
+    }
+    if (appended.length === 0) return { ok: true, reason: null, body: base };
+    const prefix = base.length === 0 ? '' : (base.endsWith('\n') ? base : `${base}\n`);
+    return { ok: true, reason: null, body: `${prefix}${appended.join('\n')}` };
+}
+
 // ---- 面板五态 / 成本提示 ----
 
 /**
@@ -1667,29 +1618,33 @@ export const ANTITRUNC_CACHE_MAX_PER_PRESET = 3;
 export const ANTITRUNC_CACHE_MAX_GLOBAL = 20;
 
 /**
- * 按分层指纹查找缓存条目。缓存键是结构层指纹，命中后返回
- * { key, sections, layers, layeredFingerprint }；形态不符/名单非法 → null。
- * 调用方仍须复核当前预设的结构指纹与分层指纹（缓存命中竞态，评审 H）。
+ * 缓存查找（2026-12-19 修订）：只在本预设的条目里找，且要求「用该条目自己的
+ * layers 对当前条目算出的结构层指纹」等于它存放时的键。命中即有效；找不到
+ * 即过期（用户把条目改回去会重新命中，条目不同的预设不会命中同一条）。
+ * 形态不符/名单非法/指纹算不出 → null。调用方仍须在用之前重读一次预设再
+ * 比对（缓存命中竞态，评审 H）。
  * @param {unknown} cache
- * @param {unknown} layeredFingerprintValue
+ * @param {unknown} presetName
+ * @param {unknown} entries
+ * @returns {Promise<{key: string, sections: string[], layers: Record<string, string>, presetName: string, lastUsedAt: number} | null>}
  */
-export function findAntitruncCacheEntry(cache, layeredFingerprintValue) {
-    if (!isPlainObject(cache)
-        || typeof layeredFingerprintValue !== 'string'
-        || layeredFingerprintValue.length === 0) {
-        return null;
-    }
+export async function findAntitruncCacheEntry(cache, presetName, entries) {
+    if (!isPlainObject(cache) || !Array.isArray(entries) || entries.length === 0) return null;
+    const name = typeof presetName === 'string' ? presetName : '';
     for (const key of Object.keys(cache)) {
         const entry = cache[key];
         if (!isPlainObject(entry)) continue;
-        if (entry.layeredFingerprint !== layeredFingerprintValue) continue;
+        if (cacheEntryGroup(entry) !== name) continue;
         if (!isValidSectionList(entry.sections)) continue;
         if (!isPlainObject(entry.layers)) continue;
+        const structural = await structuralFingerprint(entries, entry.layers);
+        if (structural !== key) continue;
         return {
             key,
             sections: entry.sections.slice(),
             layers: { ...entry.layers },
-            layeredFingerprint: entry.layeredFingerprint,
+            presetName: name,
+            lastUsedAt: cacheEntryLastUsed(entry),
         };
     }
     return null;
@@ -1756,11 +1711,11 @@ export function enforceAntitruncCacheLimits(cache, limits) {
 }
 
 /**
- * 写缓存条目：仅接受合法名单 + 对象 layers + 非空 layeredFingerprint。
- * 同时记录 presetName（每预设上限分组）与 lastUsedAt（LRU），写后执行数量上限。
+ * 写缓存条目：仅接受合法名单 + 对象 layers。同时记录 presetName（每预设
+ * 上限分组）与 lastUsedAt（LRU）；数量上限在写入时执行（不依赖查找/清理）。
  * @param {Record<string, unknown>} cache
  * @param {unknown} structuralKey
- * @param {{sections?: unknown, layers?: unknown, layeredFingerprint?: unknown, presetName?: unknown, lastUsedAt?: unknown}} entry
+ * @param {{sections?: unknown, layers?: unknown, presetName?: unknown, lastUsedAt?: unknown}} entry
  * @param {{maxPerPreset?: number, maxGlobal?: number, now?: number}} [options]
  */
 export function writeAntitruncCacheEntry(cache, structuralKey, entry, options) {
@@ -1769,11 +1724,9 @@ export function writeAntitruncCacheEntry(cache, structuralKey, entry, options) {
     }
     if (!isPlainObject(entry) || !isValidSectionList(entry.sections)) return false;
     if (!isPlainObject(entry.layers)) return false;
-    if (typeof entry.layeredFingerprint !== 'string' || entry.layeredFingerprint.length === 0) return false;
     const written = {
         sections: entry.sections.slice(),
         layers: { ...entry.layers },
-        layeredFingerprint: entry.layeredFingerprint,
         lastUsedAt: typeof entry.lastUsedAt === 'number' && Number.isFinite(entry.lastUsedAt)
             ? entry.lastUsedAt
             : (isPlainObject(options) && typeof options.now === 'number' && Number.isFinite(options.now)
@@ -1797,23 +1750,6 @@ export function touchAntitruncCacheEntry(cache, structuralKey, now) {
     if (!isPlainObject(entry)) return false;
     entry.lastUsedAt = typeof now === 'number' && Number.isFinite(now) ? now : Date.now();
     return true;
-}
-
-/** 删除同一分层指纹下的旧缓存条目（避免同一预设多份）。返回删除数量。 */
-export function pruneAntitruncCache(cache, layeredFingerprintValue) {
-    if (!isPlainObject(cache) || typeof layeredFingerprintValue !== 'string'
-        || layeredFingerprintValue.length === 0) {
-        return 0;
-    }
-    let removed = 0;
-    for (const key of Object.keys(cache)) {
-        const entry = cache[key];
-        if (isPlainObject(entry) && entry.layeredFingerprint === layeredFingerprintValue) {
-            delete cache[key];
-            removed += 1;
-        }
-    }
-    return removed;
 }
 
 // ---- 注入目标闸（custom 源且固定网关域）----

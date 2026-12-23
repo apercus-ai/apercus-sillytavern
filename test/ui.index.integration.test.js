@@ -15,14 +15,14 @@ const path = require('node:path');
 const { pathToFileURL } = require('node:url');
 
 const ROUTE = '/api/plugins/apercus-gateway';
-const SECTIONS_TEXT = '{"sections":["开场","收束"]}';
-const LAYERS_TEXT = '{"layers":{"0":"structural","1":"content","2":"structural"}}';
+const PLAN_TEXT = '{"sections":["开场","收束"],"layers":{"0":"structural","1":"content","2":"structural"}}';
 
 let mod = null;
 let ctx = null;
 let toastr = null;
 let planCalls = [];
 let planQueue = [];
+let planSignals = [];
 let applyCalls = [];
 let releaseCalls = [];
 let queryFixtures = null;
@@ -463,6 +463,9 @@ async function fetchImpl(url, options) {
     }
     if (target === `${ROUTE}/plan`) {
         planCalls.push(JSON.parse(options.body));
+        planSignals.push(options && options.signal ? options.signal : null);
+        // 不设超时的用例在此挂起响应，模拟“请求一直在等”。
+        if (queryFixtures.planDeferred) await queryFixtures.planDeferred;
         const next = planQueue.shift();
         if (!next) {
             return jsonResponse(500, { error: { code: 'no_plan_script', message: '测试未预置 plan 响应' } });
@@ -611,6 +614,7 @@ function resetAll() {
     savedPreset = makeSettings();
     planCalls = [];
     planQueue = [];
+    planSignals = [];
     applyCalls = [];
     releaseCalls = [];
     queryFixtures = defaultQueryFixtures();
@@ -639,6 +643,7 @@ function resetAll() {
     delete queryFixtures.balanceDeferred;
     delete queryFixtures.statusDeferred;
     delete queryFixtures.connectStatusStatus;
+    delete queryFixtures.planDeferred;
     // 每个用例都从与默认 fetch fixture 一致的授权态起步；直接调用查询函数
     // 的用例不应继承上一条用例留下的 invalid / not_connected 状态。
     mod.state.status = { ok: true, value: statusPayload() };
@@ -677,6 +682,9 @@ function resetAll() {
     mod.state.wasAuthorized = false;
     mod.antitrunc.enabled = false;
     mod.antitrunc.lastInjectedBody = null;
+    mod.antitrunc.lastInjectedExcludeBody = null;
+    mod.antitrunc.excludeBodyBeforeInjection = null;
+    mod.antitrunc.excludeBodyBeforePresent = false;
     mod.antitrunc.guardBlocked = false;
     mod.antitrunc.guardReason = null;
     mod.antitrunc.guardToastShown = false;
@@ -699,9 +707,8 @@ async function enableAntitrunc() {
     await settle();
 }
 
-async function generate() {
-    planQueue.push({ text: SECTIONS_TEXT });
-    planQueue.push({ text: LAYERS_TEXT });
+async function generate(text) {
+    planQueue.push({ text: text || PLAN_TEXT });
     await mod.generateSections();
     await settle();
 }
@@ -788,24 +795,22 @@ test('readSelectedPreset prefers live chatCompletionSettings over the saved pres
     assert.equal(fallback.presetJson, savedPreset);
 });
 
-// ---------- 两次调用顺序 + 缓存 ----------
+// ---------- 一次出题 + 缓存 ----------
 
-test('generation runs call one (sections) then call two (layers) and stores the preset cache', async () => {
+test('one /plan call returns sections and layers together and stores the preset cache', async () => {
     resetAll();
     await enableAntitrunc();
     await generate();
 
-    assert.equal(planCalls.length, 2);
+    assert.equal(planCalls.length, 1);
     assert.ok(planCalls[0].prompt.startsWith('你是分节配置器。'));
     assert.ok(planCalls[0].prompt.includes('main-content'));
-    assert.ok(planCalls[0].prompt.includes('"sections"'));
-    assert.ok(planCalls[1].prompt.startsWith('你是分类器。'));
-    assert.ok(planCalls[1].prompt.includes('[0] Main：main-content'));
-    assert.ok(planCalls[1].prompt.includes('[2] Chat History：'));
+    assert.ok(planCalls[0].prompt.includes('[0]（启用）Main：main-content'));
+    assert.ok(planCalls[0].prompt.includes('"layers"'));
     assert.equal(planCalls[0].model, 'model-a');
-    assert.equal(planCalls[1].model, 'model-a');
 
     assert.deepEqual(mod.antitrunc.sections, ['开场', '收束']);
+    assert.deepEqual(mod.antitrunc.layers, { '0': 'structural', '1': 'content', '2': 'structural' });
     assert.equal(mod.antitrunc.cacheHit, true);
     assert.equal(mod.antitrunc.fingerprintExpired, false);
 
@@ -815,59 +820,120 @@ test('generation runs call one (sections) then call two (layers) and stores the 
     const entry = cache[keys[0]];
     assert.deepEqual(entry.sections, ['开场', '收束']);
     assert.equal(entry.presetName, 'Preset A');
-    assert.equal(entry.layeredFingerprint, mod.antitrunc.layeredFingerprint);
+    assert.equal(entry.layeredFingerprint, undefined);
     assert.equal(typeof entry.lastUsedAt, 'number');
 });
 
-// ---------- F1：内容层自动重分层、结构层转过期 ----------
+test('a fenced /plan reply is accepted', async () => {
+    resetAll();
+    await enableAntitrunc();
+    await generate(`\`\`\`json\n${PLAN_TEXT}\n\`\`\``);
+    assert.equal(planCalls.length, 1);
+    assert.equal(mod.antitrunc.cacheHit, true);
+});
 
-test('F1: content-layer edits rerun call two without changing sections; structural edits expire', async () => {
+test('a malformed /plan reply fails the panel without a second call or injection', async () => {
+    for (const text of [
+        '{"sections":["only-one"],"layers":{}}',
+        '{"sections":["A","B"]}',
+        '{"sections":["A","B"],"layers":[]}',
+        'not json',
+    ]) {
+        resetAll();
+        await enableAntitrunc();
+        planQueue.push({ text });
+        await mod.generateSections();
+        await settle();
+        assert.equal(planCalls.length, 1, text);
+        assert.equal(mod.antitrunc.generationFailed, true, text);
+        assert.equal(cachedEntries(), null, text);
+        const data = await inject(makeGenerateData());
+        assert.equal(data.custom_include_body, '', text);
+    }
+});
+
+test('illegal, out-of-range, and unlisted layers fall back to structural without error', async () => {
+    resetAll();
+    await enableAntitrunc();
+    await generate('{"sections":["A","B"],"layers":{"0":"bogus","2":"content","99":"content"}}');
+    assert.equal(mod.antitrunc.generationFailed, false);
+    assert.deepEqual(mod.antitrunc.layers, { '0': 'structural', '1': 'structural', '2': 'content' });
+});
+
+test('preset edits never call the model: content edits stay valid, structural edits expire', async () => {
     resetAll();
     await enableAntitrunc();
     await generate();
     const structuralBefore = mod.antitrunc.structuralFingerprint;
     const sectionsBefore = mod.antitrunc.sections.slice();
     planCalls = [];
+    toastr.messages.length = 0;
 
-    // 纯文风（content 层）改动 → 只重跑调用二，名单仍有效。
+    // 纯文风（content 层）改动 → 不调模型、不提醒。
     const style = ctx.chatCompletionSettings.prompts.find((item) => item.identifier === 'style');
     style.content = 'style-content-edited';
-    planQueue.push({ text: LAYERS_TEXT });
-    await mod.evaluateAntitrunc({ allowLayerRerun: true });
+    await mod.evaluateAntitrunc();
     await settle();
 
-    assert.equal(planCalls.length, 1);
-    assert.ok(planCalls[0].prompt.startsWith('你是分类器。'));
-    assert.equal(planCalls[0].prompt.includes('你是分节配置器。'), false);
+    assert.equal(planCalls.length, 0);
     assert.equal(mod.antitrunc.structuralFingerprint, structuralBefore);
     assert.deepEqual(mod.antitrunc.sections, sectionsBefore);
     assert.equal(mod.antitrunc.cacheHit, true);
-    planCalls = [];
+    assert.equal(mod.antitrunc.fingerprintExpired, false);
+    assert.equal(toastr.messages.filter((item) => item.kind === 'warning').length, 0);
 
-    // 结构层条目改动 → 指纹变化、面板转“过期”、注入暂停。
+    // 结构层条目改动 → 同样不调模型，但面板转“过期”、注入暂停。
     const main = ctx.chatCompletionSettings.prompts.find((item) => item.identifier === 'main');
     main.content = 'main-content-edited';
-    planQueue.push({ text: LAYERS_TEXT });
-    await mod.evaluateAntitrunc({ allowLayerRerun: true });
+    await mod.evaluateAntitrunc();
     await settle();
 
-    assert.equal(planCalls.length, 1);
-    assert.notEqual(mod.antitrunc.structuralFingerprint, structuralBefore);
+    assert.equal(planCalls.length, 0);
     assert.equal(mod.antitrunc.cacheHit, false);
     assert.equal(mod.antitrunc.fingerprintExpired, true);
+    assert.ok(mod.els.antitruncState.textContent.includes('过期'));
 });
 
-test('cache-hit race: a preset edit during evaluation is treated as expired, not valid', async () => {
+test('reverting an entry re-hits the cache; another preset never shares it', async () => {
+    resetAll();
+    await enableAntitrunc();
+    await generate();
+    planCalls = [];
+    const main = ctx.chatCompletionSettings.prompts.find((item) => item.identifier === 'main');
+    const original = main.content;
+
+    main.content = 'main-changed';
+    await mod.evaluateAntitrunc();
+    await settle();
+    assert.equal(mod.antitrunc.fingerprintExpired, true);
+
+    main.content = original;
+    await mod.evaluateAntitrunc();
+    await settle();
+    assert.equal(mod.antitrunc.cacheHit, true);
+    assert.equal(mod.antitrunc.fingerprintExpired, false);
+
+    // 同名内容但换了预设名：不命中同一条缓存。
+    selectedName = 'Preset B';
+    await mod.evaluateAntitrunc();
+    await settle();
+    assert.equal(mod.antitrunc.cacheHit, false);
+    selectedName = 'Preset A';
+
+    assert.equal(planCalls.length, 0);
+});
+
+test('cache-hit race: a structural edit during evaluation is treated as expired, not valid', async () => {
     resetAll();
     await enableAntitrunc();
     await generate();
     planCalls = [];
 
-    // evaluateAntitrunc 同步读入 entries 后在指纹哈希处让出；此时改活动设置，
+    // evaluateAntitrunc 读入 entries 后在指纹哈希处让出；此时改活动设置，
     // 命中缓存的分支必须用“当前预设”复核，不能把旧指纹当成有效。
-    const pending = mod.evaluateAntitrunc({ allowLayerRerun: false });
-    const style = ctx.chatCompletionSettings.prompts.find((item) => item.identifier === 'style');
-    style.content = 'raced-style-edit';
+    const pending = mod.evaluateAntitrunc();
+    const main = ctx.chatCompletionSettings.prompts.find((item) => item.identifier === 'main');
+    main.content = 'raced-main-edit';
     await pending;
     await settle();
 
@@ -876,7 +942,7 @@ test('cache-hit race: a preset edit during evaluation is treated as expired, not
     assert.equal(mod.antitrunc.fingerprintExpired, true);
 });
 
-test('cache-hit branch rejects an entry whose structural key does not match current content', async () => {
+test('cache lookup rejects an entry whose structural key does not match current content', async () => {
     resetAll();
     await enableAntitrunc();
     await generate();
@@ -886,7 +952,7 @@ test('cache-hit branch rejects an entry whose structural key does not match curr
     delete cache[key];
     planCalls = [];
 
-    await mod.evaluateAntitrunc({ allowLayerRerun: false });
+    await mod.evaluateAntitrunc();
     await settle();
 
     assert.equal(planCalls.length, 0);
@@ -901,10 +967,7 @@ test('repeated structural edits keep only the newest 3 cache entries for the pre
     for (let index = 0; index < 4; index += 1) {
         const main = ctx.chatCompletionSettings.prompts.find((item) => item.identifier === 'main');
         main.content = `main-structural-edit-${index}`;
-        planQueue.push({ text: SECTIONS_TEXT });
-        planQueue.push({ text: LAYERS_TEXT });
-        await mod.generateSections();
-        await settle();
+        await generate();
         structuralKeys.push(mod.antitrunc.structuralFingerprint);
     }
     const cache = cachedEntries();
@@ -914,51 +977,25 @@ test('repeated structural edits keep only the newest 3 cache entries for the pre
     assert.equal(Object.hasOwn(cache, structuralKeys[3]), true);
 });
 
-test('expired cache: stale injected keys are cleaned before the injection is skipped', async () => {
+test('reordering prompt_order alone expires the cache without calling the model (U5)', async () => {
     resetAll();
     await enableAntitrunc();
     await generate();
-    const injected = await inject(makeGenerateData());
-    const body = injected.custom_include_body;
-    assert.equal(typeof body, 'string');
-    assert.ok(body.length > 0);
-
-    // 结构层改动 → 缓存失效；携带上次 body 的生成应清理旧键并保持不注入。
-    const main = ctx.chatCompletionSettings.prompts.find((item) => item.identifier === 'main');
-    main.content = 'main-expired-edit';
-    const data = await inject(makeGenerateData({ custom_include_body: body }));
-    assert.equal(data.custom_include_body, '');
-    assert.equal(mod.antitrunc.lastInjectedBody, null);
-    assert.ok(mod.els.antitruncNote.textContent.includes('未生成或已过期'));
-});
-
-test('reordering prompt_order alone changes both fingerprints and expires the cache (U5)', async () => {
-    resetAll();
-    await enableAntitrunc();
-    await generate();
-    const layeredBefore = mod.antitrunc.layeredFingerprint;
-    const structuralBefore = mod.antitrunc.structuralFingerprint;
-    assert.equal(typeof layeredBefore, 'string');
-    assert.equal(typeof structuralBefore, 'string');
     planCalls = [];
 
     // 只拖动执行顺序，prompts 内容/启用状态完全不变。
     const order = ctx.chatCompletionSettings.prompt_order[0].order;
     ctx.chatCompletionSettings.prompt_order[0].order = [order[1], order[0], order[2]];
-    planQueue.push({ text: LAYERS_TEXT });
-    await mod.evaluateAntitrunc({ allowLayerRerun: true });
+    await mod.evaluateAntitrunc();
     await settle();
 
-    assert.equal(planCalls.length, 1);
-    assert.ok(planCalls[0].prompt.startsWith('你是分类器。'));
-    assert.notEqual(mod.antitrunc.layeredFingerprint, layeredBefore);
-    assert.notEqual(mod.antitrunc.structuralFingerprint, structuralBefore);
+    assert.equal(planCalls.length, 0);
     assert.equal(mod.antitrunc.cacheHit, false);
     assert.equal(mod.antitrunc.fingerprintExpired, true);
     assert.ok(mod.els.antitruncState.textContent.includes('过期'));
 });
 
-// ---------- 守卫 + 清理 + toast ----------
+// ---------- 注入：守卫 + 清理 + 工具声明剥离 ----------
 
 test('injection writes both keys, cleans stale keys on toggle-off, and never touches user-edited bodies', async () => {
     resetAll();
@@ -995,14 +1032,14 @@ test('injection writes both keys, cleans stale keys on toggle-off, and never tou
     assert.equal(mod.antitrunc.lastInjectedBody, null);
     ctx.chatCompletionSettings.custom_url = originalUrl;
 
-    // 重新注入后，守卫触发同样先清理旧键。
+    // 重新注入后，守卫触发（n 非 1）同样先清理旧键。
     const third = await inject(makeGenerateData());
     const guarded = await inject(makeGenerateData({
         custom_include_body: third.custom_include_body,
-        tools: [],
+        n: 2,
     }));
     assert.equal(guarded.custom_include_body, '');
-    assert.equal(mod.antitrunc.guardReason, 'antitrunc_guard_tools');
+    assert.equal(mod.antitrunc.guardReason, 'antitrunc_guard_n');
 
     // 重新注入后，用户改过其他字段的 body 不匹配旧键 → 不触碰。
     await inject(makeGenerateData()); // 清除守卫态并写入新的 lastInjectedBody
@@ -1018,6 +1055,97 @@ test('injection writes both keys, cleans stale keys on toggle-off, and never tou
     const untouched = await inject(makeGenerateData({ custom_include_body: userEdited }));
     assert.equal(untouched.custom_include_body, userEdited);
     assert.equal(mod.antitrunc.lastInjectedBody, fourth.custom_include_body);
+});
+
+test('injection merges the six tool keys into custom_exclude_body and keeps user content', async () => {
+    resetAll();
+    await enableAntitrunc();
+    await generate();
+    const userLine = '- stream_options';
+    const data = await inject(makeGenerateData({
+        custom_exclude_body: userLine,
+        tools: [{ type: 'function' }],
+        tool_choice: 'auto',
+        response_format: { type: 'json_object' },
+        json_schema: { name: 'x' },
+        functions: [],
+        function_call: 'auto',
+    }));
+    // 工具类字段不再触发守卫：include body 照常注入。
+    assert.ok(data.custom_include_body.length > 0);
+    const lines = data.custom_exclude_body.split('\n');
+    assert.equal(lines[0], userLine);
+    for (const key of ['tools', 'tool_choice', 'response_format', 'json_schema', 'functions', 'function_call']) {
+        assert.equal(lines.filter((line) => line === `- ${key}`).length, 1, key);
+    }
+    // 不写回酒馆设置。
+    assert.equal(Object.hasOwn(ctx.chatCompletionSettings, 'custom_exclude_body'), false);
+});
+
+test('re-injecting the same request does not duplicate exclude lines', async () => {
+    resetAll();
+    await enableAntitrunc();
+    await generate();
+    const first = await inject(makeGenerateData({ custom_exclude_body: '- keep\n- tools' }));
+    assert.ok(first.custom_exclude_body.startsWith('- keep\n- tools\n'));
+    assert.equal(first.custom_exclude_body.split('\n').filter((line) => line === '- tools').length, 1);
+    const second = await inject(makeGenerateData({ custom_exclude_body: first.custom_exclude_body }));
+    assert.equal(second.custom_exclude_body, first.custom_exclude_body);
+    assert.equal(second.custom_exclude_body.split('\n').filter((line) => line === '- tools').length, 1);
+});
+
+test('every early-return path restores custom_exclude_body to its pre-injection value', async () => {
+    resetAll();
+    await enableAntitrunc();
+    await generate();
+    const original = '- user-line';
+    const freshInjected = async () => {
+        const data = await inject(makeGenerateData({ custom_exclude_body: original }));
+        assert.notEqual(data.custom_exclude_body, original);
+        return data.custom_exclude_body;
+    };
+
+    // 1) 关掉防截断。
+    let injected = await freshInjected();
+    mod.els.antitruncToggle.checked = false;
+    mod.onAntitruncToggleChange();
+    await settle();
+    assert.equal((await inject(makeGenerateData({ custom_exclude_body: injected }))).custom_exclude_body, original);
+    mod.els.antitruncToggle.checked = true;
+    mod.onAntitruncToggleChange();
+    await settle();
+
+    // 2) 守卫不过（n 非 1）。
+    injected = await freshInjected();
+    assert.equal((await inject(makeGenerateData({ custom_exclude_body: injected, n: 2 }))).custom_exclude_body, original);
+
+    // 3) 非网关目标。
+    injected = await freshInjected();
+    const url = ctx.chatCompletionSettings.custom_url;
+    ctx.chatCompletionSettings.custom_url = 'https://evil.example/v1';
+    assert.equal((await inject(makeGenerateData({
+        custom_url: 'https://evil.example/v1',
+        custom_exclude_body: injected,
+    }))).custom_exclude_body, original);
+    ctx.chatCompletionSettings.custom_url = url;
+
+    // 4) 清单过期（结构层条目改动）。
+    injected = await freshInjected();
+    const main = ctx.chatCompletionSettings.prompts.find((item) => item.identifier === 'main');
+    main.content = 'main-after-injection';
+    assert.equal((await inject(makeGenerateData({ custom_exclude_body: injected }))).custom_exclude_body, original);
+
+    // 原本没有该键：早退后整个键被删掉，不留下空串。
+    resetAll();
+    await enableAntitrunc();
+    await generate();
+    const withKey = await inject(makeGenerateData());
+    assert.equal(typeof withKey.custom_exclude_body, 'string');
+    mod.els.antitruncToggle.checked = false;
+    mod.onAntitruncToggleChange();
+    await settle();
+    const restored = await inject(makeGenerateData({ custom_exclude_body: withKey.custom_exclude_body }));
+    assert.equal(Object.hasOwn(restored, 'custom_exclude_body'), false);
 });
 
 test('user-owned same-name keys with different values win over injection (U6)', async () => {
@@ -1050,13 +1178,12 @@ test('three gates: no injection when disconnected, non-gateway target, guard, or
     assert.equal(nonGateway.custom_include_body, '');
     ctx.chatCompletionSettings.custom_url = originalUrl;
 
-    // 守卫：tools 触发，不写入，状态条按 reason 显示 tools。
-    const guarded = await inject(makeGenerateData({ tools: [{ type: 'function' }] }));
+    // 守卫：n 非 1 触发，不写入，状态条按 reason 显示 n。
+    const guarded = await inject(makeGenerateData({ n: 2 }));
     assert.equal(guarded.custom_include_body, '');
     assert.equal(mod.antitrunc.guardBlocked, true);
-    assert.equal(mod.antitrunc.guardReason, 'antitrunc_guard_tools');
-    assert.ok(mod.els.antitruncState.textContent.includes('tools'));
-    assert.equal(mod.els.antitruncState.textContent.includes('函数调用开启'), false);
+    assert.equal(mod.antitrunc.guardReason, 'antitrunc_guard_n');
+    assert.ok(mod.els.antitruncState.textContent.includes('n（候选数）'));
 
     // 守卫解除后，清单失效（无缓存）→ 不注入，也不写默认名单。
     ctx.extensionSettings = {};
@@ -1105,20 +1232,53 @@ test('first guard toast is reason-specific and only shown once until guards clea
     await enableAntitrunc();
     await generate();
 
-    await inject(makeGenerateData({ tools: [] }));
-    await inject(makeGenerateData({ tools: [] }));
+    await inject(makeGenerateData({ n: 2 }));
+    await inject(makeGenerateData({ n: 2 }));
     let guardToasts = toastr.messages.filter((item) => item.kind === 'warning'
-        && item.message.includes('tools（工具）'));
+        && item.message.includes('n（候选数）不为 1'));
     assert.equal(guardToasts.length, 1);
     assert.equal(mod.antitrunc.guardToastShown, true);
 
     // 守卫通过 → 重置首次标记；再次触发再次 toast。
     await inject(makeGenerateData());
     assert.equal(mod.antitrunc.guardBlocked, false);
-    await inject(makeGenerateData({ functions: [] }));
+    await inject(makeGenerateData({ messages: [] }));
     guardToasts = toastr.messages.filter((item) => item.kind === 'warning'
-        && item.message.includes('functions（函数）'));
+        && item.message.includes('messages（消息）缺失或为空'));
     assert.equal(guardToasts.length, 1);
+});
+
+test('/plan installs no timeout timer: walking the old 10 seconds never aborts it', async () => {
+    resetAll();
+    await enableAntitrunc();
+    const timers = [];
+    const realSet = globalThis.window.setTimeout;
+    const realClear = globalThis.window.clearTimeout;
+    globalThis.window.setTimeout = (handler, ms) => {
+        timers.push({ handler, ms });
+        return timers.length;
+    };
+    globalThis.window.clearTimeout = () => {};
+    let resolvePlan;
+    queryFixtures.planDeferred = new Promise((resolve) => { resolvePlan = resolve; });
+    planQueue.push({ text: PLAN_TEXT });
+    try {
+        const pending = mod.generateSections();
+        for (let index = 0; index < 3; index += 1) await tick();
+        assert.equal(planSignals.length, 1);
+        assert.equal(planSignals[0], null);
+        // 走过原来的 10 秒（以及旧的 65 秒）：根本没有计时器可触发。
+        const oldTimers = timers.filter((item) => item.ms === 10000 || item.ms === 65000);
+        assert.equal(oldTimers.length, 0);
+        for (const timer of oldTimers) timer.handler();
+        resolvePlan();
+        await pending;
+        await settle();
+        assert.equal(mod.antitrunc.cacheHit, true);
+    } finally {
+        globalThis.window.setTimeout = realSet;
+        globalThis.window.clearTimeout = realClear;
+    }
 });
 
 test('max_tokens below the section floor offers and applies the suggested value within budget (U3)', async () => {

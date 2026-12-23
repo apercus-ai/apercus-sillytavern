@@ -25,10 +25,12 @@
  *   fallback). B2 planning reuses the same custom_model.
  * - B3 metering: balance rows plus H/K (display-only) and an estimated context
  *   meter (used / limit) colored against H. Estimation never blocks generation.
- * - B2 anti-truncation (default off): a manual two-call flow (section list, then
- *   numbered structural layers) uses the plugin /plan route; injection writes only
- *   the two request-scoped apercus_antitrunc keys into custom_include_body at
- *   CHAT_COMPLETION_SETTINGS_READY. No fallback list, no silent default.
+ * - B2 anti-truncation (default off): one manual /plan call produces the section
+ *   list and the entry layers together (via the plugin /plan route, no timeout);
+ *   injection writes only the two request-scoped apercus_antitrunc keys into
+ *   custom_include_body and merges tool-declaration keys into the request copy's
+ *   custom_exclude_body at CHAT_COMPLETION_SETTINGS_READY. No fallback list, no
+ *   silent default, and preset edits never trigger a model call.
  * - All remote strings are assigned with textContent. No HTML string sinks,
  *   no browser storage, and no credentials or raw keys are persisted.
  */
@@ -43,9 +45,6 @@ import * as L from './logic.mjs';
 
 const ROUTE = '/api/plugins/apercus-gateway';
 const STATUS_KEYS = L.STATUS_PROTOCOLS;
-// 服务端单次上游上限 30s 且超时后重试一次；浏览器端取 65s 覆盖最坏
-// 60s，否则 UI 先 abort，服务端重试结果到不了页面。正常一次约 20–30s。
-const PLAN_TIMEOUT_MS = 65000;
 // 浮层定位参数。style.css 里的 72px / 70vh 只是脚本定位前的兜底，
 // 打开后由 positionPopover 写内联样式覆盖。
 const POPOVER_EDGE_GAP_PX = 8;
@@ -138,8 +137,6 @@ const antitrunc = {
     generating: false,
     evaluating: false,
     evaluatePending: false,
-    // 已经为哪个分层指纹跑过调用二：避免同一预设内容反复触发自动重分层。
-    rerunLayered: null,
     // 生成期间预设被切换：完成后重新评估当前预设。
     refreshAfterGeneration: false,
     // 生成失败标记（面板五态之一）；成功后清除。
@@ -150,14 +147,18 @@ const antitrunc = {
     guardToastShown: false,
     // 最近一次成功写入的完整 custom_include_body；只存内存，用于识别插件旧键。
     lastInjectedBody: null,
+    // 最近一次写入的 custom_exclude_body 与其注入前的原值：提前返回/关闭分段时
+    // 只还原这份副本，不写回酒馆设置（做法同 lastInjectedBody）。
+    lastInjectedExcludeBody: null,
+    excludeBodyBeforeInjection: null,
+    excludeBodyBeforePresent: false,
     // max_tokens 地板提示的一次性 toast 去重值。
     floorToastValue: null,
     presetName: null,
     sections: null,
     layers: null,
-    // 当前结构指纹 / 当前分层指纹 / 当前 sections 对应的缓存键。
+    // 当前结构指纹 / 当前 sections 对应的缓存键。
     structuralFingerprint: null,
-    layeredFingerprint: null,
     sectionsKey: null,
     cacheHit: false,
     fingerprintExpired: false,
@@ -1500,11 +1501,15 @@ function openPanel() {
 }
 
 async function request(path, options = {}) {
-    const controller = new AbortController();
+    // 只有超时是有限数才建计时器与 AbortController：/plan 传 Infinity（不设
+    // 超时，由用户手动重试），其余请求不传时仍是 10 秒。
     const timeoutMs = typeof options.timeoutMs === 'number' && options.timeoutMs > 0
         ? options.timeoutMs
         : 10000;
-    const timer = window.setTimeout(() => controller.abort(), timeoutMs);
+    const controller = Number.isFinite(timeoutMs) ? new AbortController() : null;
+    const timer = controller === null
+        ? null
+        : window.setTimeout(() => controller.abort(), timeoutMs);
     try {
         const headers = ctx && typeof ctx.getRequestHeaders === 'function'
             ? ctx.getRequestHeaders()
@@ -1512,7 +1517,7 @@ async function request(path, options = {}) {
         const response = await fetch(`${ROUTE}${path}`, {
             method: options.method || 'GET',
             headers,
-            signal: controller.signal,
+            signal: controller === null ? undefined : controller.signal,
             body: options.body,
         });
         const text = await response.text();
@@ -1540,7 +1545,7 @@ async function request(path, options = {}) {
             },
         };
     } finally {
-        window.clearTimeout(timer);
+        if (timer !== null) window.clearTimeout(timer);
     }
 }
 
@@ -3319,16 +3324,6 @@ function readSelectedPreset() {
     return { name, presetJson };
 }
 
-function presetSummary(presetJson) {
-    try {
-        // 白名单投影：剔除凭据类字段名，并对字符串值做密钥形态替换后再序列化。
-        const serialized = JSON.stringify(L.redactPresetForSummary(presetJson));
-        return typeof serialized === 'string' ? serialized : '';
-    } catch {
-        return '';
-    }
-}
-
 function readSectionsCache() {
     const root = ctx && isPlainObj(ctx.extensionSettings) ? ctx.extensionSettings : null;
     if (!root) return null;
@@ -3408,17 +3403,15 @@ async function clearCustomUrlAfterLoginClear(force) {
     }
 }
 
-// 唯一持久化键：sectionsCache[结构层指纹] = {sections, layers, layeredFingerprint,
-// presetName, lastUsedAt}（明文、非敏感；凭据与 key 绝不进 extensionSettings）。
-// 每预设 ≤3 条、全局 ≤20 条由 logic 按 lastUsedAt LRU 淘汰。
+// 唯一持久化键：sectionsCache[结构层指纹] = {sections, layers, presetName,
+// lastUsedAt}（明文、非敏感；凭据与 key 绝不进 extensionSettings）。
+// 每预设 ≤3 条、全局 ≤20 条由 logic 在写入时按 lastUsedAt LRU 淘汰。
 function saveCacheEntry(structuralKey, entry, presetName) {
     const cache = ensureSectionsCache();
     if (!cache) return false;
-    L.pruneAntitruncCache(cache, entry.layeredFingerprint);
     const written = L.writeAntitruncCacheEntry(cache, structuralKey, {
         sections: entry.sections,
         layers: entry.layers,
-        layeredFingerprint: entry.layeredFingerprint,
         presetName: typeof presetName === 'string' ? presetName : undefined,
         lastUsedAt: Date.now(),
     });
@@ -3436,13 +3429,14 @@ function touchCacheEntry(cache, structuralKey) {
     }
 }
 
-// 重新读取当前预设并计算分层指纹，用于缓存命中后的竞态复核（评审 H）。
-async function currentPresetLayeredFingerprint(expectedName) {
+// 重新读取当前预设并用给定 layers 计算结构层指纹，用于缓存命中后的竞态复核
+// （评审 H）：读取/等待期间预设可能已变。
+async function currentPresetStructuralFingerprint(expectedName, layers) {
     const current = readSelectedPreset();
     if (!current || current.name !== expectedName) return null;
     const entries = L.presetEntries(current.presetJson);
     if (entries.length === 0) return null;
-    return L.layeredFingerprint(entries);
+    return L.structuralFingerprint(entries, layers);
 }
 
 function agToast(kind, message) {
@@ -3537,9 +3531,7 @@ function resetAntitruncView() {
     antitrunc.sections = null;
     antitrunc.layers = null;
     antitrunc.structuralFingerprint = null;
-    antitrunc.layeredFingerprint = null;
     antitrunc.sectionsKey = null;
-    antitrunc.rerunLayered = null;
     antitrunc.cacheHit = false;
     antitrunc.fingerprintExpired = false;
     antitrunc.generationFailed = false;
@@ -3547,41 +3539,26 @@ function resetAntitruncView() {
     renderAntitrunc();
 }
 
-function applyCachedView(name, cached, structural, layered) {
+// 缓存条目展示：结构指纹与存放键一致 → 有效；否则（竞态/结构变动）展示已有
+// 名单但标“过期”，注入暂停（评审 H）。
+function applyAntitruncView(name, cached, structural, expired) {
     antitrunc.presetName = name;
     antitrunc.sections = cached.sections.slice();
     antitrunc.layers = { ...cached.layers };
     antitrunc.structuralFingerprint = structural;
-    antitrunc.layeredFingerprint = layered;
     antitrunc.sectionsKey = cached.key;
-    antitrunc.rerunLayered = layered;
-    antitrunc.cacheHit = typeof structural === 'string' && structural === cached.key
-        && cached.layeredFingerprint === layered;
-    antitrunc.fingerprintExpired = !antitrunc.cacheHit;
+    antitrunc.cacheHit = !expired;
+    antitrunc.fingerprintExpired = expired;
     antitrunc.generationFailed = false;
     antitrunc.suggestedMaxTokens = null;
     renderAntitrunc();
 }
 
-// 缓存命中竞态/结构变动：展示已有名单但标记“过期”，注入暂停（评审 H）。
-function applyStaleView(name, cached, structural, layered) {
-    antitrunc.presetName = name;
-    antitrunc.sections = cached.sections.slice();
-    antitrunc.layers = { ...cached.layers };
-    antitrunc.structuralFingerprint = structural;
-    antitrunc.layeredFingerprint = layered;
-    antitrunc.sectionsKey = cached.key;
-    antitrunc.rerunLayered = null;
-    antitrunc.cacheHit = false;
-    antitrunc.fingerprintExpired = true;
-    antitrunc.generationFailed = false;
-    antitrunc.suggestedMaxTokens = null;
-    renderAntitrunc();
-}
-
-// 惰性评估：读取当前预设 → 分层指纹 → 缓存命中/过期 → 必要时按 F1 重跑调用二。
-// 任何异常只影响提醒，不打断生成。另有 in-flight 闸：同一时刻只跑一次评估。
-async function evaluateAntitrunc(options = {}) {
+// 惰性评估：读取当前预设 → 用缓存条目自己的 layers 对当前条目算结构层指纹
+// → 与它存放时的键精确比对（命中即有效，找不到即过期；用户把条目改回去会
+// 重新命中）。预设变化不调模型；任何异常只影响提醒，不打断生成。另有
+// in-flight 闸：同一时刻只跑一次评估。
+async function evaluateAntitrunc() {
     if (!antitrunc.supported || !els) return;
     if (antitrunc.generating) return;
     if (antitrunc.evaluating) {
@@ -3602,40 +3579,23 @@ async function evaluateAntitrunc(options = {}) {
             resetAntitruncView();
             return;
         }
-        const layered = await L.layeredFingerprint(entries);
-        if (!layered) {
-            resetAntitruncView();
-            return;
-        }
-        if (seq !== evaluateSeq) return;
-
         const cache = readSectionsCache();
-        const cached = L.findAntitruncCacheEntry(cache, layered);
+        const cached = await L.findAntitruncCacheEntry(cache, preset.name, entries);
+        if (seq !== evaluateSeq) return;
         if (cached) {
-            const structural = await L.structuralFingerprint(entries, cached.layers);
+            // 命中后复核：读取/等待期间预设可能已变（评审 H）。
+            const freshStructural = await currentPresetStructuralFingerprint(preset.name, cached.layers);
             if (seq !== evaluateSeq) return;
-            // 命中后复核当前预设的分层/结构指纹，读取期间预设可能已变（评审 H）。
-            const freshLayered = await currentPresetLayeredFingerprint(preset.name);
-            if (seq !== evaluateSeq) return;
-            if (structural !== cached.key || cached.layeredFingerprint !== layered || freshLayered !== layered) {
-                applyStaleView(preset.name, cached, structural, layered);
+            if (freshStructural !== cached.key) {
+                applyAntitruncView(preset.name, cached, freshStructural, true);
                 return;
             }
             touchCacheEntry(cache, cached.key);
-            applyCachedView(preset.name, cached, structural, layered);
+            applyAntitruncView(preset.name, cached, cached.key, false);
             return;
         }
-
-        const samePreset = antitrunc.presetName !== null && antitrunc.presetName === preset.name;
-        if (samePreset && antitrunc.layers
-            && options.allowLayerRerun !== false
-            && antitrunc.rerunLayered !== layered) {
-            await rerunLayersForPreset(preset, entries, layered, seq);
-            return;
-        }
-        if (samePreset && antitrunc.sections) {
-            // 预设有变动但当前不能/无需重跑调用二：按过期处理，注入暂停。
-            antitrunc.layeredFingerprint = layered;
+        if (antitrunc.presetName === preset.name && Array.isArray(antitrunc.sections)) {
+            // 同一预设下没有精确命中的条目：按过期处理，注入暂停。
             antitrunc.cacheHit = false;
             antitrunc.fingerprintExpired = true;
             renderAntitrunc();
@@ -3648,50 +3608,9 @@ async function evaluateAntitrunc(options = {}) {
         antitrunc.evaluating = false;
         if (antitrunc.evaluatePending) {
             antitrunc.evaluatePending = false;
-            void evaluateAntitrunc({ allowLayerRerun: true });
+            void evaluateAntitrunc();
         }
     }
-}
-
-async function rerunLayersForPreset(preset, entries, layered, seq) {
-    const model = currentPlanModel();
-    if (!antitrunc.enabled || !isPlanBound() || model === null) {
-        antitrunc.presetName = preset.name;
-        antitrunc.layeredFingerprint = layered;
-        antitrunc.cacheHit = false;
-        antitrunc.fingerprintExpired = true;
-        renderAntitrunc();
-        return;
-    }
-    const layers = await requestLayers(entries);
-    if (seq !== evaluateSeq) return;
-    antitrunc.rerunLayered = layered;
-    const structural = await L.structuralFingerprint(entries, layers);
-    if (seq !== evaluateSeq) return;
-
-    const previousSectionsKey = antitrunc.sectionsKey;
-    antitrunc.presetName = preset.name;
-    antitrunc.layers = layers;
-    antitrunc.structuralFingerprint = structural;
-    antitrunc.layeredFingerprint = layered;
-
-    if (typeof structural === 'string' && structural === previousSectionsKey && antitrunc.sections) {
-        // 内容层变动（或重分类后结构集合不变）：旧名单仍有效，只更新分层缓存。
-        saveCacheEntry(structural, {
-            sections: antitrunc.sections,
-            layers,
-            layeredFingerprint: layered,
-        }, preset.name);
-        antitrunc.cacheHit = true;
-        antitrunc.fingerprintExpired = false;
-        antitrunc.generationFailed = false;
-        antitrunc.suggestedMaxTokens = null;
-    } else {
-        // 结构层变动：黄条提醒重新生成，生成前注入暂停。
-        antitrunc.cacheHit = false;
-        antitrunc.fingerprintExpired = true;
-    }
-    renderAntitrunc();
 }
 
 function onAntitruncToggleChange() {
@@ -3700,7 +3619,7 @@ function onAntitruncToggleChange() {
         hideAntitruncNote();
         antitrunc.suggestedMaxTokens = null;
     } else {
-        void evaluateAntitrunc({ allowLayerRerun: true });
+        void evaluateAntitrunc();
     }
     renderAntitrunc();
 }
@@ -3865,7 +3784,7 @@ function onPresetChanged(payload) {
             && antitrunc.presetName !== null && payload.name !== antitrunc.presetName) {
             resetAntitruncView();
         }
-        void evaluateAntitrunc({ allowLayerRerun: true });
+        void evaluateAntitrunc();
     } catch {
         // 提醒失败不影响预设切换。
     }
@@ -3899,7 +3818,8 @@ async function requestPlan(model, prompt) {
     const result = await request('/plan', {
         method: 'POST',
         body: JSON.stringify({ model, prompt }),
-        timeoutMs: PLAN_TIMEOUT_MS,
+        // 不设超时（契约 v0.5）：超时/网络错误/5xx 都直接报错，由用户手动重试。
+        timeoutMs: Infinity,
     });
     if (!result.ok) {
         // W10b：/plan 的 409 not_connected 可能是数据面 401 触发的登录失效；
@@ -3919,29 +3839,8 @@ async function requestPlan(model, prompt) {
     return { ok: true, text: result.json.text, summary: null };
 }
 
-// 调用二：解析失败重试一次；仍失败按全部条目 structural（保守取向）。
-// 传输层失败不再叠加 UI 重试（服务端已重试一次），直接按全 structural。
-async function requestLayers(entries, modelOverride) {
-    const model = typeof modelOverride === 'string' && modelOverride.length > 0
-        ? modelOverride
-        : currentPlanModel();
-    if (model === null) return L.allStructuralLayers(entries);
-    // 编号制：提示词与解析共用同一份输入元数据（truncatedIndexes 透传给
-    // parseLayers，被截断条目强制 structural）。
-    const input = L.buildLayersPromptWithMeta(entries);
-    let attempt = await requestPlan(model, input.prompt);
-    let parsed = attempt.ok
-        ? L.parseLayers(attempt.text, entries, input)
-        : { ok: false, layers: L.allStructuralLayers(entries), reason: attempt.summary };
-    if (!parsed.ok && attempt.ok) {
-        const retryPrompt = `${input.prompt}\n\n上一次尝试失败（${clipReason(parsed.reason)}）。请严格只输出要求的 JSON 对象。`;
-        attempt = await requestPlan(model, retryPrompt);
-        parsed = attempt.ok
-            ? L.parseLayers(attempt.text, entries, input)
-            : { ok: false, layers: L.allStructuralLayers(entries), reason: attempt.summary };
-    }
-    return parsed.layers;
-}
+// 调用二解析失败重试一次、仍失败按全 structural 兜底的旧逻辑已删除
+// （2026-12-19 修订）：一次 /plan 同时出名单与分层，格式不对直接面板报错。
 
 function markGenerationFailed(message) {
     antitrunc.generationFailed = true;
@@ -3981,54 +3880,37 @@ async function generateSections() {
     hideAntitruncNote();
     renderAntitrunc();
     try {
-        const layered = await L.layeredFingerprint(entries);
-        if (!layered) {
-            markGenerationFailed('无法计算预设指纹，未生成节名单。');
-            return;
-        }
-
-        // 缓存命中且结构/分层指纹仍匹配 → 不重复调用。
+        // 缓存命中（用条目自己的 layers 算出的结构层指纹＝存放键）且复核仍匹配
+        // → 不重复调用。
         const cache = readSectionsCache();
-        const cached = L.findAntitruncCacheEntry(cache, layered);
+        const cached = await L.findAntitruncCacheEntry(cache, preset.name, entries);
         if (cached) {
-            const structuralNow = await L.structuralFingerprint(entries, cached.layers);
-            const freshLayered = await currentPresetLayeredFingerprint(preset.name);
-            if (structuralNow === cached.key && cached.layeredFingerprint === layered && freshLayered === layered) {
+            const freshStructural = await currentPresetStructuralFingerprint(preset.name, cached.layers);
+            if (freshStructural === cached.key) {
                 touchCacheEntry(cache, cached.key);
-                applyCachedView(preset.name, cached, structuralNow, layered);
+                applyAntitruncView(preset.name, cached, cached.key, false);
                 antitruncToast('info', `已使用缓存节名单：${cached.sections.join('、')}`);
                 return;
             }
-            if (cached.layeredFingerprint !== layered || freshLayered !== layered) {
-                // 缓存命中竞态：读取后预设已变，不能拿旧条目继续生成（评审 H）。
-                applyStaleView(preset.name, cached, structuralNow, layered);
-                antitruncToast('warning', '预设已变动，请重新生成节名单。');
-                return;
-            }
-            // 结构指纹变化：缓存过期，继续走完整生成。
+            // 缓存命中竞态：读取后预设已变，不能拿旧条目继续生成（评审 H）。
+            applyAntitruncView(preset.name, cached, freshStructural, true);
+            antitruncToast('warning', '预设已变动，请重新生成节名单。');
+            return;
         }
 
-        // 调用一（主，出清单）。
-        const sectionsPrompt = L.buildSectionsPrompt(presetSummary(preset.presetJson));
-        let attempt = await requestPlan(model, sectionsPrompt);
-        let parsed = attempt.ok
-            ? L.parseSections(attempt.text)
-            : { ok: false, reason: attempt.summary };
-        if (!parsed.ok && attempt.ok) {
-            const retryPrompt = `${sectionsPrompt}\n\n上一次尝试失败（${clipReason(parsed.reason)}）。请严格只输出要求的 JSON 对象（sections 数组）。`;
-            attempt = await requestPlan(model, retryPrompt);
-            parsed = attempt.ok
-                ? L.parseSections(attempt.text)
-                : { ok: false, reason: attempt.summary };
+        // 一次 /plan：同时出节名单与分层；格式不对直接报错，不自动重问。
+        const input = L.buildPlanPrompt(preset.presetJson, entries);
+        const attempt = await requestPlan(model, input.prompt);
+        if (!attempt.ok) {
+            markGenerationFailed(`生成失败：${clipReason(attempt.summary)}。`);
+            return;
         }
+        const parsed = L.parsePlan(attempt.text, entries, { truncatedIndexes: input.truncatedIndexes });
         if (!parsed.ok) {
             markGenerationFailed(`生成失败：${clipReason(parsed.reason)}。`);
             return;
         }
-
-        // 调用二（次，结构分层）——调用一成功后才跑；同一模型选择。
-        const layers = await requestLayers(entries, model);
-        const structural = await L.structuralFingerprint(entries, layers);
+        const structural = await L.structuralFingerprint(entries, parsed.layers);
         if (!structural) {
             markGenerationFailed('无法计算结构指纹，未生成节名单。');
             return;
@@ -4036,8 +3918,7 @@ async function generateSections() {
 
         saveCacheEntry(structural, {
             sections: parsed.sections,
-            layers,
-            layeredFingerprint: layered,
+            layers: parsed.layers,
         }, preset.name);
 
         // 生成期间预设可能被切换：结果按发起时预设保存，但不要把旧预设的
@@ -4046,10 +3927,8 @@ async function generateSections() {
         let switched = current === null || current.name !== preset.name;
         if (!switched) {
             const currentEntries = L.presetEntries(current.presetJson);
-            const currentLayered = currentEntries.length > 0
-                ? await L.layeredFingerprint(currentEntries)
-                : null;
-            switched = currentLayered !== layered;
+            switched = currentEntries.length === 0
+                || (await L.structuralFingerprint(currentEntries, parsed.layers)) !== structural;
         }
         antitrunc.generationFailed = false;
         if (switched) {
@@ -4060,11 +3939,9 @@ async function generateSections() {
 
         antitrunc.presetName = preset.name;
         antitrunc.sections = parsed.sections.slice();
-        antitrunc.layers = layers;
+        antitrunc.layers = parsed.layers;
         antitrunc.structuralFingerprint = structural;
-        antitrunc.layeredFingerprint = layered;
         antitrunc.sectionsKey = structural;
-        antitrunc.rerunLayered = layered;
         antitrunc.cacheHit = true;
         antitrunc.fingerprintExpired = false;
         antitrunc.suggestedMaxTokens = null;
@@ -4076,7 +3953,7 @@ async function generateSections() {
         renderAntitrunc();
         if (antitrunc.refreshAfterGeneration) {
             antitrunc.refreshAfterGeneration = false;
-            void evaluateAntitrunc({ allowLayerRerun: true });
+            void evaluateAntitrunc();
         }
     }
 }
@@ -4120,13 +3997,32 @@ function markGuard(reason) {
 // 清理插件上一次写入的旧键（评审 B / U6）：仅当当前 body 与 lastInjectedBody
 // 完全相等时移除两键；用户改过的 body（键序、其他字段、同名键值变化）不触碰。
 // 所有早退路径（开关关/未连接/非网关目标/清单失效/守卫触发）都先经过这里。
+// custom_exclude_body 同样只还原本次请求副本。
 function cleanStaleAntitruncBody(generateData) {
-    if (!isPlainObj(generateData) || typeof generateData.custom_include_body !== 'string') return;
+    if (!isPlainObj(generateData)) return;
     const last = antitrunc.lastInjectedBody;
+    if (typeof last === 'string' && typeof generateData.custom_include_body === 'string'
+        && L.isStaleAntitruncBody(generateData.custom_include_body, last)) {
+        generateData.custom_include_body = L.stripAntitruncKeys(generateData.custom_include_body);
+        antitrunc.lastInjectedBody = null;
+    }
+    restoreInjectedExcludeBody(generateData);
+}
+
+// 只改本次请求副本：当前值仍等于上次注入的值才还原成注入前的原值（含键原
+// 本不存在的情形），用户改过的内容不触碰；不写回酒馆设置。
+function restoreInjectedExcludeBody(data) {
+    const last = antitrunc.lastInjectedExcludeBody;
     if (typeof last !== 'string') return;
-    if (!L.isStaleAntitruncBody(generateData.custom_include_body, last)) return;
-    generateData.custom_include_body = L.stripAntitruncKeys(generateData.custom_include_body);
-    antitrunc.lastInjectedBody = null;
+    if (data.custom_exclude_body !== last) return;
+    if (antitrunc.excludeBodyBeforePresent) {
+        data.custom_exclude_body = antitrunc.excludeBodyBeforeInjection;
+    } else {
+        delete data.custom_exclude_body;
+    }
+    antitrunc.lastInjectedExcludeBody = null;
+    antitrunc.excludeBodyBeforeInjection = null;
+    antitrunc.excludeBodyBeforePresent = false;
 }
 
 async function injectAntitrunc(generateData) {
@@ -4182,24 +4078,18 @@ async function injectAntitrunc(generateData) {
         showAntitruncNote('预设结构无法读取，本次未注入。');
         return;
     }
-    const layered = await L.layeredFingerprint(entries);
-    if (!layered) {
-        showAntitruncNote('无法计算预设指纹，本次未注入。');
-        return;
-    }
     const cache = readSectionsCache();
-    const cached = L.findAntitruncCacheEntry(cache, layered);
-    if (!cached || cached.layeredFingerprint !== layered) {
+    const cached = await L.findAntitruncCacheEntry(cache, preset.name, entries);
+    if (!cached) {
         showAntitruncNote('节名单未生成或已过期：本次未注入，请生成/重新生成节名单。');
-        // 惰性触发 F1：同一预设内容变动后重跑调用二（in-flight 闸防重复计费）。
-        void evaluateAntitrunc({ allowLayerRerun: true });
+        // 惰性刷新面板状态（不调模型）。
+        void evaluateAntitrunc();
         return;
     }
-    const structural = await L.structuralFingerprint(entries, cached.layers);
-    // 缓存命中也要复核当前预设的分层指纹：读取/等待期间预设可能已变（评审 H）。
-    const freshLayered = await currentPresetLayeredFingerprint(preset.name);
-    if (!structural || structural !== cached.key || freshLayered !== layered) {
-        applyStaleView(preset.name, cached, structural, layered);
+    // 缓存命中也要复核：读取/等待期间预设可能已变（评审 H）。
+    const freshStructural = await currentPresetStructuralFingerprint(preset.name, cached.layers);
+    if (freshStructural !== cached.key) {
+        applyAntitruncView(preset.name, cached, freshStructural, true);
         showAntitruncNote('预设结构已变动，点击重新生成；生成前防截断暂停。本次未注入。');
         return;
     }
@@ -4225,15 +4115,31 @@ async function injectAntitrunc(generateData) {
             : '防截断分节未注入：合并校验未通过。');
         return;
     }
+    // 工具声明剥离：把工具类顶层键并入本次请求副本的 custom_exclude_body
+    // （ST Custom 源发出前按该 YAML 清单删键）。只改副本、不写回酒馆设置；
+    // 重复注入不重复追加，用户已有排除项原样保留。
+    const excludeBefore = {
+        present: Object.hasOwn(data, 'custom_exclude_body'),
+        value: data.custom_exclude_body,
+    };
+    const excluded = L.appendExcludeKeys(excludeBefore.value, L.ANTITRUNC_EXCLUDE_KEYS);
+    if (!excluded.ok) {
+        showAntitruncNote('防截断分节未注入：custom_exclude_body 不是 YAML 文本，无法安全追加排除项。');
+        return;
+    }
+
     data.custom_include_body = merged.body;
     antitrunc.lastInjectedBody = merged.body;
+    data.custom_exclude_body = excluded.body;
+    antitrunc.lastInjectedExcludeBody = excluded.body;
+    antitrunc.excludeBodyBeforeInjection = excludeBefore.value;
+    antitrunc.excludeBodyBeforePresent = excludeBefore.present;
 
     // 注入成功即同步运行态（缓存命中、指纹有效）。
     antitrunc.presetName = preset.name;
     antitrunc.sections = cached.sections.slice();
     antitrunc.layers = { ...cached.layers };
-    antitrunc.structuralFingerprint = structural;
-    antitrunc.layeredFingerprint = layered;
+    antitrunc.structuralFingerprint = cached.key;
     antitrunc.sectionsKey = cached.key;
     antitrunc.cacheHit = true;
     antitrunc.fingerprintExpired = false;
@@ -4294,7 +4200,7 @@ function init() {
         ctx.eventSource.on(events.CHAT_COMPLETION_SETTINGS_READY, onChatCompletionSettingsReady);
     }
     if (antitrunc.supported) {
-        void evaluateAntitrunc({ allowLayerRerun: false });
+        void evaluateAntitrunc();
     }
     // 上下文计量独立于防截断：事件存在才订阅（ST 1.17.0 events.js 有该事件）。
     if (canListen && typeof events.GENERATE_AFTER_DATA === 'string') {
