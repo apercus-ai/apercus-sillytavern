@@ -43,9 +43,6 @@ const PLAN_PROMPT_MAX = 32768;
 const PLAN_MAX_BYTES = 64 * 1024;
 const APPLY_MODEL_BODY_MAX = 16 * 1024;
 
-// 真实数据面一次分节规划常见 15–20s（含冷连接），12s 会在调用一/调用二
-// 反复触发 upstream_timeout；单次上限取 30s，仍保留重试一次。
-const DEFAULT_PLAN_TIMEOUT_MS = 30000;
 const DEFAULT_CONNECT_TIMEOUT_MS = 8000;
 const DEFAULT_MAX_BYTES = 512 * 1024;
 const DEFAULT_PLAN_RATE_LIMIT_PER_MINUTE = 6;
@@ -82,7 +79,6 @@ const MESSAGE_APPLY_MODEL_INVALID = '请求体仅接受 model 非空字符串与
 const MESSAGE_UPSTREAM = '网关暂时不可用，请稍后重试。';
 const MESSAGE_BINDING_INVALIDATED = '绑定凭据失效（key 已重置或登录已撤销），请重新连接网关。';
 const MESSAGE_RATE_LIMITED = '请求过于频繁，请稍后重试。';
-const MESSAGE_TIMEOUT = '网关响应超时，请稍后重试。';
 const MESSAGE_INVALID = '网关返回了无法识别的响应。';
 const MESSAGE_INTERNAL = '网关插件内部错误。';
 const MESSAGE_CUSTOM_WRITE_FAILED = '网关 key 未能写入酒馆 Custom 源，模型接入未应用。';
@@ -219,7 +215,6 @@ function notConnected() { return new GatewayError(409, 'not_connected', MESSAGE_
 function loginInvalid() { return new GatewayError(409, 'not_connected', MESSAGE_LOGIN_INVALID); }
 function upstreamUnavailable() { return new GatewayError(502, 'upstream_unavailable', MESSAGE_UPSTREAM); }
 function bindingInvalidated() { return new GatewayError(502, 'binding_invalidated', MESSAGE_BINDING_INVALIDATED); }
-function upstreamTimeout() { return new GatewayError(504, 'upstream_timeout', MESSAGE_TIMEOUT); }
 function invalidResponse() { return new GatewayError(502, 'upstream_invalid_response', MESSAGE_INVALID); }
 function customSourceWriteFailed() { return new GatewayError(502, 'custom_source_write_failed', MESSAGE_CUSTOM_WRITE_FAILED); }
 function customTargetMismatch() { return new GatewayError(422, 'invalid_request', MESSAGE_CUSTOM_TARGET_NOT_GATEWAY); }
@@ -703,33 +698,21 @@ function validateApplyModelBody(payload) {
 }
 
 // 单次上游调用：200 → {payload}；其他状态码 → {status}（不读也不回显正文）；
-// 网络/超时/正文超限/坏 JSON → 抛 GatewayError。TLS 一律 Node fetch 默认校验。
+// 网络错误、运行时或网络层产生的超时、正文超限、坏 JSON → 抛 GatewayError。
+// 不设插件侧超时，fetch 不带 signal：超时表现为 fetch 或读正文时抛出的运行时
+// 错误，与连接失败一并映射 upstream_unavailable。TLS 一律 Node fetch 默认校验。
 async function postPlanOnce(url, binding, payload, options) {
-    const controller = new AbortController();
-    let timer;
-    let timedOut = false;
-    const timeoutPromise = new Promise((_, reject) => {
-        timer = setTimeout(() => {
-            timedOut = true;
-            controller.abort();
-            reject(upstreamTimeout());
-        }, options.timeoutMs);
-    });
     try {
-        const response = await Promise.race([
-            Promise.resolve().then(() => options.fetchImpl(url, {
-                method: 'POST',
-                redirect: 'error',
-                headers: {
-                    accept: 'application/json',
-                    'content-type': 'application/json',
-                    authorization: `Bearer ${binding}`,
-                },
-                body: JSON.stringify(payload),
-                signal: controller.signal,
-            })),
-            timeoutPromise,
-        ]);
+        const response = await options.fetchImpl(url, {
+            method: 'POST',
+            redirect: 'error',
+            headers: {
+                accept: 'application/json',
+                'content-type': 'application/json',
+                authorization: `Bearer ${binding}`,
+            },
+            body: JSON.stringify(payload),
+        });
         if (!response) {
             throw upstreamUnavailable();
         }
@@ -738,10 +721,7 @@ async function postPlanOnce(url, binding, payload, options) {
             cancelBodyQuietly(response);
             return { status: response.status };
         }
-        const text = await Promise.race([
-            readBoundedBody(response, options.maxBytes),
-            timeoutPromise,
-        ]);
+        const text = await readBoundedBody(response, options.maxBytes);
         let parsed;
         try {
             parsed = JSON.parse(text);
@@ -753,45 +733,24 @@ async function postPlanOnce(url, binding, payload, options) {
         if (error instanceof GatewayError) {
             throw error;
         }
-        if (timedOut) {
-            throw upstreamTimeout();
-        }
         throw upstreamUnavailable();
-    } finally {
-        clearTimeout(timer);
     }
 }
 
-// 网络错误/超时/上游 5xx 恰好重试一次；4xx 与其他形态不重试，全部按现有固定错误风格映射。
-async function postPlanWithRetry(url, binding, payload, options) {
-    let attempt = 0;
-    while (attempt < 2) {
-        attempt += 1;
-        let error = null;
-        let outcome = null;
-        try {
-            outcome = await postPlanOnce(url, binding, payload, options);
-        } catch (caught) {
-            error = caught;
+// 单次调用的结果映射：401 → binding_invalidated，其他非 200 → upstream_unavailable，
+// 200 → payload。不重试；401 刷新 key 后的重发也走这里，不再刷新、不再重发。
+async function postPlan(url, binding, payload, options) {
+    const outcome = await postPlanOnce(url, binding, payload, options);
+    if (typeof outcome.status === 'number') {
+        if (outcome.status === 401) {
+            // chat 面的 403 还有 quota_insufficient / 注销反悔期等正常计费态，
+            // 一概标失效会造成“额度耗尽 → 要求重新配对”的死循环；/plan 只有
+            // 401（invalid_key / key 重置）进失效联动。
+            throw bindingInvalidated();
         }
-        const retryable = error
-            ? error instanceof GatewayError
-                && (error.code === 'upstream_unavailable' || error.code === 'upstream_timeout')
-            : typeof outcome.status === 'number' && outcome.status >= 500 && outcome.status <= 599;
-        if (retryable && attempt === 1) continue;
-        if (error) throw error;
-        if (typeof outcome.status === 'number') {
-            if (outcome.status === 401) {
-                // chat 面的 403 还有 quota_insufficient / 注销反悔期等正常计费态，
-                // 一概标失效会造成“额度耗尽 → 要求重新配对”的死循环；/plan 只有
-                // 401（invalid_key / key 重置）进失效联动。
-                throw bindingInvalidated();
-            }
-            throw upstreamUnavailable();
-        }
-        return outcome.payload;
+        throw upstreamUnavailable();
     }
-    throw upstreamUnavailable();
+    return outcome.payload;
 }
 
 // 只取 choices[0].message.content；其余字段一概不出口。
@@ -809,7 +768,6 @@ function extractPlanText(payload) {
 function createCore(deps) {
     const readBinding = deps && deps.readBinding;
     const fetchImpl = (deps && deps.fetchImpl) || globalThis.fetch;
-    const planTimeoutMs = (deps && deps.planTimeoutMs) || DEFAULT_PLAN_TIMEOUT_MS;
     const connectTimeoutMs = (deps && deps.connectTimeoutMs) || DEFAULT_CONNECT_TIMEOUT_MS;
     const maxBytes = (deps && deps.maxBytes) || DEFAULT_MAX_BYTES;
     const planRateLimitPerMinute = deps && deps.planRateLimitPerMinute !== undefined
@@ -935,9 +893,6 @@ function createCore(deps) {
     }
     if (typeof fetchImpl !== 'function') {
         throw new TypeError('createCore requires a fetch implementation');
-    }
-    if (!Number.isInteger(planTimeoutMs) || planTimeoutMs <= 0) {
-        throw new TypeError('planTimeoutMs must be a positive integer');
     }
     if (!Number.isInteger(connectTimeoutMs) || connectTimeoutMs <= 0) {
         throw new TypeError('connectTimeoutMs must be a positive integer');
@@ -3016,9 +2971,9 @@ function createCore(deps) {
     // 绑定 key 一律不落日志。未连接时 readBinding 恒空 → 恒 409 not_connected（预期 fail-closed）。
     //
     // key 重置自动刷新：数据面 401（invalid_key / key 重置）且记录带 login_credential
-    // 时，经查询面 GET /api/plugin/me/key 取当前 key，信封刷新成功后再重试
-    // 一次上游。查询面 401（P3 起）属登录失效，与数据面 key 401 区分：前者刷新
-    // 也不会成功，最终按固定 502 返回，不把两类混成一个用户提示。
+    // 时，经查询面 GET /api/plugin/me/key 取当前 key，信封刷新成功后再发一次上游；
+    // 这一次不再刷新、不再重发。查询面 401（P3 起）属登录失效，与数据面 key 401
+    // 区分：前者刷新也不会成功，最终按固定 502 返回，不把两类混成一个用户提示。
     async function planHandler(req, res) {
         try {
             assertAllowedHost(req, allowedHosts);
@@ -3040,12 +2995,11 @@ function createCore(deps) {
             };
             const planOptions = {
                 fetchImpl,
-                timeoutMs: planTimeoutMs,
                 maxBytes,
             };
             let upstream;
             try {
-                upstream = await postPlanWithRetry(
+                upstream = await postPlan(
                     `${DATA_ORIGIN}${PLAN_CHAT_COMPLETIONS_PATH}`,
                     binding.key,
                     payload,
@@ -3122,9 +3076,9 @@ function createCore(deps) {
                 }
                 if (refreshOutcome.conflict) throw bindingConflict();
                 if (!refreshOutcome.envelope) throw error;
-                // Custom 同步失败只是 best-effort：信封已刷新，重试仍用新 key。
-                // 新 key 双写成功：只重试一次；仍失败 → 固定 502（不循环刷新）。
-                upstream = await postPlanWithRetry(
+                // Custom 同步失败只是 best-effort：信封已刷新，重发仍用新 key。
+                // 新 key 双写成功：只重发一次；仍失败 → 固定 502（不循环刷新）。
+                upstream = await postPlan(
                     `${DATA_ORIGIN}${PLAN_CHAT_COMPLETIONS_PATH}`,
                     refreshed.key,
                     payload,

@@ -240,7 +240,6 @@ function buildCore(overrides) {
         gatewayClient: gateway.client,
         fetchImpl,
         now,
-        planTimeoutMs: options.planTimeoutMs || 1000,
         maxBytes: options.maxBytes || 1024 * 1024,
         planRateLimitPerMinute: options.planRateLimitPerMinute || 1000,
     });
@@ -953,7 +952,7 @@ test('status opportunistically probes the login after the interval; 401 clears (
 
 // ===== /plan key reset refresh =====
 
-test('plan 401 refreshes the key via me/key, rewrites the envelope, and retries once', async () => {
+test('plan 401 refreshes the key via me/key, rewrites the envelope, and resends once', async () => {
     let upstreamCalls = 0;
     const fetchImpl = async (url, options) => {
         assert.equal(url, PLAN_URL);
@@ -1242,7 +1241,7 @@ test('plan 401 with a failing me/key or refresh stays 502 binding_invalidated wi
     assert.equal(b.json().error.code, 'binding_invalidated');
     assert.equal(refreshFails.refreshCalls.length, 1);
 
-    // 刷新成功但重试仍 401：只重试一次、不再刷新。
+    // 刷新成功但重发仍 401：只重发一次、不再刷新。
     let calls = 0;
     const still401 = buildCore({
         fetchImpl: async () => {
