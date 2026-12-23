@@ -2781,6 +2781,9 @@ function markQuotaBindingConflict(holdStatus = false) {
 function quotaPreviewShowsLegacyWeekly() {
     return L.isAuthorized(state.status)
         && !state.quotaBindingConflict
+        // 只在首次加载（还没有任何已落定的摘要结果）时让位给占位；
+        // 降级态再次刷新时继续显示已落定的回退值，避免闪动。
+        && !(state.summaryPending && state.summaryError === null)
         && state.summary === null
         && state.balance !== null
         && state.balance.wallet_stale !== true
@@ -2801,6 +2804,11 @@ function renderQuotaPreview() {
     } else if (state.summary !== null) {
         const formatted = L.formatMicroAmount(state.summary.summary.total_remaining);
         value = formatted === null ? '未知' : formatted;
+    } else if (state.summaryPending && state.summaryError === null) {
+        // 首次加载摘要（还没有落定结果）：旧钱包的「本周剩余」不是账权权威，
+        // 先别闪出来，用既有「尚未加载」占位；摘要落定后再决定显示摘要还是
+        // 回退旧钱包。降级态再次刷新不走这里，保留已显示的回退值。
+        value = '尚未加载';
     } else if (quotaPreviewShowsLegacyWeekly()) {
         label = '本周剩余';
         value = state.balance.weekly_quota_remaining;
@@ -2816,7 +2824,8 @@ function renderQuotaPreview() {
     els.quotaPreviewLabel.textContent = label;
     els.quotaPreviewValue.textContent = value;
     els.quotaPreviewValue.className = `ag-quota-value${stateClass}`;
-    els.balanceGroup.hidden = state.summary !== null;
+    els.balanceGroup.hidden = state.summary !== null
+        || (state.summaryPending && state.summaryError === null);
 }
 
 function renderAccountSummary() {

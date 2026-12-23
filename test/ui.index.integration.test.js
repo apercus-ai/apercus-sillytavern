@@ -4180,6 +4180,70 @@ test('quota preview falls back to the legacy weekly remaining when the summary i
     assert.equal(mod.els.balanceGroup.hidden, true);
 });
 
+test('the collapsed preview does not flash the legacy weekly remaining while the summary is loading', async () => {
+    // 摘要请求在途、余额先落地：旧钱包的「本周剩余」不是账权权威，不能先闪
+    // 出来再跳成摘要的 total_remaining。
+    resetAll();
+    queryFixtures.status = statusPayload();
+    const summaryGate = {};
+    summaryGate.promise = new Promise((resolve) => { summaryGate.resolve = resolve; });
+    queryFixtures.summaryDeferred = summaryGate.promise;
+    await mod.refreshStatus();
+    await settle();
+    // 保证有一笔摘要在途（refreshStatus 的自动刷新可能已经发起）。
+    void mod.refreshAccountSummary();
+    await mod.refreshBalance();
+    await settle();
+    assert.equal(mod.state.summaryPending, true, '摘要仍在加载');
+    assert.equal(mod.els.quotaPreviewLabel.textContent, '当前剩余额度');
+    assert.equal(mod.els.quotaPreviewValue.textContent, '尚未加载',
+        '摘要加载中显示既有占位文案');
+    assert.equal(mod.els.balanceGroup.hidden, true, '摘要加载中旧钱包明细组隐藏');
+    assert.equal(mod.els.popover.quotaLabel.textContent, mod.els.quotaPreviewLabel.textContent,
+        '悬浮窗同步收起态标签');
+    assert.equal(mod.els.popover.quotaValue.textContent, mod.els.quotaPreviewValue.textContent,
+        '悬浮窗同步收起态数值');
+
+    summaryGate.resolve();
+    await settle();
+    assert.equal(mod.els.quotaPreviewLabel.textContent, '当前剩余额度');
+    assert.equal(mod.els.quotaPreviewValue.textContent, '9.000000');
+});
+
+test('a degraded summary refresh keeps the legacy weekly remaining until it lands', async () => {
+    // 摘要一直不可用、一直回退旧钱包时，再次刷新不得先把回退值抹成
+    // 「尚未加载」再恢复——只在首次加载（还没有落定结果）时隐藏回退值。
+    resetAll();
+    queryFixtures.status = statusPayload();
+    queryFixtures.summaryStatus = 503;
+    queryFixtures.summary = { error: { code: 'quota_unavailable', message: '额度服务暂不可用' } };
+    await mod.refreshStatus();
+    await mod.refreshAccountSummary();
+    await mod.refreshBalance();
+    await settle();
+    assert.equal(mod.els.quotaPreviewLabel.textContent, '本周剩余');
+    assert.equal(mod.els.quotaPreviewValue.textContent, '2.500000');
+    assert.equal(mod.els.balanceGroup.hidden, false);
+
+    const summaryGate = {};
+    summaryGate.promise = new Promise((resolve) => { summaryGate.resolve = resolve; });
+    queryFixtures.summaryDeferred = summaryGate.promise;
+    const pending = mod.refreshAccountSummary();
+    // 余额与摘要并发刷新、余额先落地：这才是真实会触发重绘的时序。
+    await mod.refreshBalance();
+    await settle();
+    assert.equal(mod.state.summaryPending, true);
+    assert.equal(mod.els.quotaPreviewLabel.textContent, '本周剩余',
+        '降级态刷新期间继续显示已落定的回退值');
+    assert.equal(mod.els.quotaPreviewValue.textContent, '2.500000');
+    assert.equal(mod.els.balanceGroup.hidden, false, '降级态刷新期间明细组保持可见');
+
+    summaryGate.resolve();
+    await pending;
+    await settle();
+    assert.equal(mod.els.quotaPreviewLabel.textContent, '本周剩余');
+});
+
 test('a needs_refresh legacy snapshot is not promoted to the collapsed preview', async () => {
     // 旧账本跨周未刷新时，那些字段不是本周可调用余额；收起态只能显示
     // 「暂不可用」，原始值与警告留在展开明细里。
