@@ -1,6 +1,6 @@
 # 模型表现接入执行计划（插件侧）
 
-**状态：** 本文件是 P1 设计阶段的执行计划与历史基线（P1 阶段为 `docs/api/api.md` v0.3 `model-health-0`、`docs/api/api-changelog.md` v0.3、设计稿与执行计划）；正式契约以 [docs/api/api.md](api/api.md) 当前版本为准（P1.5 契约转正后为 v0.4 `plugin-2.5 GET /model-health`）。P1.5 契约转正走独立 docs PR，P2 服务端与 P3 UI 由后续同一个实现 PR 交付，并在实现 PR 中更新本文件的实现状态。
+**状态：** 本文件是 P1 设计阶段的执行计划与历史基线（P1 阶段为 `docs/api/api.md` v0.3 `model-health-0`、`docs/api/api-changelog.md` v0.3、设计稿与执行计划）；正式契约以 [docs/api/api.md](api/api.md) 当前版本为准（P1.5 契约转正后为 v0.4 `plugin-2.5 GET /model-health`）。P1.5 契约转正走独立 docs PR，P2 服务端与 P3 UI 由同一个实现 PR 交付（#13，已合入），实现状态见下表。
 
 **基线：** 后续实现以最新 `upstream/main` 为起点（2026-12-16 核对：`8e9cd6b`，含 #6 悬浮窗与 #8 TagCodec）。动手前重读目标文件，以文件内容为准。
 

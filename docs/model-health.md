@@ -1,6 +1,6 @@
 # 模型表现接入（插件侧设计稿）
 
-**状态：P1 设计稿（历史阶段记录）。** 本稿只描述 P1 阶段的设计决策与交互口径，不代表已实现；正式契约以 [docs/api/api.md](api/api.md) 当前版本为准（P1 基线为 v0.3 `model-health-0` 设计稿，P1.5 契约转正后为 v0.4 `plugin-2.5 GET /model-health`），实现由后续实现 PR 交付服务端与 UI。本稿不是 API 契约：插件路由、字段与错误码以 [docs/api/api.md](api/api.md) 为准；网关端点以 Gateway 仓库 `docs/api/api.md` 为准，本仓不重新定义。逐文件执行步骤见 [model-health-execution-plan.md](model-health-execution-plan.md)。
+**状态：P1 设计稿（历史阶段记录）。** 本稿只描述 P1 阶段的设计决策与交互口径（实现状态见本段）；正式契约以 [docs/api/api.md](api/api.md) 当前版本为准（P1 基线为 v0.3 `model-health-0` 设计稿，P1.5 契约转正后为 v0.4 `plugin-2.5 GET /model-health`），服务端与 UI 实现已由 #13 交付（合入主线 `dc24b84`）。本稿不是 API 契约：插件路由、字段与错误码以 [docs/api/api.md](api/api.md) 为准；网关端点以 Gateway 仓库 `docs/api/api.md` 为准，本仓不重新定义。逐文件执行步骤见 [model-health-execution-plan.md](model-health-execution-plan.md)。
 
 ## 1. 目标与范围
 
@@ -33,7 +33,7 @@
 
 ## 3. 插件路由与鉴权（P1 阶段不登记路由）
 
-正式路由契约由独立 P1.5 docs PR 在 `docs/api/api.md` v0.4 中将 `model-health-0` 转正为 `plugin-2.5 GET /model-health`，并更新计数与行为清单；本设计稿是 P1 阶段记录，不登记为 HTTP 路由，也不改动计数。契约转正合入后再由实现 PR 交付实现：
+正式路由契约由独立 P1.5 docs PR 在 `docs/api/api.md` v0.4 中将 `model-health-0` 转正为 `plugin-2.5 GET /model-health`，并更新计数与行为清单；本设计稿是 P1 阶段记录，不登记为 HTTP 路由，也不改动计数。契约转正后由实现 PR 交付实现（#13，已合入）：
 
 - 无输入参数；不解析查询参数，无 422 面。
 - 走现有 `makeQueryHandler` 骨架：Host 闸 → `queryAuth`（同源软闸、登录凭据、`binding_changed`、409 `not_connected` 等）→ 共享限流令牌 → 取数 → 200（响应自动带可选 `auth_generation`）。
