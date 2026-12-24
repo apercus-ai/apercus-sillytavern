@@ -16,6 +16,26 @@ const { pathToFileURL } = require('node:url');
 
 const ROUTE = '/api/plugins/apercus-gateway';
 const PLAN_TEXT = '{"sections":["开场","收束"],"layers":{"0":"structural","1":"content","2":"structural"}}';
+// 尾部两个条目都标内容层：往它们中间插一个启用中的新条目，新条目按位置拿到
+// content，结构层指纹（只哈希启用中的结构层条目）不变。
+const PLAN_TEXT_CONTENT_TAIL = '{"sections":["开场","收束"],"layers":{"0":"structural","1":"content","2":"content"}}';
+
+// 在 chatHistory 前面插一个启用中的新条目。
+function insertEnabledNoteEntry() {
+    ctx.chatCompletionSettings.prompts.push({
+        identifier: 'note', name: 'Note', role: 'system', content: 'note-content',
+    });
+    const order = ctx.chatCompletionSettings.prompt_order[0].order;
+    order.splice(2, 0, { identifier: 'note', enabled: true });
+}
+
+// 「插入之后结构层指纹不变」要满足：插入点后面的条目要么已关闭、要么被标成
+// 内容层——否则它们被顶到没有标注的位置上，按默认的 structural 入指纹，指纹
+// 就变了，旧逻辑也拦得住。这里关掉末尾的 chatHistory，配合上面两条都标内容层
+// 的 PLAN_TEXT_CONTENT_TAIL，新条目插进来指纹恰好不变。
+function makeInsertionInvisibleToFingerprint() {
+    ctx.chatCompletionSettings.prompt_order[0].order[2].enabled = false;
+}
 
 let mod = null;
 let ctx = null;
@@ -687,6 +707,7 @@ function resetAll() {
     mod.antitrunc.guardToastShown = false;
     mod.antitrunc.generationFailed = false;
     mod.antitrunc.generationController = null;
+    mod.antitrunc.generationStartedAt = 0;
     mod.antitrunc.floorToastValue = null;
     mod.antitrunc.customKeyPresent = null;
     mod.antitrunc.cleanupInFlight = false;
@@ -891,6 +912,8 @@ test('one /plan call returns sections and layers together and stores the preset 
     assert.deepEqual(entry.sections, ['开场', '收束']);
     assert.equal(entry.presetName, 'Preset A');
     assert.equal(entry.layeredFingerprint, undefined);
+    // 出题时的条目序列随 layers 一起记下。
+    assert.deepEqual(entry.identifiers, ['main', 'style', 'chatHistory']);
     assert.equal(typeof entry.lastUsedAt, 'number');
 });
 
@@ -1032,6 +1055,69 @@ test('cache-hit race: a structural edit during evaluation is treated as expired,
     assert.equal(mod.antitrunc.fingerprintExpired, true);
 });
 
+// 内部复审（2026-12-24，中）续：缓存命中是按读入时的条目算的，用之前必须按当前
+// 条目复核。这里插入新条目后指纹恰好不变，复核若只比指纹会当成有效。
+test('cache-hit race: an entry inserted during evaluation is treated as expired, not valid', async () => {
+    resetAll();
+    await enableAntitrunc();
+    makeInsertionInvisibleToFingerprint();
+    await generate(PLAN_TEXT_CONTENT_TAIL);
+    planCalls = [];
+
+    const pending = mod.evaluateAntitrunc();
+    insertEnabledNoteEntry();
+    await pending;
+    await settle();
+
+    assert.equal(planCalls.length, 0);
+    assert.equal(mod.antitrunc.cacheHit, false);
+    assert.equal(mod.antitrunc.fingerprintExpired, true);
+});
+
+test('cache-hit race on generate: an entry inserted during the cache lookup reports expiry instead of using the cached list', async () => {
+    resetAll();
+    await enableAntitrunc();
+    makeInsertionInvisibleToFingerprint();
+    await generate(PLAN_TEXT_CONTENT_TAIL);
+    planCalls = [];
+    toastr.messages.length = 0;
+
+    // 查找缓存算到指纹时让出，此时插入新条目。
+    await withHeldDigest(1, async (gate) => {
+        const run = mod.generateSections();
+        assert.ok(await waitFor(() => gate.held));
+        insertEnabledNoteEntry();
+        gate.release();
+        return run;
+    });
+    await settle();
+
+    assert.equal(planCalls.length, 0);
+    assert.equal(mod.antitrunc.cacheHit, false);
+    assert.equal(mod.antitrunc.fingerprintExpired, true);
+    assert.ok(toastr.messages.some((item) => item.message.includes('预设已变动')));
+});
+
+test('cache-hit race on injection: an entry inserted during the cache lookup pauses injection', async () => {
+    resetAll();
+    await enableAntitrunc();
+    makeInsertionInvisibleToFingerprint();
+    await generate(PLAN_TEXT_CONTENT_TAIL);
+
+    const data = await withHeldDigest(1, async (gate) => {
+        const request = inject(makeGenerateData());
+        assert.ok(await waitFor(() => gate.held));
+        insertEnabledNoteEntry();
+        gate.release();
+        return request;
+    });
+
+    assert.equal(data.custom_include_body, '');
+    assert.ok(mod.els.antitruncNote.textContent.includes('预设结构已变动'));
+    assert.equal(mod.antitrunc.cacheHit, false);
+    assert.equal(mod.antitrunc.fingerprintExpired, true);
+});
+
 test('cache lookup rejects an entry whose structural key does not match current content', async () => {
     resetAll();
     await enableAntitrunc();
@@ -1083,6 +1169,70 @@ test('reordering prompt_order alone expires the cache without calling the model 
     assert.equal(mod.antitrunc.cacheHit, false);
     assert.equal(mod.antitrunc.fingerprintExpired, true);
     assert.ok(mod.els.antitruncState.textContent.includes('过期'));
+});
+
+// 内部复审（2026-12-24，中）：layers 按条目位置存，只比结构层指纹会漏掉「往内容层
+// 尾部插入新条目」——指纹不变，旧名单被当成有效。缓存条目记下出题时的条目序列，
+// 对不上即过期。
+test('an enabled entry inserted into the content tail expires the cache and pauses injection', async () => {
+    resetAll();
+    await enableAntitrunc();
+    makeInsertionInvisibleToFingerprint();
+    await generate(PLAN_TEXT_CONTENT_TAIL);
+    assert.equal(mod.antitrunc.cacheHit, true);
+    assert.equal(mod.antitrunc.fingerprintExpired, false);
+    planCalls = [];
+
+    insertEnabledNoteEntry();
+
+    await mod.evaluateAntitrunc();
+    await settle();
+    assert.equal(planCalls.length, 0);
+    assert.equal(mod.antitrunc.cacheHit, false);
+    assert.equal(mod.antitrunc.fingerprintExpired, true);
+    assert.ok(mod.els.antitruncState.textContent.includes('过期'));
+
+    const data = await inject(makeGenerateData());
+    assert.equal(data.custom_include_body, '');
+    assert.ok(mod.els.antitruncNote.textContent.includes('未生成或已过期'));
+    assert.equal(planCalls.length, 0);
+});
+
+test('an entry inserted while /plan is in flight is not applied to the changed preset', async () => {
+    resetAll();
+    await enableAntitrunc();
+    makeInsertionInvisibleToFingerprint();
+    let resolvePlan;
+    queryFixtures.planDeferred = new Promise((resolve) => { resolvePlan = resolve; });
+    planQueue.push({ text: PLAN_TEXT_CONTENT_TAIL });
+    const pending = mod.generateSections();
+    for (let index = 0; index < 3; index += 1) await tick();
+    assert.equal(planSignals.length, 1);
+
+    insertEnabledNoteEntry();
+    resolvePlan();
+    await pending;
+    await settle();
+
+    // 结果按发起时的条目序列保存，但没有盖到新条目的运行态上（仍是未生成）。
+    assert.equal(planCalls.length, 1);
+    assert.equal(mod.antitrunc.cacheHit, false);
+    assert.deepEqual(mod.antitrunc.sections, null);
+    assert.ok(toastr.messages.some((item) => item.kind === 'info' && item.message.includes('预设已变动')));
+    const saved = Object.values(cachedEntries());
+    assert.equal(saved.length, 1);
+    assert.deepEqual(saved[0].identifiers, ['main', 'style', 'chatHistory']);
+    const data = await inject(makeGenerateData());
+    assert.equal(data.custom_include_body, '');
+
+    // 在新的条目序列下重新生成一次即可。
+    delete queryFixtures.planDeferred;
+    await generate();
+    assert.equal(planCalls.length, 2);
+    assert.equal(mod.antitrunc.cacheHit, true);
+    const all = Object.values(cachedEntries());
+    assert.equal(all.length, 2);
+    assert.ok(all.some((item) => JSON.stringify(item.identifiers) === JSON.stringify(['main', 'style', 'note', 'chatHistory'])));
 });
 
 // ---------- 注入：守卫 + 清理 + 工具声明剥离 ----------
@@ -1201,7 +1351,9 @@ test('every early-return path restores custom_exclude_body on the request object
     await enableAntitrunc();
     await generate();
     const original = '- user-line';
-    // 插件写入过的那个请求副本再次进入（酒馆对同一个对象重发事件）。
+    // 插件写入过的那个请求副本再次进入。酒馆每次请求都会新建 generate_data
+    // （1.17.0 openai.js:2625、1.19.1 :2803），正常不会出现同一个对象再来一次；
+    // 还原按请求对象记录，这条用例验的是那道防御本身。
     const injectedObject = async () => {
         const data = await inject(makeGenerateData({ custom_exclude_body: original }));
         assert.notEqual(data.custom_exclude_body, original);
@@ -1421,6 +1573,38 @@ test('/plan installs no timeout timer: no timer is scheduled while the request i
 
 // ---------- 生成期间可以取消 ----------
 
+// 「取消生成」在生成刚开始的一小段时间内不响应（防双击）。用例里把开始时间拨到
+// 宽限期之前，相当于用户过了宽限期才点；双击本身另有用例。
+function pastCancelGrace() {
+    mod.antitrunc.generationStartedAt = Date.now() - 10 * 1000;
+}
+
+test('a second click right after starting a generation does not cancel it', async () => {
+    resetAll();
+    await enableAntitrunc();
+    let resolvePlan;
+    queryFixtures.planDeferred = new Promise((resolve) => { resolvePlan = resolve; });
+    planQueue.push({ text: PLAN_TEXT });
+    const pending = mod.generateSections();
+    for (let index = 0; index < 3; index += 1) await tick();
+    assert.equal(mod.els.antitruncButton.textContent, '取消生成');
+
+    // 双击：第二次点击紧跟着按钮变成「取消生成」。
+    mod.els.antitruncButton.click();
+    assert.equal(planSignals[0].aborted, false);
+    assert.equal(mod.antitrunc.generating, true);
+    assert.equal(mod.els.antitruncButton.textContent, '取消生成');
+    assert.equal(mod.els.antitruncNote.hidden, true);
+
+    // 那一次生成照常完成，不多调一次模型。
+    resolvePlan();
+    await pending;
+    await settle();
+    assert.equal(planCalls.length, 1);
+    assert.equal(mod.antitrunc.cacheHit, true);
+    assert.deepEqual(mod.antitrunc.sections, ['开场', '收束']);
+});
+
 test('cancelling an in-flight generation aborts /plan and drops the late reply', async () => {
     resetAll();
     await enableAntitrunc();
@@ -1437,6 +1621,7 @@ test('cancelling an in-flight generation aborts /plan and drops the late reply',
     assert.equal(mod.els.antitruncButton.textContent, '取消生成');
     assert.equal(mod.els.antitruncButton.disabled, false);
 
+    pastCancelGrace();
     mod.els.antitruncButton.click();
     assert.equal(signal.aborted, true);
     assert.equal(mod.antitrunc.generating, false);
@@ -1484,6 +1669,7 @@ test('cancelling restores the panel exactly as it was before generating', async 
     const pending = mod.generateSections();
     for (let index = 0; index < 3; index += 1) await tick();
     assert.equal(mod.els.antitruncButton.textContent, '取消生成');
+    pastCancelGrace();
     mod.cancelGeneration();
     assert.equal(mod.els.antitruncButton.textContent, '重新生成节名单');
     assert.equal(mod.els.antitruncState.textContent, stateBefore);
@@ -1515,6 +1701,7 @@ test('a cancelled run that finishes late does not disturb a new generation alrea
     planQueue.push({ text: PLAN_TEXT });
     const first = mod.generateSections();
     for (let index = 0; index < 3; index += 1) await tick();
+    pastCancelGrace();
     mod.cancelGeneration();
 
     // 用户马上重新点「生成」：第二次在途，第一次的响应还没到。
@@ -1561,6 +1748,7 @@ test('cancelling while a fingerprint is still being computed after /plan replied
             resolvePlan();
             assert.ok(await waitFor(() => gate.held), `digest #${holdAt} was not reached`);
             assert.equal(mod.antitrunc.generating, true, `hold ${holdAt}`);
+            pastCancelGrace();
             mod.cancelGeneration();
             assert.ok(mod.els.antitruncNote.textContent.includes('已取消'), `hold ${holdAt}`);
             toastr.messages.length = 0;
@@ -1592,6 +1780,7 @@ test('cancelling while a fingerprint is still being computed on the cache-hit pa
             const run = mod.generateSections();
             assert.ok(await waitFor(() => gate.held), `digest #${holdAt} was not reached`);
             assert.equal(mod.antitrunc.generating, true, `hold ${holdAt}`);
+            pastCancelGrace();
             mod.cancelGeneration();
             assert.ok(mod.els.antitruncNote.textContent.includes('已取消'), `hold ${holdAt}`);
             toastr.messages.length = 0;

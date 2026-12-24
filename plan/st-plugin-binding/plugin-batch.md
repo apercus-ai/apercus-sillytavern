@@ -91,7 +91,7 @@ layers 的键＝条目编号。**编号＝条目在预设 `prompt_order` 全局�
 - 未标注的条目（新增、layers 未列出、编号非法/越界、被输入截断截掉）一律默认 structural——**漏提醒是事故、多提醒只是烦一下，拿不准往多提醒倒**。
 - 内容层（文风/人称/情绪/nsfw 风格/纯润色）变化 → 结构层指纹不变 → **不提醒、不调模型**（名单是通用阶段措辞、不编码内容层信息）；结构层变化 → 面板黄条提醒重新生成，生成前防截断暂停。
 - 事件机制沿用：仅订阅 `PRESET_CHANGED`（过滤 `apiId==='openai'`）驱动提醒与按钮态；指纹在预设变化事件、注入时与按钮点击时计算；指纹未变则提醒自动消退。
-- 缓存：`extensionSettings.apercusGateway.sectionsCache[结构层指纹] = {sections, layers, presetName, lastUsedAt}`（明文 JSON 允许；**登录凭据与 key 绝不进 extensionSettings**）。查找：在本预设的条目里找「用它的 layers 对当前条目算出的结构层指纹＝它存放的键」的那一条，找到即有效，找不到即过期；用之前重读一次预设再比对。
+- 缓存：`extensionSettings.apercusGateway.sectionsCache[结构层指纹] = {sections, layers, identifiers, presetName, lastUsedAt}`（明文 JSON 允许；**登录凭据与 key 绝不进 extensionSettings**）。查找：在本预设的条目里找「用它的 layers 对当前条目算出的结构层指纹＝它存放的键」的那一条，找到即有效，找不到即过期；用之前重读一次预设再比对。`identifiers`＝出题时的条目序列（含已关闭条目，按执行顺序），查找与复核都要求它与当前条目逐项一致，对不上即过期——用来落实上文「新增、删除、排序会改编号，按结构变化处理、提示重新生成」：条目插进内容层尾部时结构层指纹不变，只比指纹会漏掉。
 **③ 注入（每条消息自动；定稿时刻钩子 `CHAT_COMPLETION_SETTINGS_READY`）**
 
 三道闸全过才写 `custom_include_body`：

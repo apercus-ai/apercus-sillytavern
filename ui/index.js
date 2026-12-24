@@ -137,6 +137,8 @@ const antitrunc = {
     generating: false,
     // 生成期间那一次 /plan 的 AbortController，只用于用户点「取消生成」。
     generationController: null,
+    // 本次生成的开始时间（毫秒时间戳）：之后一小段时间内的点击不当作取消。
+    generationStartedAt: 0,
     evaluating: false,
     evaluatePending: false,
     // 生成期间预设被切换：完成后重新评估当前预设。
@@ -3420,9 +3422,9 @@ async function clearCustomUrlAfterLoginClear(force) {
     }
 }
 
-// 唯一持久化键：sectionsCache[存放键] = {sections, layers, presetName,
-// lastUsedAt}（存放键通常是结构层指纹，被多个预设共用时带预设名；明文、
-// 非敏感；凭据与 key 绝不进 extensionSettings）。
+// 唯一持久化键：sectionsCache[存放键] = {sections, layers, identifiers,
+// presetName, lastUsedAt}（存放键通常是结构层指纹，被多个预设共用时带预设名；
+// 明文、非敏感；凭据与 key 绝不进 extensionSettings）。
 // 每预设 ≤3 条、全局 ≤20 条由 logic 在写入时按 lastUsedAt LRU 淘汰。
 function saveCacheEntry(structuralKey, entry, presetName) {
     const cache = ensureSectionsCache();
@@ -3430,6 +3432,7 @@ function saveCacheEntry(structuralKey, entry, presetName) {
     const written = L.writeAntitruncCacheEntry(cache, structuralKey, {
         sections: entry.sections,
         layers: entry.layers,
+        identifiers: entry.identifiers,
         presetName: typeof presetName === 'string' ? presetName : undefined,
         lastUsedAt: Date.now(),
     });
@@ -3447,13 +3450,15 @@ function touchCacheEntry(cache, structuralKey) {
     }
 }
 
-// 重新读取当前预设并用给定 layers 计算结构层指纹，用于缓存命中后的竞态复核
-// （评审 H）：读取/等待期间预设可能已变。
-async function currentPresetStructuralFingerprint(expectedName, layers) {
+// 重新读取当前预设，确认条目序列未变，并用给定 layers 计算结构层指纹，用于
+// 缓存命中后的竞态复核（评审 H）：读取/等待期间预设可能已变。序列变了
+// （新增、删除、排序）直接算不符，不再算指纹。
+async function currentPresetStructuralFingerprint(expectedName, identifiers, layers) {
     const current = readSelectedPreset();
     if (!current || current.name !== expectedName) return null;
     const entries = L.presetEntries(current.presetJson);
     if (entries.length === 0) return null;
+    if (!L.sameAntitruncEntrySequence(identifiers, entries)) return null;
     return L.structuralFingerprint(entries, layers);
 }
 
@@ -3605,7 +3610,9 @@ async function evaluateAntitrunc() {
         if (seq !== evaluateSeq) return;
         if (cached) {
             // 命中后复核：读取/等待期间预设可能已变（评审 H）。
-            const freshStructural = await currentPresetStructuralFingerprint(preset.name, cached.layers);
+            const freshStructural = await currentPresetStructuralFingerprint(
+                preset.name, cached.identifiers, cached.layers,
+            );
             if (seq !== evaluateSeq) return;
             if (freshStructural !== cached.key) {
                 applyAntitruncView(preset.name, cached, freshStructural, true);
@@ -3894,6 +3901,7 @@ async function generateSections() {
     }
 
     antitrunc.generating = true;
+    antitrunc.generationStartedAt = Date.now();
     // 这次 /plan 的中止开关：用户点「取消生成」时 abort。取消后面板要回到生成前
     // 的样子，所以这里不清 generationFailed（成功时由各成功分支清）。
     const controller = new AbortController();
@@ -3911,7 +3919,9 @@ async function generateSections() {
         // 之前都重查一次，迟到的结果一律丢弃。
         if (controller.signal.aborted) return;
         if (cached) {
-            const freshStructural = await currentPresetStructuralFingerprint(preset.name, cached.layers);
+            const freshStructural = await currentPresetStructuralFingerprint(
+                preset.name, cached.identifiers, cached.layers,
+            );
             if (controller.signal.aborted) return;
             if (freshStructural === cached.key) {
                 touchCacheEntry(cache, cached.cacheKey);
@@ -3940,20 +3950,24 @@ async function generateSections() {
             markGenerationFailed(`生成失败：${clipReason(parsed.reason)}。`);
             return;
         }
+        // 出题时的条目序列随 layers 一起记进缓存，查找时逐项比对。
+        const identifiers = L.antitruncEntryIdentifiers(entries);
         const structural = await L.structuralFingerprint(entries, parsed.layers);
         if (controller.signal.aborted) return;
-        if (!structural) {
-            markGenerationFailed('无法计算结构指纹，未生成节名单。');
+        if (!structural || identifiers === null) {
+            markGenerationFailed('无法计算结构指纹或条目序列，未生成节名单。');
             return;
         }
 
-        // 生成期间预设可能被切换：结果按发起时预设保存，但不要把旧预设的
-        // 名单盖到新预设的运行态上。
+        // 生成期间预设可能被切换，或条目序列变了（新增、删除、排序）：结果按
+        // 发起时的条目保存，但不要把旧名单盖到新条目的运行态上——位置漂移后
+        // parsed.layers 对不上号，结构层指纹却可能不变。
         const current = readSelectedPreset();
         let switched = current === null || current.name !== preset.name;
         if (!switched) {
             const currentEntries = L.presetEntries(current.presetJson);
             switched = currentEntries.length === 0
+                || !L.sameAntitruncEntrySequence(identifiers, currentEntries)
                 || (await L.structuralFingerprint(currentEntries, parsed.layers)) !== structural;
         }
         // 写缓存是副作用：排在最后一个 await 与取消检查之后。
@@ -3961,12 +3975,13 @@ async function generateSections() {
         saveCacheEntry(structural, {
             sections: parsed.sections,
             layers: parsed.layers,
+            identifiers,
         }, preset.name);
 
         antitrunc.generationFailed = false;
         if (switched) {
             antitrunc.refreshAfterGeneration = true;
-            antitruncToast('info', '规划已完成，但检测到预设已切换：结果已按发起时预设保存，请在新预设下重新生成。');
+            antitruncToast('info', '规划已完成，但预设已变动（被切换，或条目有新增、删除、排序）：结果已按发起时的预设保存，请重新生成节名单。');
             return;
         }
 
@@ -3996,12 +4011,19 @@ async function generateSections() {
     }
 }
 
+// 生成开始后这么久之内的「取消生成」点击不响应（防双击）。
+const ANTITRUNC_CANCEL_GRACE_MS = 500;
+
 // 用户主动取消生成：只中断界面这边对 /plan 的等待；插件服务端那次上游调用会
 // 自己跑完并丢弃结果。名单、过期、失败这些状态在生成期间不变，面板即回到生成
 // 前的样子；不写缓存，也不弹错误。
 function cancelGeneration() {
     const controller = antitrunc.generationController;
     if (!antitrunc.generating || !controller) return;
+    // 防双击：按钮在生成开始时同步变成「取消生成」，紧接着的第二次点击不是想
+    // 取消（/plan 没有超时，白取消一次还要重新排队）。开始后这一小段时间内的
+    // 点击忽略。
+    if (Date.now() - antitrunc.generationStartedAt < ANTITRUNC_CANCEL_GRACE_MS) return;
     controller.abort();
     antitrunc.generating = false;
     renderAntitrunc();
@@ -4137,7 +4159,9 @@ async function injectAntitrunc(generateData) {
         return;
     }
     // 缓存命中也要复核：读取/等待期间预设可能已变（评审 H）。
-    const freshStructural = await currentPresetStructuralFingerprint(preset.name, cached.layers);
+    const freshStructural = await currentPresetStructuralFingerprint(
+        preset.name, cached.identifiers, cached.layers,
+    );
     if (freshStructural !== cached.key) {
         applyAntitruncView(preset.name, cached, freshStructural, true);
         showAntitruncNote('预设结构已变动，点击重新生成；生成前防截断暂停。本次未注入。');

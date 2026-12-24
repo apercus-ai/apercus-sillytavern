@@ -1239,25 +1239,6 @@ function validateParsedSections(parsed) {
 }
 
 /**
- * 校验模型输出的节名单：剥围栏 → JSON.parse → sections 数组 → 逐项 string、
- * trim、去空 → 契约校验（有效项 ≥2、≤16、无重名、单项 ≤64 字节）。任何失败
- * 都返回 ok:false；无回退名单、无默认名单。
- * @param {unknown} text
- */
-export function parseSections(text) {
-    if (typeof text !== 'string') return { ok: false, reason: 'sections_not_text', sections: [] };
-    const stripped = stripCodeFence(text);
-    if (stripped.length === 0) return { ok: false, reason: 'sections_empty', sections: [] };
-    let parsed;
-    try {
-        parsed = JSON.parse(stripped);
-    } catch {
-        return { ok: false, reason: 'sections_json_invalid', sections: [] };
-    }
-    return validateParsedSections(parsed);
-}
-
-/**
  * layers 归一化（编号制）：键＝条目稳定下标（见 presetEntries）。只有字面
  * 'content' 判为内容层；未列出、值非法、编号越界/非法、被输入截断的条目
  * 一律 structural（保守取向：漏提醒是事故、多提醒只是烦一下）。
@@ -1285,8 +1266,9 @@ function normalizeLayers(raw, entries, truncatedIndexes) {
 }
 
 /**
- * 一次出题响应解析：剥围栏 → JSON.parse。sections 复用 parseSections 的
- * 全部契约校验；layers 必须是普通对象。会报错的只有三种：JSON 解析失败、
+ * 一次出题响应解析：剥围栏 → JSON.parse。sections 走完整契约校验（见
+ * validateParsedSections：逐项 string、trim、去空，有效项 ≥2、≤16、无重名、
+ * 单项 ≤64 字节）；layers 必须是普通对象。会报错的只有三种：JSON 解析失败、
  * sections 不合约、layers 缺失或不是对象。layers 的值非法、编号越界、
  * 条目没列出都按 structural，不报错。无回退名单、无默认名单。
  * @param {unknown} text
@@ -1653,9 +1635,53 @@ export const ANTITRUNC_CACHE_MAX_PER_PRESET = 3;
 export const ANTITRUNC_CACHE_MAX_GLOBAL = 20;
 
 /**
+ * 出题时的条目序列（含已关闭条目，按执行顺序）。layers 按条目位置存，而位置在
+ * 新增、删除、排序之后会漂移——插进内容层尾部的新条目会顶替邻居的 content，
+ * 结构层指纹却不变。缓存条目因此记下这个序列，查找与复核时要求与当前条目
+ * 逐项一致（设计稿：新增、删除、排序按结构变化处理、提示重新生成；开关与
+ * 改正文不在此列，由结构层指纹管）。任一条目缺 identifier → null。
+ * @param {unknown} entries
+ * @returns {string[] | null}
+ */
+export function antitruncEntryIdentifiers(entries) {
+    if (!Array.isArray(entries)) return null;
+    const identifiers = [];
+    for (const entry of entries) {
+        if (!isPlainObject(entry)) return null;
+        identifiers.push(entry.identifier);
+    }
+    return validIdentifierList(identifiers) ? identifiers : null;
+}
+
+/**
+ * 缓存条目记下的条目序列是否就是当前条目：数量、顺序、identifier 全同才算。
+ * 没记序列的条目（本批之前写入的）一律算不一致。
+ * @param {unknown} stored
+ * @param {unknown} entries
+ * @returns {boolean}
+ */
+export function sameAntitruncEntrySequence(stored, entries) {
+    const current = antitruncEntryIdentifiers(entries);
+    if (current === null || !validIdentifierList(stored) || stored.length !== current.length) {
+        return false;
+    }
+    return stored.every((identifier, index) => identifier === current[index]);
+}
+
+function validIdentifierList(value) {
+    if (!Array.isArray(value) || value.length === 0) return false;
+    for (const identifier of value) {
+        if (typeof identifier !== 'string' || identifier.length === 0) return false;
+    }
+    return true;
+}
+
+/**
  * 缓存查找（2026-12-19 修订）：只在本预设的条目里找，且要求「用该条目自己的
  * layers 对当前条目算出的结构层指纹」等于它的结构层键。命中即有效；找不到
  * 即过期（用户把条目改回去会重新命中，条目不同的预设不会命中同一条）。
+ * 条目序列（见 antitruncEntryIdentifiers）对不上的条目直接跳过，不算指纹：
+ * 位置漂移之后旧 layers 对新条目没有意义。
  * 存放键优先用结构层指纹；同一指纹已被别的预设占用时改用
  * `${结构层指纹}\u0000${预设名}`（见 cacheStorageKey），两种形态都认。
  * 形态不符/名单非法/指纹算不出 → null。调用方仍须在用之前重读一次预设再
@@ -1663,7 +1689,7 @@ export const ANTITRUNC_CACHE_MAX_GLOBAL = 20;
  * @param {unknown} cache
  * @param {unknown} presetName
  * @param {unknown} entries
- * @returns {Promise<{key: string, cacheKey: string, sections: string[], layers: Record<string, string>} | null>}
+ * @returns {Promise<{key: string, cacheKey: string, sections: string[], layers: Record<string, string>, identifiers: string[]} | null>}
  */
 export async function findAntitruncCacheEntry(cache, presetName, entries) {
     if (!isPlainObject(cache) || !Array.isArray(entries) || entries.length === 0) return null;
@@ -1674,6 +1700,7 @@ export async function findAntitruncCacheEntry(cache, presetName, entries) {
         if (cacheEntryGroup(entry) !== name) continue;
         if (!isValidSectionList(entry.sections)) continue;
         if (!isPlainObject(entry.layers)) continue;
+        if (!sameAntitruncEntrySequence(entry.identifiers, entries)) continue;
         const structural = await structuralFingerprint(entries, entry.layers);
         if (structural !== key && key !== presetScopedCacheKey(structural, name)) continue;
         return {
@@ -1681,6 +1708,7 @@ export async function findAntitruncCacheEntry(cache, presetName, entries) {
             cacheKey: key,
             sections: entry.sections.slice(),
             layers: { ...entry.layers },
+            identifiers: entry.identifiers.slice(),
         };
     }
     return null;
@@ -1763,12 +1791,14 @@ export function enforceAntitruncCacheLimits(cache, limits) {
 }
 
 /**
- * 写缓存条目：仅接受合法名单 + 对象 layers。同时记录 presetName（每预设
- * 上限分组）与 lastUsedAt（LRU）；数量上限在写入时执行（不依赖查找/清理）。
+ * 写缓存条目：仅接受合法名单 + 对象 layers + 合法条目序列（identifiers，
+ * 见 antitruncEntryIdentifiers；缺失或不合法不写入——查不到的条目不存）。
+ * 同时记录 presetName（每预设上限分组）与 lastUsedAt（LRU）；数量上限在写入时
+ * 执行（不依赖查找/清理）。
  * 存放键见 cacheStorageKey：结构层指纹优先，被别的预设占用时带预设名。
  * @param {Record<string, unknown>} cache
  * @param {unknown} structuralKey
- * @param {{sections?: unknown, layers?: unknown, presetName?: unknown, lastUsedAt?: unknown}} entry
+ * @param {{sections?: unknown, layers?: unknown, identifiers?: unknown, presetName?: unknown, lastUsedAt?: unknown}} entry
  * @param {{maxPerPreset?: number, maxGlobal?: number, now?: number}} [options]
  */
 export function writeAntitruncCacheEntry(cache, structuralKey, entry, options) {
@@ -1777,9 +1807,11 @@ export function writeAntitruncCacheEntry(cache, structuralKey, entry, options) {
     }
     if (!isPlainObject(entry) || !isValidSectionList(entry.sections)) return false;
     if (!isPlainObject(entry.layers)) return false;
+    if (!validIdentifierList(entry.identifiers)) return false;
     const written = {
         sections: entry.sections.slice(),
         layers: { ...entry.layers },
+        identifiers: entry.identifiers.slice(),
         lastUsedAt: typeof entry.lastUsedAt === 'number' && Number.isFinite(entry.lastUsedAt)
             ? entry.lastUsedAt
             : (isPlainObject(options) && typeof options.now === 'number' && Number.isFinite(options.now)

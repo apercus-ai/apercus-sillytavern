@@ -20,6 +20,12 @@ function entry(name, content, enabled) {
     return { name, content, enabled: enabled === true };
 }
 
+// 缓存条目要记条目序列，所以缓存用例的条目带 identifier（真实条目都来自
+// presetEntries，identifier 必有）。
+function idEntry(identifier, content, enabled) {
+    return { identifier, name: identifier, content, enabled: enabled === true };
+}
+
 // ===== 一次出题提示词 =====
 
 // plugin-batch.md B2 节「提示词全文」逐字（占位行代入 temperature 预设与两个条目）。
@@ -270,40 +276,45 @@ test('preset redaction helpers are gone: preset content goes to the prompt as-is
     assert.ok(prompt.includes('token-live-987654321'));
 });
 
-// ===== 节名单校验器 =====
+// ===== 节名单校验（只经 parsePlan） =====
 
-test('parseSections accepts plain and fenced JSON, trims, and drops empty strings', () => {
-    const plain = L.parseSections('{"sections":["  A  ","","B"]}');
-    assert.deepEqual(plain, { ok: true, reason: null, sections: ['A', 'B'] });
+// 节名单没有单独的解析入口：一次出题同时解析 sections 与 layers，sections 的
+// 契约校验只在 parsePlan 里走。这几条只看 sections，所以合法输入都带一个空的
+// layers；layers 自己的用例在下一节。
+const planText = (sections) => JSON.stringify({ sections, layers: {} });
 
-    const fenced = L.parseSections('```json\n{"sections":["A","B"]}\n```');
-    assert.deepEqual(fenced, { ok: true, reason: null, sections: ['A', 'B'] });
+test('parsePlan accepts plain and fenced JSON sections, trims, and drops empty strings', () => {
+    const plain = L.parsePlan(planText(['  A  ', '', 'B']), []);
+    assert.deepEqual(plain, { ok: true, reason: null, sections: ['A', 'B'], layers: {} });
 
-    const tildes = L.parseSections('~~~\n{"sections":["A","B"]}\n~~~');
-    assert.deepEqual(tildes, { ok: true, reason: null, sections: ['A', 'B'] });
+    const fenced = L.parsePlan(`\`\`\`json\n${planText(['A', 'B'])}\n\`\`\``, []);
+    assert.deepEqual(fenced, { ok: true, reason: null, sections: ['A', 'B'], layers: {} });
+
+    const tildes = L.parsePlan(`~~~\n${planText(['A', 'B'])}\n~~~`, []);
+    assert.deepEqual(tildes, { ok: true, reason: null, sections: ['A', 'B'], layers: {} });
 });
 
-test('parseSections enforces 2..16 unique items and 64 UTF-8 bytes each', () => {
+test('parsePlan enforces 2..16 unique sections and 64 UTF-8 bytes each', () => {
     const sixteen = Array.from({ length: 16 }, (_, index) => `S${index}`);
-    assert.equal(L.parseSections(JSON.stringify({ sections: sixteen })).ok, true);
-    assert.equal(L.parseSections(JSON.stringify({ sections: [...sixteen, 'S16'] })).ok, false);
-    assert.equal(L.parseSections(JSON.stringify({ sections: ['only-one'] })).ok, false);
-    assert.equal(L.parseSections(JSON.stringify({ sections: ['A', 'B', 'A'] })).ok, false);
+    assert.equal(L.parsePlan(planText(sixteen), []).ok, true);
+    assert.equal(L.parsePlan(planText([...sixteen, 'S16']), []).ok, false);
+    assert.equal(L.parsePlan(planText(['only-one']), []).ok, false);
+    assert.equal(L.parsePlan(planText(['A', 'B', 'A']), []).ok, false);
 
     const at64 = 'a'.repeat(64);
-    assert.equal(L.parseSections(JSON.stringify({ sections: ['A', at64] })).ok, true);
-    assert.equal(L.parseSections(JSON.stringify({ sections: ['A', 'a'.repeat(65)] })).ok, false);
+    assert.equal(L.parsePlan(planText(['A', at64]), []).ok, true);
+    assert.equal(L.parsePlan(planText(['A', 'a'.repeat(65)]), []).ok, false);
 
     // UTF-8 字节按编码计：21 个汉字 = 63B 通过；22 个 = 66B 拒绝。
-    assert.equal(L.parseSections(JSON.stringify({ sections: ['A', '汉'.repeat(21)] })).ok, true);
-    assert.equal(L.parseSections(JSON.stringify({ sections: ['A', '汉'.repeat(22)] })).ok, false);
+    assert.equal(L.parsePlan(planText(['A', '汉'.repeat(21)]), []).ok, true);
+    assert.equal(L.parsePlan(planText(['A', '汉'.repeat(22)]), []).ok, false);
 
-    const allEmpty = L.parseSections('{"sections":["","  ","\\t"]}');
+    const allEmpty = L.parsePlan(planText(['', '  ', '\t']), []);
     assert.equal(allEmpty.ok, false);
     assert.deepEqual(allEmpty.sections, []);
 });
 
-test('parseSections reports every malformed shape without inventing a fallback list', () => {
+test('parsePlan reports every malformed sections shape without inventing a fallback list', () => {
     const cases = [
         [null, 'sections_not_text'],
         ['', 'sections_empty'],
@@ -313,12 +324,14 @@ test('parseSections reports every malformed shape without inventing a fallback l
         ['{"sections":[1,2]}', 'sections_item_invalid'],
     ];
     for (const [text, reason] of cases) {
-        const parsed = L.parseSections(text);
+        const parsed = L.parsePlan(text, []);
         assert.equal(parsed.ok, false, String(text));
         assert.equal(parsed.reason, reason, String(text));
         assert.deepEqual(parsed.sections, [], String(text));
     }
     assert.equal(Object.hasOwn(L, 'ANTITRUNC_FALLBACK_SECTIONS'), false);
+    // 节名单没有单独的解析入口（旧 parseSections 已删），只能经 parsePlan。
+    assert.equal(Object.hasOwn(L, 'parseSections'), false);
 });
 
 // ===== 一次出题响应解析 =====
@@ -834,13 +847,14 @@ test('gateway custom target gate requires custom source and the fixed https host
 });
 
 test('cache lookup matches a preset entry only when its own layers reproduce the stored key', async () => {
-    const entries = [entry('A', 'a', true), entry('B', 'b', true)];
+    const entries = [idEntry('A', 'a', true), idEntry('B', 'b', true)];
     const layers = { '0': 'structural', '1': 'content' };
     const key = await L.structuralFingerprint(entries, layers);
     const cache = {};
     assert.equal(L.writeAntitruncCacheEntry(cache, key, {
         sections: SECTIONS,
         layers,
+        identifiers: ['A', 'B'],
         presetName: 'Preset P',
         lastUsedAt: 100,
     }), true);
@@ -850,12 +864,15 @@ test('cache lookup matches a preset entry only when its own layers reproduce the
         cacheKey: key,
         sections: SECTIONS,
         layers,
+        identifiers: ['A', 'B'],
     });
     found.sections[0] = 'mutated';
+    found.identifiers[0] = 'mutated';
     assert.equal(cache[key].sections[0], '开场');
+    assert.equal(cache[key].identifiers[0], 'A');
 
     // 结构层条目改动 → 不命中；改回原样 → 重新命中。
-    const structurallyChanged = [entry('A', 'a-changed', true), entry('B', 'b', true)];
+    const structurallyChanged = [idEntry('A', 'a-changed', true), idEntry('B', 'b', true)];
     assert.equal(await L.findAntitruncCacheEntry(cache, 'Preset P', structurallyChanged), null);
     assert.notEqual(await L.findAntitruncCacheEntry(cache, 'Preset P', entries), null);
 
@@ -866,24 +883,103 @@ test('cache lookup matches a preset entry only when its own layers reproduce the
     assert.equal(L.writeAntitruncCacheEntry(cache, 'key-3', {
         sections: ['bad'],
         layers,
+        identifiers: ['A', 'B'],
         presetName: 'Preset P',
     }), false);
+    // 没记条目序列、或序列不合法 → 不写入（查不到的条目不存）。
+    assert.equal(L.writeAntitruncCacheEntry(cache, 'key-3', {
+        sections: SECTIONS,
+        layers,
+        presetName: 'Preset P',
+    }), false);
+    assert.equal(L.writeAntitruncCacheEntry(cache, 'key-3', {
+        sections: SECTIONS,
+        layers,
+        identifiers: ['A', ''],
+        presetName: 'Preset P',
+    }), false);
+    assert.deepEqual(Object.keys(cache), [key]);
+});
+
+test('antitruncEntryIdentifiers and sameAntitruncEntrySequence fail closed on bad input', () => {
+    const entries = [idEntry('A', 'a', true), idEntry('B', 'b', false)];
+    assert.deepEqual(L.antitruncEntryIdentifiers(entries), ['A', 'B']);
+    for (const bad of [null, undefined, [], 'AB', [entries[0], null], [entry('a', 'a', true)], [idEntry('', 'a', true)]]) {
+        assert.equal(L.antitruncEntryIdentifiers(bad), null);
+    }
+
+    assert.equal(L.sameAntitruncEntrySequence(['A', 'B'], entries), true);
+    const mismatches = [
+        undefined, null, 'AB', [], ['A'], ['A', 'B', 'C'], ['B', 'A'], ['A', ''], ['A', 2],
+    ];
+    for (const stored of mismatches) {
+        assert.equal(L.sameAntitruncEntrySequence(stored, entries), false, String(stored));
+    }
+    assert.equal(L.sameAntitruncEntrySequence(['A', 'B'], null), false);
+    assert.equal(L.sameAntitruncEntrySequence(['A', 'B'], [entry('a', 'a', true)]), false);
+});
+
+// 内部复审（2026-12-24，中）：layers 按条目位置存。往内容层尾部插一个启用中的
+// 新条目，它按位置顶替邻居的 content，结构层指纹却不变——只比指纹会命中旧条目，
+// 新条目被当成已分层、也不提醒重新生成。
+test('an inserted, deleted or reordered entry expires the cache even when the structural fingerprint is unchanged', async () => {
+    const before = [idEntry('main', 'm', true), idEntry('style', 's', true), idEntry('note', 'n', true), idEntry('opt', 'o', false)];
+    const layers = { '0': 'structural', '1': 'content', '2': 'content', '3': 'content' };
+    const key = await L.structuralFingerprint(before, layers);
+    const cache = {};
+    assert.equal(L.writeAntitruncCacheEntry(cache, key, {
+        sections: SECTIONS,
+        layers,
+        identifiers: ['main', 'style', 'note', 'opt'],
+        presetName: 'Preset P',
+    }), true);
+
+    // 中间插入启用中的新条目：指纹确实不变（新条目按位置拿到 content），但不能命中。
+    const inserted = [before[0], before[1], idEntry('new', 'x', true), before[2], before[3]];
+    assert.equal(await L.structuralFingerprint(inserted, {
+        '0': 'structural', '1': 'content', '2': 'content', '3': 'content', '4': 'content',
+    }), key);
+    assert.equal(await L.findAntitruncCacheEntry(cache, 'Preset P', inserted), null);
+
+    // 删除、排序同理：位置变了就算过期，指纹相同也不算。
+    const deleted = [before[0], before[1], before[3]];
+    assert.equal(await L.structuralFingerprint(deleted, { '0': 'structural', '1': 'content', '2': 'content' }), key);
+    assert.equal(await L.findAntitruncCacheEntry(cache, 'Preset P', deleted), null);
+
+    const reordered = [before[1], before[0], before[2], before[3]];
+    assert.equal(await L.structuralFingerprint(reordered, { '0': 'content', '1': 'structural', '2': 'content', '3': 'content' }), key);
+    assert.equal(await L.findAntitruncCacheEntry(cache, 'Preset P', reordered), null);
+
+    // 开关与改正文不改编号：序列一致，照旧交给结构层指纹判定。
+    const toggled = [before[0], before[1], idEntry('note', 'n', false), before[3]];
+    assert.notEqual(await L.findAntitruncCacheEntry(cache, 'Preset P', toggled), null);
+    const contentEdited = [before[0], idEntry('style', 's-edited', true), before[2], before[3]];
+    assert.notEqual(await L.findAntitruncCacheEntry(cache, 'Preset P', contentEdited), null);
+    const structuralEdited = [idEntry('main', 'm-edited', true), before[1], before[2], before[3]];
+    assert.equal(await L.findAntitruncCacheEntry(cache, 'Preset P', structuralEdited), null);
+
+    // 本批之前写入的条目没记序列：一律算过期（用户重新生成一次即可）。
+    assert.notEqual(await L.findAntitruncCacheEntry(cache, 'Preset P', before), null);
+    delete cache[key].identifiers;
+    assert.equal(await L.findAntitruncCacheEntry(cache, 'Preset P', before), null);
 });
 
 test('two presets with identical entries keep separate cache entries instead of overwriting', async () => {
-    const entries = [entry('A', 'a', true), entry('B', 'b', true)];
+    const entries = [idEntry('A', 'a', true), idEntry('B', 'b', true)];
     const layers = { '0': 'structural', '1': 'content' };
     const key = await L.structuralFingerprint(entries, layers);
     const cache = {};
     assert.equal(L.writeAntitruncCacheEntry(cache, key, {
         sections: ['P节一', 'P节二'],
         layers,
+        identifiers: ['A', 'B'],
         presetName: 'Preset P',
         lastUsedAt: 100,
     }), true);
     assert.equal(L.writeAntitruncCacheEntry(cache, key, {
         sections: ['Q节一', 'Q节二'],
         layers,
+        identifiers: ['A', 'B'],
         presetName: 'Preset Q',
         lastUsedAt: 200,
     }), true);
@@ -898,10 +994,12 @@ test('two presets with identical entries keep separate cache entries instead of 
 test('cache limits: at most 3 entries per preset with LRU eviction', () => {
     const cache = {};
     const layers = { A: 'structural' };
+    const identifiers = ['main'];
     for (let index = 0; index < 4; index += 1) {
         L.writeAntitruncCacheEntry(cache, `p-${index}`, {
             sections: ['A', 'B'],
             layers,
+            identifiers,
             presetName: 'Preset P',
             lastUsedAt: 100 + index,
         });
@@ -913,6 +1011,7 @@ test('cache limits: at most 3 entries per preset with LRU eviction', () => {
     L.writeAntitruncCacheEntry(cache, 'p-4', {
         sections: ['A', 'B'],
         layers,
+        identifiers,
         presetName: 'Preset P',
         lastUsedAt: 600,
     });
@@ -926,6 +1025,7 @@ test('cache limits: global cap is 20 entries across presets', () => {
         L.writeAntitruncCacheEntry(cache, `g-${index}`, {
             sections: ['A', 'B'],
             layers,
+            identifiers: ['main'],
             presetName: `Preset ${index}`,
             lastUsedAt: 1000 + index,
         });
@@ -945,6 +1045,7 @@ test('cache limit defaults are exported and can be tightened for tests', () => {
         L.writeAntitruncCacheEntry(cache, `t-${index}`, {
             sections: ['A', 'B'],
             layers,
+            identifiers: ['main'],
             presetName: 'Tight',
             lastUsedAt: index,
         }, { maxPerPreset: 2, maxGlobal: 20 });
