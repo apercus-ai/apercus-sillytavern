@@ -796,11 +796,11 @@ test('the boundary-note dialog describes the single as-is /plan call and request
     assert.ok(text.includes('不写回酒馆设置'));
     assert.ok(text.includes('api.apercus.ai'));
     assert.ok(text.includes('custom_exclude_body'));
-    // 连接类设置不发送：预设披露那一句不得再把接口地址、请求头这类字段列成
-    // 「会发送」（弹窗别处提到的 custom_url 是接入 Custom 源的说明，与此无关）。
+    // 预设披露那一句只说「原样、不脱敏、不剔除字段」：不点名接口地址、请求头这类字段，
+    // 也不说「连接类设置」发或不发（发什么由用户的预设决定，插件不挑）。
     const disclosure = text.slice(text.indexOf('生成节名单会把'), text.indexOf('超出上限的部分会被截断'));
-    assert.ok(disclosure.includes('连接类设置不会发送'));
-    assert.ok(disclosure.includes('其余设置也不发送'));
+    assert.ok(disclosure.includes('不做脱敏'));
+    assert.equal(disclosure.includes('连接类设置'), false);
     assert.equal(disclosure.includes('proxy_password'), false);
     assert.equal(disclosure.includes('custom_url'), false);
     assert.equal(disclosure.includes('custom_include_headers'), false);

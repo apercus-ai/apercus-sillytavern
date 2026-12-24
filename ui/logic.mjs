@@ -1061,33 +1061,15 @@ function layersPriorityOrder(list) {
     return enabled.concat(disabled);
 }
 
-// 插件拿到的是酒馆的活动设置 oai_settings：预设参数、连接类设置和其他运行时键
-// 混在一起。这里只列酒馆自己标为「预设参数」的键——ST public/scripts/openai.js 的
-// settingsToUpdate 里第四项不是 true 的那些。名单之外的键一律不进提示词：接口
-// 地址、请求头、代理、各家模型名等连接类设置发不出去，酒馆升级后新增的连接类
-// 键也一样。清单对照过 ST 1.17.0（46 个）与 1.19.1（多 tool_call_recurse_limit）；
-// 换核对版本时要重新对照。
-export const ANTITRUNC_PRESET_SETTING_KEYS = Object.freeze([
-    'temperature', 'frequency_penalty', 'presence_penalty', 'top_p', 'top_k', 'top_a', 'min_p',
-    'repetition_penalty', 'max_context_unlocked', 'tool_reasoning_mode', 'openai_max_context',
-    'openai_max_tokens', 'names_behavior', 'send_if_empty', 'impersonation_prompt', 'new_chat_prompt',
-    'new_group_chat_prompt', 'new_example_chat_prompt', 'continue_nudge_prompt', 'bias_preset_selected',
-    'wi_format', 'scenario_format', 'personality_format', 'group_nudge_prompt', 'stream_openai',
-    'assistant_prefill', 'assistant_impersonation', 'use_sysprompt', 'squash_system_messages',
-    'media_inlining', 'inline_image_quality', 'continue_prefill', 'continue_postfix', 'function_calling',
-    'tool_call_recurse_limit', 'show_thoughts', 'reasoning_effort', 'verbosity', 'enable_web_search',
-    'seed', 'n', 'request_images', 'request_image_aspect_ratio', 'request_image_resolution', 'extensions',
-]);
-
-const PRESET_SETTING_KEYS = new Set(ANTITRUNC_PRESET_SETTING_KEYS);
-
 // prompts / prompt_order 不放进设置段：条目在下面原样列出，重复放只会挤占预算。
-// 名单内的预设参数原样序列化（不脱敏，README 已披露会发往 api.apercus.ai）。
+// 其余预设设置原样序列化：不脱敏、不按键筛选——发什么由用户的预设决定，插件
+// 不替用户挑（产品负责人 2026-12-19 / 2026-12-24 决定；README 已披露会发往
+// api.apercus.ai）。
 function serializePresetSettings(presetJson) {
     if (!isPlainObject(presetJson)) return '';
     const settings = {};
     for (const [key, value] of Object.entries(presetJson)) {
-        if (!PRESET_SETTING_KEYS.has(key)) continue;
+        if (key === 'prompts' || key === 'prompt_order') continue;
         setOwn(settings, key, value);
     }
     try {

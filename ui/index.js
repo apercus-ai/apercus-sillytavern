@@ -860,7 +860,7 @@ function buildInfoDialog() {
         '选择模型：确认弹窗之后，UI 先写 custom_url=https://api.apercus.ai/v1 与 custom_model 并保存，再请求插件服务端把当前网关 key 写入酒馆 Custom 源凭据（api_key_custom）。只有服务端明确拒绝（4xx 或完全未写）才回滚 custom_url/custom_model；写入部分成功、超时或其他 5xx 视为结果未知，保留网关 URL 并提示重试/退出登录清理（避免回滚到可能已收到 key 的第三方源）。只有用户在弹窗中确认“切换为 Custom”且服务端成功后，才通过酒馆原生切换入口改 chat_completion_source（不会偷偷改 source）。Custom 源 URL 由酒馆自行追加 /chat/completions。',
         '计量：余额与 H/K 只展示；K 为毫率，仅作说明，插件不做追加额计算。上下文用量为估算值，按 H 的 90%/100% 着色，不参与计费判定。',
         '防截断分节（默认关闭）：手动生成节名单需要已授权与模型；一次 /plan 调用会消耗少量额度。注入只改本次请求副本、不写回酒馆设置：custom_include_body 的 apercus_antitrunc 两键，加上 custom_exclude_body 里追加的工具类字段（tools、tool_choice、response_format、json_schema、functions、function_call）。节名单与分层明文保存在扩展设置，不含任何凭据。',
-        '生成节名单会把预设的参数设置与条目内容原样发送到固定数据面域名 api.apercus.ai，不做脱敏，预设里不要放凭据；接口地址、自定义请求头、代理、各家模型名等连接类设置不会发送，其余设置也不发送。超出上限的部分会被截断，不放进去。',
+        '生成节名单会把预设设置与条目内容原样发送到固定数据面域名 api.apercus.ai，不做脱敏、不剔除字段，预设里不要放凭据。超出上限的部分会被截断，不放进去。',
         '网关 key 与插件登录凭据只写 SillyTavern 服务端密钥库（按用户目录隔离）；浏览器不保存、不回显任何原始 key 或登录凭据。',
         '按 SillyTavern 1.17.0 源码核对（2026-11-23），并在本地 1.17.0 实例做过安装加载冒烟（非验收）；不声明支持其他版本。',
     ]) {
