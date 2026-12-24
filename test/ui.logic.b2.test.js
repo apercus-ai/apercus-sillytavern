@@ -77,7 +77,7 @@ test('plan prompt keeps the fixed spec text and numbers entries by stable index'
     assert.ok(prompt.indexOf('[1]（启用）') < prompt.indexOf('[0]（关闭）'));
 });
 
-test('plan prompt serializes the preset settings as-is without prompts/prompt_order', () => {
+test('plan prompt serializes the preset settings as-is without prompts/prompt_order or connection settings', () => {
     const preset = {
         temperature: 0.7,
         custom_url: 'https://example.invalid/secret',
@@ -86,12 +86,47 @@ test('plan prompt serializes the preset settings as-is without prompts/prompt_or
     };
     const { prompt } = L.buildPlanPrompt(preset, L.presetEntries(preset));
     assert.ok(prompt.includes('"temperature":0.7'));
-    // 不脱敏：设置对象原样进提示词（README 已披露会发往 api.apercus.ai）。
-    assert.ok(prompt.includes('"custom_url":"https://example.invalid/secret"'));
+    // 不脱敏：预设参数原样进提示词（README 已披露会发往 api.apercus.ai）。
+    // 连接类设置例外：插件拿到的是活动设置，接口地址这类键不发送。
+    assert.equal(prompt.includes('custom_url'), false);
+    assert.equal(prompt.includes('example.invalid'), false);
     // prompts / prompt_order 不重复放：条目在第三段原样列出。
     assert.equal(prompt.includes('"prompts"'), false);
     assert.equal(prompt.includes('"prompt_order"'), false);
     assert.ok(prompt.includes('[0]（启用）Main：MAIN-CONTENT'));
+});
+
+test('plan prompt never carries SillyTavern connection settings from the active settings object', () => {
+    // ST 1.17.0 settingsToUpdate 里标为连接设置的键：键名与取值都不得出现。
+    const markers = {
+        custom_url: 'https://third-party.example/v1',
+        custom_include_headers: 'HDR-PLACEHOLDER-123',
+        proxy_password: 'PROXY-PLACEHOLDER-123',
+        custom_model: 'MODEL-PLACEHOLDER-123',
+        chat_completion_source: 'SOURCE-PLACEHOLDER-123',
+        openrouter_model: 'ORMODEL-PLACEHOLDER-123',
+    };
+    const preset = {
+        temperature: 0.9,
+        names_behavior: 1,
+        prompts: [{ identifier: 'main', name: 'Main', content: 'MAIN-CONTENT' }],
+        prompt_order: [{ character_id: 100001, order: [{ identifier: 'main', enabled: true }] }],
+    };
+    assert.equal(L.ANTITRUNC_CONNECTION_SETTING_KEYS.length, 52);
+    for (const key of L.ANTITRUNC_CONNECTION_SETTING_KEYS) {
+        preset[key] = `DROP-ME-${key}`;
+    }
+    Object.assign(preset, markers);
+    const { prompt } = L.buildPlanPrompt(preset, L.presetEntries(preset));
+    assert.ok(prompt.includes('"temperature":0.9'));
+    assert.ok(prompt.includes('"names_behavior":1'));
+    for (const key of Object.keys(markers)) {
+        assert.equal(prompt.includes(`"${key}"`), false, key);
+    }
+    for (const value of Object.values(markers)) {
+        assert.equal(prompt.includes(value), false, value);
+    }
+    assert.equal(prompt.includes('DROP-ME-'), false);
 });
 
 test('plan prompt caps the settings block at 8000 characters and marks truncation', () => {

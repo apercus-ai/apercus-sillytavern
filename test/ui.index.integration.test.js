@@ -563,7 +563,7 @@ async function loadUiModule() {
         .replace(saveLine, 'const nativeSaveSettings = globalThis.__AG_TEST_NATIVE_SAVE_SETTINGS__;')
         .replace(logicLine, `import * as L from ${JSON.stringify(logicUrl)};`)
         + '\nexport { init, injectAntitrunc, onChatCompletionSettingsReady, evaluateAntitrunc, '
-        + 'generateSections, applySuggestedMaxTokens, onAntitruncToggleChange, onPresetChanged, '
+        + 'generateSections, cancelGeneration, applySuggestedMaxTokens, onAntitruncToggleChange, onPresetChanged, '
         + 'readSelectedPreset, resetAntitruncView, antitrunc, state, els, '
         + 'refreshKeys, refreshModels, refreshModelHealth, refreshBalance, renderKeys, renderModels, '
         + 'renderModelHealthBlock, renderBalance, '
@@ -689,6 +689,7 @@ function resetAll() {
     mod.antitrunc.guardReason = null;
     mod.antitrunc.guardToastShown = false;
     mod.antitrunc.generationFailed = false;
+    mod.antitrunc.generationController = null;
     mod.antitrunc.floorToastValue = null;
     mod.antitrunc.customKeyPresent = null;
     mod.antitrunc.cleanupInFlight = false;
@@ -795,7 +796,13 @@ test('the boundary-note dialog describes the single as-is /plan call and request
     assert.ok(text.includes('不写回酒馆设置'));
     assert.ok(text.includes('api.apercus.ai'));
     assert.ok(text.includes('custom_exclude_body'));
-    assert.ok(text.includes('proxy_password'));
+    // 连接类设置不发送：预设披露那一句不得再把接口地址、请求头这类字段列成
+    // 「会发送」（弹窗别处提到的 custom_url 是接入 Custom 源的说明，与此无关）。
+    const disclosure = text.slice(text.indexOf('生成节名单会把'), text.indexOf('超出上限的部分会被截断'));
+    assert.ok(disclosure.includes('连接类设置不会发送'));
+    assert.equal(disclosure.includes('proxy_password'), false);
+    assert.equal(disclosure.includes('custom_url'), false);
+    assert.equal(disclosure.includes('custom_include_headers'), false);
 });
 
 // ---------- A：活动设置优先 ----------
@@ -1324,13 +1331,16 @@ test('/plan installs no timeout timer: no timer is scheduled while the request i
         const pending = mod.generateSections();
         for (let index = 0; index < 3; index += 1) await tick();
         assert.equal(planSignals.length, 1);
-        assert.equal(planSignals[0], null);
+        // /plan 带的 signal 只用于用户取消，不属于任何计时器：在途期间不会被中止。
+        assert.ok(planSignals[0]);
+        assert.equal(planSignals[0].aborted, false);
         // 不管是原来的 10 秒、65 秒还是别的时长：在途期间没有任何计时器。
         assert.deepEqual(timers, []);
         resolvePlan();
         await pending;
         await settle();
         assert.equal(mod.antitrunc.cacheHit, true);
+        assert.equal(planSignals[0].aborted, false);
         assert.deepEqual(timers, []);
     } finally {
         globalThis.window.setTimeout = realSet;
@@ -1338,6 +1348,132 @@ test('/plan installs no timeout timer: no timer is scheduled while the request i
         globalThis.window.setInterval = realSetInterval;
         globalThis.window.clearInterval = realClearInterval;
     }
+});
+
+// ---------- 生成期间可以取消 ----------
+
+test('cancelling an in-flight generation aborts /plan and drops the late reply', async () => {
+    resetAll();
+    await enableAntitrunc();
+    let resolvePlan;
+    queryFixtures.planDeferred = new Promise((resolve) => { resolvePlan = resolve; });
+    planQueue.push({ text: PLAN_TEXT });
+    const pending = mod.generateSections();
+    for (let index = 0; index < 3; index += 1) await tick();
+    assert.equal(planSignals.length, 1);
+    const signal = planSignals[0];
+    assert.ok(signal);
+    assert.equal(signal.aborted, false);
+    // 生成期间同一个按钮就是「取消生成」，且可点。
+    assert.equal(mod.els.antitruncButton.textContent, '取消生成');
+    assert.equal(mod.els.antitruncButton.disabled, false);
+
+    mod.els.antitruncButton.click();
+    assert.equal(signal.aborted, true);
+    assert.equal(mod.antitrunc.generating, false);
+    assert.equal(mod.els.antitruncNote.hidden, false);
+    assert.ok(mod.els.antitruncNote.textContent.includes('已取消'));
+    assert.notEqual(mod.els.antitruncButton.textContent, '取消生成');
+    // 面板回到生成前（未生成），没有缓存写入。
+    assert.equal(mod.antitrunc.cacheHit, false);
+    assert.deepEqual(mod.antitrunc.sections, null);
+    assert.equal(Object.keys(cachedEntries() || {}).length, 0);
+
+    // 测试桩不响应中止，成功响应会迟到：必须丢弃，不写缓存、不改面板、不弹提示。
+    toastr.messages.length = 0;
+    resolvePlan();
+    await pending;
+    await settle();
+    assert.equal(mod.antitrunc.cacheHit, false);
+    assert.deepEqual(mod.antitrunc.sections, null);
+    assert.equal(Object.keys(cachedEntries() || {}).length, 0);
+    assert.equal(toastr.messages.length, 0);
+    assert.ok(mod.els.antitruncNote.textContent.includes('已取消'));
+    assert.equal(mod.antitrunc.generationController, null);
+
+    // 取消后可以重新生成。
+    delete queryFixtures.planDeferred;
+    await generate();
+    assert.equal(planCalls.length, 2);
+    assert.equal(mod.antitrunc.cacheHit, true);
+    assert.deepEqual(mod.antitrunc.sections, ['开场', '收束']);
+});
+
+test('cancelling restores the panel exactly as it was before generating', async () => {
+    resetAll();
+    await enableAntitrunc();
+    planQueue.push({ fail: true, status: 502, code: 'upstream_unavailable' });
+    await mod.generateSections();
+    await settle();
+    assert.equal(mod.antitrunc.generationFailed, true);
+    assert.equal(mod.els.antitruncButton.textContent, '重新生成节名单');
+    const stateBefore = mod.els.antitruncState.textContent;
+
+    let resolvePlan;
+    queryFixtures.planDeferred = new Promise((resolve) => { resolvePlan = resolve; });
+    planQueue.push({ text: PLAN_TEXT });
+    const pending = mod.generateSections();
+    for (let index = 0; index < 3; index += 1) await tick();
+    assert.equal(mod.els.antitruncButton.textContent, '取消生成');
+    mod.cancelGeneration();
+    assert.equal(mod.els.antitruncButton.textContent, '重新生成节名单');
+    assert.equal(mod.els.antitruncState.textContent, stateBefore);
+
+    resolvePlan();
+    await pending;
+    await settle();
+    assert.equal(mod.antitrunc.generationFailed, true);
+    assert.equal(Object.keys(cachedEntries() || {}).length, 0);
+});
+
+test('cancelling after the generation finished changes nothing', async () => {
+    resetAll();
+    await enableAntitrunc();
+    await generate();
+    assert.deepEqual(mod.antitrunc.sections, ['开场', '收束']);
+    mod.cancelGeneration();
+    await settle();
+    assert.equal(mod.antitrunc.cacheHit, true);
+    assert.deepEqual(mod.antitrunc.sections, ['开场', '收束']);
+    assert.equal(mod.els.antitruncNote.hidden, true);
+});
+
+test('a cancelled run that finishes late does not disturb a new generation already in flight', async () => {
+    resetAll();
+    await enableAntitrunc();
+    let resolveFirst;
+    queryFixtures.planDeferred = new Promise((resolve) => { resolveFirst = resolve; });
+    planQueue.push({ text: PLAN_TEXT });
+    const first = mod.generateSections();
+    for (let index = 0; index < 3; index += 1) await tick();
+    mod.cancelGeneration();
+
+    // 用户马上重新点「生成」：第二次在途，第一次的响应还没到。
+    let resolveSecond;
+    queryFixtures.planDeferred = new Promise((resolve) => { resolveSecond = resolve; });
+    planQueue.push({ text: PLAN_TEXT });
+    const second = mod.generateSections();
+    for (let index = 0; index < 3; index += 1) await tick();
+    assert.equal(planSignals.length, 2);
+    assert.equal(planSignals[0].aborted, true);
+    assert.equal(planSignals[1].aborted, false);
+    assert.equal(mod.antitrunc.generating, true);
+    assert.equal(mod.els.antitruncButton.textContent, '取消生成');
+
+    // 第一次的迟到响应到达：旧这一次结束，不能把新这一次复位。
+    resolveFirst();
+    await first;
+    await settle();
+    assert.equal(mod.antitrunc.generating, true);
+    assert.equal(mod.els.antitruncButton.textContent, '取消生成');
+    assert.equal(Object.keys(cachedEntries() || {}).length, 0);
+
+    resolveSecond();
+    await second;
+    await settle();
+    assert.equal(mod.antitrunc.generating, false);
+    assert.equal(mod.antitrunc.cacheHit, true);
+    assert.deepEqual(mod.antitrunc.sections, ['开场', '收束']);
 });
 
 test('max_tokens below the section floor offers and applies the suggested value within budget (U3)', async () => {

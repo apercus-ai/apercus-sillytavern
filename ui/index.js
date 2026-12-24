@@ -135,6 +135,8 @@ const antitrunc = {
     supported: false,
     enabled: false,
     generating: false,
+    // 生成期间那一次 /plan 的 AbortController，只用于用户点「取消生成」。
+    generationController: null,
     evaluating: false,
     evaluatePending: false,
     // 生成期间预设被切换：完成后重新评估当前预设。
@@ -570,7 +572,10 @@ function buildAntitruncSection() {
     wrap.append(title, toggleRow, statusLine, note, actions, listTitle, list);
 
     toggle.addEventListener('change', onAntitruncToggleChange);
-    button.addEventListener('click', () => { void generateSections(); });
+    // 生成期间同一个按钮就是「取消生成」（/plan 不设超时，用户要能主动中断等待）。
+    button.addEventListener('click', () => {
+        void (antitrunc.generating ? cancelGeneration() : generateSections());
+    });
     suggest.addEventListener('click', applySuggestedMaxTokens);
 
     return {
@@ -855,7 +860,7 @@ function buildInfoDialog() {
         '选择模型：确认弹窗之后，UI 先写 custom_url=https://api.apercus.ai/v1 与 custom_model 并保存，再请求插件服务端把当前网关 key 写入酒馆 Custom 源凭据（api_key_custom）。只有服务端明确拒绝（4xx 或完全未写）才回滚 custom_url/custom_model；写入部分成功、超时或其他 5xx 视为结果未知，保留网关 URL 并提示重试/退出登录清理（避免回滚到可能已收到 key 的第三方源）。只有用户在弹窗中确认“切换为 Custom”且服务端成功后，才通过酒馆原生切换入口改 chat_completion_source（不会偷偷改 source）。Custom 源 URL 由酒馆自行追加 /chat/completions。',
         '计量：余额与 H/K 只展示；K 为毫率，仅作说明，插件不做追加额计算。上下文用量为估算值，按 H 的 90%/100% 着色，不参与计费判定。',
         '防截断分节（默认关闭）：手动生成节名单需要已授权与模型；一次 /plan 调用会消耗少量额度。注入只改本次请求副本、不写回酒馆设置：custom_include_body 的 apercus_antitrunc 两键，加上 custom_exclude_body 里追加的工具类字段（tools、tool_choice、response_format、json_schema、functions、function_call）。节名单与分层明文保存在扩展设置，不含任何凭据。',
-        '生成节名单会把预设设置与条目内容原样发送到固定数据面域名 api.apercus.ai，不做脱敏；预设设置里的连接类字段（chat_completion_source、custom_url、custom_model、custom_include_body、custom_exclude_body、custom_include_headers、custom_prompt_post_processing、reverse_proxy、proxy_password 等）也在发送范围内，预设里不要放凭据。超出上限的部分会被截断，不放进去。',
+        '生成节名单会把预设设置与条目内容原样发送到固定数据面域名 api.apercus.ai，不做脱敏，预设里不要放凭据；接口地址、自定义请求头、代理、各家模型名等连接类设置不会发送。超出上限的部分会被截断，不放进去。',
         '网关 key 与插件登录凭据只写 SillyTavern 服务端密钥库（按用户目录隔离）；浏览器不保存、不回显任何原始 key 或登录凭据。',
         '按 SillyTavern 1.17.0 源码核对（2026-11-23），并在本地 1.17.0 实例做过安装加载冒烟（非验收）；不声明支持其他版本。',
     ]) {
@@ -1510,6 +1515,17 @@ async function request(path, options = {}) {
     const timer = controller === null
         ? null
         : window.setTimeout(() => controller.abort(), timeoutMs);
+    // 用户主动取消（options.signal）：没有计时器时直接用外部 signal，有计时器时
+    // 与计时器联动。它不是超时，/plan 的不设超时不变。
+    const external = options.signal && typeof options.signal.addEventListener === 'function'
+        ? options.signal
+        : null;
+    if (controller !== null && external !== null) {
+        external.addEventListener('abort', () => controller.abort(), { once: true });
+    }
+    const signal = controller !== null
+        ? controller.signal
+        : (external !== null ? external : undefined);
     try {
         const headers = ctx && typeof ctx.getRequestHeaders === 'function'
             ? ctx.getRequestHeaders()
@@ -1517,7 +1533,7 @@ async function request(path, options = {}) {
         const response = await fetch(`${ROUTE}${path}`, {
             method: options.method || 'GET',
             headers,
-            signal: controller === null ? undefined : controller.signal,
+            signal,
             body: options.body,
         });
         const text = await response.text();
@@ -3498,9 +3514,12 @@ function renderAntitrunc() {
     els.antitruncToggle.disabled = antitrunc.generating || !bound;
     els.antitruncState.textContent = `${panelState.state}：${panelState.message}`;
     els.antitruncState.className = `ag-antitrunc-state ${antitruncStateClass(panelState.state)}`;
-    els.antitruncButton.disabled = antitrunc.generating || !antitrunc.enabled || !bound || model === null;
+    // 生成期间按钮变成「取消生成」：/plan 不设超时，用户要能主动中断等待。
+    els.antitruncButton.disabled = antitrunc.generating
+        ? false
+        : (!antitrunc.enabled || !bound || model === null);
     els.antitruncButton.textContent = antitrunc.generating
-        ? '正在生成…'
+        ? '取消生成'
         : (antitrunc.fingerprintExpired || antitrunc.generationFailed
             ? '重新生成节名单'
             : '生成节名单');
@@ -3815,12 +3834,14 @@ function clipReason(reason) {
     return text.length > 80 ? `${text.slice(0, 80)}…` : text;
 }
 
-async function requestPlan(model, prompt) {
+async function requestPlan(model, prompt, signal) {
     const result = await request('/plan', {
         method: 'POST',
         body: JSON.stringify({ model, prompt }),
         // 不设超时（契约 v0.5）：超时/网络错误/5xx 都直接报错，由用户手动重试。
+        // signal 只用于用户点「取消生成」，不是超时。
         timeoutMs: Infinity,
+        signal,
     });
     if (!result.ok) {
         // W10b：/plan 的 409 not_connected 可能是数据面 401 触发的登录失效；
@@ -3872,9 +3893,12 @@ async function generateSections() {
     }
 
     antitrunc.generating = true;
+    // 这次 /plan 的中止开关：用户点「取消生成」时 abort。取消后面板要回到生成前
+    // 的样子，所以这里不清 generationFailed（成功时由各成功分支清）。
+    const controller = new AbortController();
+    antitrunc.generationController = controller;
     // 作废在途评估：手动生成的结果优先，避免旧评估回写覆盖。
     evaluateSeq += 1;
-    antitrunc.generationFailed = false;
     hideAntitruncNote();
     renderAntitrunc();
     try {
@@ -3898,7 +3922,10 @@ async function generateSections() {
 
         // 一次 /plan：同时出节名单与分层；格式不对直接报错，不自动重问。
         const input = L.buildPlanPrompt(preset.presetJson, entries);
-        const attempt = await requestPlan(model, input.prompt);
+        if (controller.signal.aborted) return;
+        const attempt = await requestPlan(model, input.prompt, controller.signal);
+        // 用户已取消：迟到的结果（成功或失败）一律丢弃，面板保持取消后的样子。
+        if (controller.signal.aborted) return;
         if (!attempt.ok) {
             markGenerationFailed(`生成失败：${clipReason(attempt.summary)}。`);
             return;
@@ -3945,15 +3972,32 @@ async function generateSections() {
         antitrunc.suggestedMaxTokens = null;
         antitruncToast('success', `已生成节名单：${parsed.sections.join('、')}`);
     } catch {
+        if (controller.signal.aborted) return;
         markGenerationFailed('生成失败：内部错误。');
     } finally {
-        antitrunc.generating = false;
-        renderAntitrunc();
-        if (antitrunc.refreshAfterGeneration) {
-            antitrunc.refreshAfterGeneration = false;
-            void evaluateAntitrunc();
+        // 取消后用户可能已经重新点了「生成」：旧这一次结束时不能再动新一次的状态。
+        if (antitrunc.generationController === controller) {
+            antitrunc.generationController = null;
+            antitrunc.generating = false;
+            renderAntitrunc();
+            if (antitrunc.refreshAfterGeneration) {
+                antitrunc.refreshAfterGeneration = false;
+                void evaluateAntitrunc();
+            }
         }
     }
+}
+
+// 用户主动取消生成：只中断界面这边对 /plan 的等待；插件服务端那次上游调用会
+// 自己跑完并丢弃结果。名单、过期、失败这些状态在生成期间不变，面板即回到生成
+// 前的样子；不写缓存，也不弹错误。
+function cancelGeneration() {
+    const controller = antitrunc.generationController;
+    if (!antitrunc.generating || !controller) return;
+    controller.abort();
+    antitrunc.generating = false;
+    renderAntitrunc();
+    showAntitruncNote('已取消生成。');
 }
 
 function applySuggestedMaxTokens() {
