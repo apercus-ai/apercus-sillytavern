@@ -149,11 +149,6 @@ const antitrunc = {
     guardToastShown: false,
     // 最近一次成功写入的完整 custom_include_body；只存内存，用于识别插件旧键。
     lastInjectedBody: null,
-    // 最近一次写入的 custom_exclude_body 与其注入前的原值：提前返回/关闭分段时
-    // 只还原这份副本，不写回酒馆设置（做法同 lastInjectedBody）。
-    lastInjectedExcludeBody: null,
-    excludeBodyBeforeInjection: null,
-    excludeBodyBeforePresent: false,
     // max_tokens 地板提示的一次性 toast 去重值。
     floorToastValue: null,
     presetName: null,
@@ -174,6 +169,12 @@ const antitrunc = {
     cleanupAttemptUrl: null,
     cleanupAttemptAt: 0,
 };
+
+// 插件在哪个请求副本上写入过 custom_exclude_body、写入前是什么：按请求对象身份
+// 记录，随对象回收。只还原同一个对象——酒馆每次请求都新建副本（1.17.0
+// public/scripts/openai.js:2625，1.19.1 :2803），别的请求即使文字恰好相同也是
+// 用户自己的内容，不碰。
+const injectedExcludeBodies = new WeakMap();
 
 let ctx = null;
 let els = null;
@@ -3906,8 +3907,12 @@ async function generateSections() {
         // → 不重复调用。
         const cache = readSectionsCache();
         const cached = await L.findAntitruncCacheEntry(cache, preset.name, entries);
+        // 用户已取消：之后每个 await 之后、任何副作用（写缓存、改面板、弹提示）
+        // 之前都重查一次，迟到的结果一律丢弃。
+        if (controller.signal.aborted) return;
         if (cached) {
             const freshStructural = await currentPresetStructuralFingerprint(preset.name, cached.layers);
+            if (controller.signal.aborted) return;
             if (freshStructural === cached.key) {
                 touchCacheEntry(cache, cached.cacheKey);
                 applyAntitruncView(preset.name, cached, cached.key, false);
@@ -3936,15 +3941,11 @@ async function generateSections() {
             return;
         }
         const structural = await L.structuralFingerprint(entries, parsed.layers);
+        if (controller.signal.aborted) return;
         if (!structural) {
             markGenerationFailed('无法计算结构指纹，未生成节名单。');
             return;
         }
-
-        saveCacheEntry(structural, {
-            sections: parsed.sections,
-            layers: parsed.layers,
-        }, preset.name);
 
         // 生成期间预设可能被切换：结果按发起时预设保存，但不要把旧预设的
         // 名单盖到新预设的运行态上。
@@ -3955,6 +3956,13 @@ async function generateSections() {
             switched = currentEntries.length === 0
                 || (await L.structuralFingerprint(currentEntries, parsed.layers)) !== structural;
         }
+        // 写缓存是副作用：排在最后一个 await 与取消检查之后。
+        if (controller.signal.aborted) return;
+        saveCacheEntry(structural, {
+            sections: parsed.sections,
+            layers: parsed.layers,
+        }, preset.name);
+
         antitrunc.generationFailed = false;
         if (switched) {
             antitrunc.refreshAfterGeneration = true;
@@ -4051,20 +4059,20 @@ function cleanStaleAntitruncBody(generateData) {
     restoreInjectedExcludeBody(generateData);
 }
 
-// 只改本次请求副本：当前值仍等于上次注入的值才还原成注入前的原值（含键原
-// 本不存在的情形），用户改过的内容不触碰；不写回酒馆设置。
+// 只改本次请求副本，且只还原插件写入过的那个对象：该副本的当前值仍等于写入值
+// 才还原成写入前的原值（含键原本不存在的情形），用户改过的内容不触碰；不写回
+// 酒馆设置。归属按请求对象身份判断，不跨请求比较文字。
 function restoreInjectedExcludeBody(data) {
-    const last = antitrunc.lastInjectedExcludeBody;
-    if (typeof last !== 'string') return;
-    if (data.custom_exclude_body !== last) return;
-    if (antitrunc.excludeBodyBeforePresent) {
-        data.custom_exclude_body = antitrunc.excludeBodyBeforeInjection;
+    if (!isPlainObj(data)) return;
+    const injected = injectedExcludeBodies.get(data);
+    if (!injected) return;
+    injectedExcludeBodies.delete(data);
+    if (data.custom_exclude_body !== injected.value) return;
+    if (injected.present) {
+        data.custom_exclude_body = injected.before;
     } else {
         delete data.custom_exclude_body;
     }
-    antitrunc.lastInjectedExcludeBody = null;
-    antitrunc.excludeBodyBeforeInjection = null;
-    antitrunc.excludeBodyBeforePresent = false;
 }
 
 async function injectAntitrunc(generateData) {
@@ -4175,9 +4183,11 @@ async function injectAntitrunc(generateData) {
     data.custom_include_body = merged.body;
     antitrunc.lastInjectedBody = merged.body;
     data.custom_exclude_body = excluded.body;
-    antitrunc.lastInjectedExcludeBody = excluded.body;
-    antitrunc.excludeBodyBeforeInjection = excludeBefore.value;
-    antitrunc.excludeBodyBeforePresent = excludeBefore.present;
+    injectedExcludeBodies.set(data, {
+        value: excluded.body,
+        before: excludeBefore.value,
+        present: excludeBefore.present,
+    });
 
     // 注入成功即同步运行态（缓存命中、指纹有效）。
     antitrunc.presetName = preset.name;

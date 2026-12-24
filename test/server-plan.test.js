@@ -4,7 +4,7 @@
 // 固定上游目标与不重试语义。helper 与 server-core.test.js 同款（假 req/res、
 // makeFetch 录制型假 fetch），保持两文件独立、无共享运行时。
 
-const { test, mock } = require('node:test');
+const { test } = require('node:test');
 const assert = require('node:assert/strict');
 
 const { createCore } = require('../server/core.js');
@@ -313,8 +313,23 @@ test('plan: network errors are sent exactly once', async () => {
 });
 
 test('plan: a hanging upstream is never aborted by a plugin timer and fetch gets no signal', async (t) => {
-    mock.timers.enable({ apis: ['setTimeout', 'setInterval'] });
-    t.after(() => mock.timers.reset());
+    // 不用 mock timers（选项对象形式要 Node 20.11+，本仓声明 Node >= 20）：直接盯着
+    // 全局计时器——/plan 这条路径上一个都不该设，没有计时器就没有会中止它的东西。
+    const armed = [];
+    const realSetTimeout = globalThis.setTimeout;
+    const realSetInterval = globalThis.setInterval;
+    globalThis.setTimeout = function (handler, ms, ...args) {
+        armed.push(ms);
+        return realSetTimeout.call(this, handler, ms, ...args);
+    };
+    globalThis.setInterval = function (handler, ms, ...args) {
+        armed.push(ms);
+        return realSetInterval.call(this, handler, ms, ...args);
+    };
+    t.after(() => {
+        globalThis.setTimeout = realSetTimeout;
+        globalThis.setInterval = realSetInterval;
+    });
     let fetchInit = null;
     const fetchImpl = (url, options) => {
         fetchInit = options;
@@ -325,12 +340,8 @@ test('plan: a hanging upstream is never aborted by a plugin timer and fetch gets
     const pending = call(core.handlers.plan, planReq()).then((value) => { settled = value; });
     for (let index = 0; index < 5; index += 1) await new Promise((resolve) => setImmediate(resolve));
     assert.notEqual(fetchInit, null);
-
-    for (const ms of [30000, 65000, 300000]) {
-        mock.timers.tick(ms);
-        await new Promise((resolve) => setImmediate(resolve));
-        assert.equal(settled, null, `settled after ${ms}ms`);
-    }
+    assert.deepEqual(armed, []);
+    assert.equal(settled, null);
     // 没有 signal（也就没有可被计时器 abort 的东西）。
     assert.equal(fetchInit.signal, undefined);
     assert.equal(Object.hasOwn(fetchInit, 'signal'), false);
@@ -364,6 +375,17 @@ test('plan: 200 with malformed body or shape fails closed without retry', async 
     assert.equal(resultShape.statusCode, 502);
     assert.equal(resultShape.json().error.code, 'upstream_invalid_response');
     assert.equal(badShape.calls.length, 1);
+});
+
+test('plan: 200 with a body over maxBytes fails closed as upstream_invalid_response without retry', async () => {
+    // 上限设成 1KiB，上游回一段超限的合法 JSON：读正文时拒绝，只发一次请求。
+    const tooBig = makeFetch({ status: 200, body: streamOf(completionBody('x'.repeat(4096)), 64) });
+    const core = buildCore({ fetchImpl: tooBig, maxBytes: 1024 });
+    const result = await call(core.handlers.plan, planReq());
+    assert.equal(result.statusCode, 502);
+    assert.equal(result.json().error.code, 'upstream_invalid_response');
+    assert.equal(tooBig.calls.length, 1);
+    assertNoStore(result);
 });
 
 test('plan: per-request directories pick the binding; other users stay not_connected', async () => {

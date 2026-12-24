@@ -682,9 +682,6 @@ function resetAll() {
     mod.state.wasAuthorized = false;
     mod.antitrunc.enabled = false;
     mod.antitrunc.lastInjectedBody = null;
-    mod.antitrunc.lastInjectedExcludeBody = null;
-    mod.antitrunc.excludeBodyBeforeInjection = null;
-    mod.antitrunc.excludeBodyBeforePresent = false;
     mod.antitrunc.guardBlocked = false;
     mod.antitrunc.guardReason = null;
     mod.antitrunc.guardToastShown = false;
@@ -741,6 +738,52 @@ function cachedEntries() {
 function lastToast(kind) {
     const filtered = toastr.messages.filter((item) => item.kind === kind);
     return filtered.length > 0 ? filtered[filtered.length - 1] : null;
+}
+
+// 最多等到 deadline 毫秒（默认 5 秒），期间每轮让出事件循环；返回最后是否为真。
+// 按墙钟而不是固定轮数等：机器再慢也不会因为轮数用完而误判。
+async function waitFor(predicate, timeoutMs) {
+    const deadline = Date.now() + (timeoutMs || 5000);
+    do {
+        if (predicate()) return true;
+        await tick();
+    } while (Date.now() < deadline);
+    return predicate();
+}
+
+// 让 crypto.subtle.digest 从此刻起的第 holdAt 次调用停住，直到 gate.release()：
+// 用来把生成流程卡在「算结构指纹」的 await 上。gate.held 表示已经卡住。run 返回
+// 或抛错后都放开并还原全局 crypto。
+async function withHeldDigest(holdAt, run) {
+    const realCrypto = globalThis.crypto;
+    const descriptor = Object.getOwnPropertyDescriptor(globalThis, 'crypto');
+    const gate = { calls: 0, held: false, release: null };
+    let announceHeld = null;
+    const held = new Promise((resolve) => { announceHeld = resolve; });
+    const standIn = {
+        getRandomValues: (array) => realCrypto.getRandomValues(array),
+        randomUUID: () => realCrypto.randomUUID(),
+        subtle: {
+            digest: async (algorithm, data) => {
+                gate.calls += 1;
+                if (gate.calls === holdAt) {
+                    gate.held = true;
+                    announceHeld();
+                    await new Promise((resolve) => { gate.release = resolve; });
+                }
+                return realCrypto.subtle.digest(algorithm, data);
+            },
+        },
+    };
+    Object.defineProperty(globalThis, 'crypto', {
+        value: standIn, writable: true, enumerable: true, configurable: true,
+    });
+    try {
+        return await run(gate, held);
+    } finally {
+        if (gate.release) gate.release();
+        Object.defineProperty(globalThis, 'crypto', descriptor);
+    }
 }
 
 before(async () => {
@@ -1153,46 +1196,50 @@ test('a non-string custom_exclude_body is left untouched and blocks injection wi
     assert.ok(mod.els.antitruncNote.textContent.includes('不是 YAML 文本'));
 });
 
-test('every early-return path restores custom_exclude_body to its pre-injection value', async () => {
+test('every early-return path restores custom_exclude_body on the request object the plugin wrote to', async () => {
     resetAll();
     await enableAntitrunc();
     await generate();
     const original = '- user-line';
-    const freshInjected = async () => {
+    // 插件写入过的那个请求副本再次进入（酒馆对同一个对象重发事件）。
+    const injectedObject = async () => {
         const data = await inject(makeGenerateData({ custom_exclude_body: original }));
         assert.notEqual(data.custom_exclude_body, original);
-        return data.custom_exclude_body;
+        return data;
     };
 
     // 1) 关掉防截断。
-    let injected = await freshInjected();
+    let data = await injectedObject();
     mod.els.antitruncToggle.checked = false;
     mod.onAntitruncToggleChange();
     await settle();
-    assert.equal((await inject(makeGenerateData({ custom_exclude_body: injected }))).custom_exclude_body, original);
+    await inject(data);
+    assert.equal(data.custom_exclude_body, original);
     mod.els.antitruncToggle.checked = true;
     mod.onAntitruncToggleChange();
     await settle();
 
     // 2) 守卫不过（n 非 1）。
-    injected = await freshInjected();
-    assert.equal((await inject(makeGenerateData({ custom_exclude_body: injected, n: 2 }))).custom_exclude_body, original);
+    data = await injectedObject();
+    data.n = 2;
+    await inject(data);
+    assert.equal(data.custom_exclude_body, original);
 
     // 3) 非网关目标。
-    injected = await freshInjected();
+    data = await injectedObject();
     const url = ctx.chatCompletionSettings.custom_url;
     ctx.chatCompletionSettings.custom_url = 'https://evil.example/v1';
-    assert.equal((await inject(makeGenerateData({
-        custom_url: 'https://evil.example/v1',
-        custom_exclude_body: injected,
-    }))).custom_exclude_body, original);
+    data.custom_url = 'https://evil.example/v1';
+    await inject(data);
+    assert.equal(data.custom_exclude_body, original);
     ctx.chatCompletionSettings.custom_url = url;
 
     // 4) 清单过期（结构层条目改动）。
-    injected = await freshInjected();
+    data = await injectedObject();
     const main = ctx.chatCompletionSettings.prompts.find((item) => item.identifier === 'main');
     main.content = 'main-after-injection';
-    assert.equal((await inject(makeGenerateData({ custom_exclude_body: injected }))).custom_exclude_body, original);
+    await inject(data);
+    assert.equal(data.custom_exclude_body, original);
 
     // 原本没有该键：早退后整个键被删掉，不留下空串。
     resetAll();
@@ -1203,8 +1250,29 @@ test('every early-return path restores custom_exclude_body to its pre-injection 
     mod.els.antitruncToggle.checked = false;
     mod.onAntitruncToggleChange();
     await settle();
-    const restored = await inject(makeGenerateData({ custom_exclude_body: withKey.custom_exclude_body }));
-    assert.equal(Object.hasOwn(restored, 'custom_exclude_body'), false);
+    await inject(withKey);
+    assert.equal(Object.hasOwn(withKey, 'custom_exclude_body'), false);
+});
+
+test('custom_exclude_body restore is bound to the request object: another request with the same text is left alone', async () => {
+    resetAll();
+    await enableAntitrunc();
+    await generate();
+    // 请求 A 被插件写入过。
+    const a = await inject(makeGenerateData({ custom_exclude_body: '- user-line' }));
+    const injectedText = a.custom_exclude_body;
+    assert.notEqual(injectedText, '- user-line');
+    // 请求 B 是另一个对象，文字是用户自己写的、恰好与 A 写入后的完全相同
+    // （酒馆每次请求都从设置新建副本）。
+    mod.els.antitruncToggle.checked = false;
+    mod.onAntitruncToggleChange();
+    await settle();
+    const b = await inject(makeGenerateData({ custom_exclude_body: injectedText }));
+    // 插件没在 B 上写过：一个字都不动。
+    assert.equal(b.custom_exclude_body, injectedText);
+    // 只有 A 这个对象再次进入才还原。
+    await inject(a);
+    assert.equal(a.custom_exclude_body, '- user-line');
 });
 
 test('user-owned same-name keys with different values win over injection (U6)', async () => {
@@ -1475,6 +1543,70 @@ test('a cancelled run that finishes late does not disturb a new generation alrea
     assert.equal(mod.antitrunc.generating, false);
     assert.equal(mod.antitrunc.cacheHit, true);
     assert.deepEqual(mod.antitrunc.sections, ['开场', '收束']);
+});
+
+// /plan 已经返回、正在算结构指纹时点「取消生成」：之后的 await 恢复时不能再写
+// 缓存、改面板或弹提示（评审意见：只在 /plan 返回后查一次取消不够）。
+test('cancelling while a fingerprint is still being computed after /plan replied drops the result', async () => {
+    // 两处 await：算发起时条目的指纹（第 1 次 digest）、复核当前预设（第 2 次）。
+    for (const holdAt of [1, 2]) {
+        resetAll();
+        await enableAntitrunc();
+        let resolvePlan;
+        queryFixtures.planDeferred = new Promise((resolve) => { resolvePlan = resolve; });
+        planQueue.push({ text: PLAN_TEXT });
+        const pending = mod.generateSections();
+        assert.ok(await waitFor(() => planSignals.length === 1));
+        await withHeldDigest(holdAt, async (gate) => {
+            resolvePlan();
+            assert.ok(await waitFor(() => gate.held), `digest #${holdAt} was not reached`);
+            assert.equal(mod.antitrunc.generating, true, `hold ${holdAt}`);
+            mod.cancelGeneration();
+            assert.ok(mod.els.antitruncNote.textContent.includes('已取消'), `hold ${holdAt}`);
+            toastr.messages.length = 0;
+            gate.release();
+        });
+        await pending;
+        await settle();
+        assert.equal(Object.keys(cachedEntries() || {}).length, 0, `hold ${holdAt}`);
+        assert.equal(mod.antitrunc.sections, null, `hold ${holdAt}`);
+        assert.equal(mod.antitrunc.cacheHit, false, `hold ${holdAt}`);
+        assert.equal(toastr.messages.length, 0, `hold ${holdAt}`);
+        assert.ok(mod.els.antitruncNote.textContent.includes('已取消'), `hold ${holdAt}`);
+        assert.equal(mod.antitrunc.generating, false, `hold ${holdAt}`);
+        delete queryFixtures.planDeferred;
+    }
+});
+
+test('cancelling while a fingerprint is still being computed on the cache-hit path drops the result', async () => {
+    // 缓存命中路径的两处 await：查找缓存（第 1 次 digest）、复核当前预设（第 2 次）。
+    for (const holdAt of [1, 2]) {
+        resetAll();
+        await enableAntitrunc();
+        await generate();
+        assert.deepEqual(mod.antitrunc.sections, ['开场', '收束']);
+        const cacheBefore = JSON.stringify(cachedEntries());
+        const stateBefore = mod.els.antitruncState.textContent;
+        toastr.messages.length = 0;
+        const pending = await withHeldDigest(holdAt, async (gate) => {
+            const run = mod.generateSections();
+            assert.ok(await waitFor(() => gate.held), `digest #${holdAt} was not reached`);
+            assert.equal(mod.antitrunc.generating, true, `hold ${holdAt}`);
+            mod.cancelGeneration();
+            assert.ok(mod.els.antitruncNote.textContent.includes('已取消'), `hold ${holdAt}`);
+            toastr.messages.length = 0;
+            gate.release();
+            return run;
+        });
+        await pending;
+        await settle();
+        // 缓存没被碰（连 touch 都没有）、面板不变、没有任何提示。
+        assert.equal(JSON.stringify(cachedEntries()), cacheBefore, `hold ${holdAt}`);
+        assert.deepEqual(mod.antitrunc.sections, ['开场', '收束'], `hold ${holdAt}`);
+        assert.equal(mod.els.antitruncState.textContent, stateBefore, `hold ${holdAt}`);
+        assert.equal(toastr.messages.length, 0, `hold ${holdAt}`);
+        assert.ok(mod.els.antitruncNote.textContent.includes('已取消'), `hold ${holdAt}`);
+    }
 });
 
 test('max_tokens below the section floor offers and applies the suggested value within budget (U3)', async () => {
