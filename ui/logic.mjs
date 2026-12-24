@@ -1061,36 +1061,33 @@ function layersPriorityOrder(list) {
     return enabled.concat(disabled);
 }
 
-// 酒馆的连接类设置：ST 1.17.0 public/scripts/openai.js 的 settingsToUpdate 里第四项
-// 为 true 的键。插件拿到的是活动设置 oai_settings（预设参数与连接类设置都在里面），
-// 这些键与分节无关，还带着接口地址、请求头、代理，一律不进提示词。只按顶层键名
-// 精确排除；酒馆升级后这份清单可能漂移。
-export const ANTITRUNC_CONNECTION_SETTING_KEYS = Object.freeze([
-    'chat_completion_source', 'openai_model', 'claude_model', 'openrouter_model',
-    'openrouter_use_fallback', 'openrouter_group_models', 'openrouter_sort_models', 'openrouter_providers',
-    'openrouter_quantizations', 'openrouter_allow_fallbacks', 'openrouter_middleout', 'ai21_model',
-    'mistralai_model', 'cohere_model', 'perplexity_model', 'groq_model',
-    'chutes_model', 'chutes_sort_models', 'siliconflow_model', 'siliconflow_endpoint',
-    'electronhub_model', 'electronhub_sort_models', 'electronhub_group_models', 'nanogpt_model',
-    'deepseek_model', 'aimlapi_model', 'xai_model', 'pollinations_model',
-    'moonshot_model', 'fireworks_model', 'cometapi_model', 'custom_model',
-    'custom_url', 'custom_include_body', 'custom_exclude_body', 'custom_include_headers',
-    'custom_prompt_post_processing', 'google_model', 'vertexai_model', 'zai_model',
-    'zai_endpoint', 'reverse_proxy', 'show_external_models', 'proxy_password',
-    'vertexai_auth_mode', 'vertexai_region', 'vertexai_express_project_id', 'bypass_status_check',
-    'azure_base_url', 'azure_deployment_name', 'azure_api_version', 'azure_openai_model',
+// 插件拿到的是酒馆的活动设置 oai_settings：预设参数、连接类设置和其他运行时键
+// 混在一起。这里只列酒馆自己标为「预设参数」的键——ST public/scripts/openai.js 的
+// settingsToUpdate 里第四项不是 true 的那些。名单之外的键一律不进提示词：接口
+// 地址、请求头、代理、各家模型名等连接类设置发不出去，酒馆升级后新增的连接类
+// 键也一样。清单对照过 ST 1.17.0（46 个）与 1.19.1（多 tool_call_recurse_limit）；
+// 换核对版本时要重新对照。
+export const ANTITRUNC_PRESET_SETTING_KEYS = Object.freeze([
+    'temperature', 'frequency_penalty', 'presence_penalty', 'top_p', 'top_k', 'top_a', 'min_p',
+    'repetition_penalty', 'max_context_unlocked', 'tool_reasoning_mode', 'openai_max_context',
+    'openai_max_tokens', 'names_behavior', 'send_if_empty', 'impersonation_prompt', 'new_chat_prompt',
+    'new_group_chat_prompt', 'new_example_chat_prompt', 'continue_nudge_prompt', 'bias_preset_selected',
+    'wi_format', 'scenario_format', 'personality_format', 'group_nudge_prompt', 'stream_openai',
+    'assistant_prefill', 'assistant_impersonation', 'use_sysprompt', 'squash_system_messages',
+    'media_inlining', 'inline_image_quality', 'continue_prefill', 'continue_postfix', 'function_calling',
+    'tool_call_recurse_limit', 'show_thoughts', 'reasoning_effort', 'verbosity', 'enable_web_search',
+    'seed', 'n', 'request_images', 'request_image_aspect_ratio', 'request_image_resolution', 'extensions',
 ]);
 
-const CONNECTION_SETTING_KEYS = new Set(ANTITRUNC_CONNECTION_SETTING_KEYS);
+const PRESET_SETTING_KEYS = new Set(ANTITRUNC_PRESET_SETTING_KEYS);
 
-// prompts / prompt_order 不放进设置段：条目在下面原样列出，重复放只会挤占
-// 预算；连接类设置不发送（见上）。其余预设参数原样序列化（不脱敏，README
-// 已披露会发往 api.apercus.ai）。
+// prompts / prompt_order 不放进设置段：条目在下面原样列出，重复放只会挤占预算。
+// 名单内的预设参数原样序列化（不脱敏，README 已披露会发往 api.apercus.ai）。
 function serializePresetSettings(presetJson) {
     if (!isPlainObject(presetJson)) return '';
     const settings = {};
     for (const [key, value] of Object.entries(presetJson)) {
-        if (key === 'prompts' || key === 'prompt_order' || CONNECTION_SETTING_KEYS.has(key)) continue;
+        if (!PRESET_SETTING_KEYS.has(key)) continue;
         setOwn(settings, key, value);
     }
     try {

@@ -77,7 +77,7 @@ test('plan prompt keeps the fixed spec text and numbers entries by stable index'
     assert.ok(prompt.indexOf('[1]（启用）') < prompt.indexOf('[0]（关闭）'));
 });
 
-test('plan prompt serializes the preset settings as-is without prompts/prompt_order or connection settings', () => {
+test('plan prompt serializes the preset settings as-is without prompts/prompt_order or anything that is not a preset parameter', () => {
     const preset = {
         temperature: 0.7,
         custom_url: 'https://example.invalid/secret',
@@ -87,7 +87,7 @@ test('plan prompt serializes the preset settings as-is without prompts/prompt_or
     const { prompt } = L.buildPlanPrompt(preset, L.presetEntries(preset));
     assert.ok(prompt.includes('"temperature":0.7'));
     // 不脱敏：预设参数原样进提示词（README 已披露会发往 api.apercus.ai）。
-    // 连接类设置例外：插件拿到的是活动设置，接口地址这类键不发送。
+    // 插件拿到的是活动设置，连接类设置不在预设参数名单里，不发送。
     assert.equal(prompt.includes('custom_url'), false);
     assert.equal(prompt.includes('example.invalid'), false);
     // prompts / prompt_order 不重复放：条目在第三段原样列出。
@@ -96,8 +96,61 @@ test('plan prompt serializes the preset settings as-is without prompts/prompt_or
     assert.ok(prompt.includes('[0]（启用）Main：MAIN-CONTENT'));
 });
 
-test('plan prompt never carries SillyTavern connection settings from the active settings object', () => {
-    // ST 1.17.0 settingsToUpdate 里标为连接设置的键：键名与取值都不得出现。
+// ST 1.17.0 public/scripts/openai.js 的 settingsToUpdate（288-387 行）里第四项不是
+// true 的键：酒馆自己认定的「预设参数」。1.19.1（305-409 行）只多一个
+// tool_call_recurse_limit。
+const ST_PRESET_PARAMETER_KEYS = [
+    'temperature', 'frequency_penalty', 'presence_penalty', 'top_p', 'top_k', 'top_a', 'min_p',
+    'repetition_penalty', 'max_context_unlocked', 'tool_reasoning_mode', 'openai_max_context',
+    'openai_max_tokens', 'names_behavior', 'send_if_empty', 'impersonation_prompt', 'new_chat_prompt',
+    'new_group_chat_prompt', 'new_example_chat_prompt', 'continue_nudge_prompt', 'bias_preset_selected',
+    'wi_format', 'scenario_format', 'personality_format', 'group_nudge_prompt', 'stream_openai',
+    'prompts', 'prompt_order', 'assistant_prefill', 'assistant_impersonation', 'use_sysprompt',
+    'squash_system_messages', 'media_inlining', 'inline_image_quality', 'continue_prefill',
+    'continue_postfix', 'function_calling', 'show_thoughts', 'reasoning_effort', 'verbosity',
+    'enable_web_search', 'seed', 'n', 'request_images', 'request_image_aspect_ratio',
+    'request_image_resolution', 'extensions',
+];
+
+// 同一张表里标为连接设置的键：1.17.0 的 52 个，加上 1.19.1 新增的 9 个（另有 5 个
+// 在 1.19.1 改了名，旧名仍留在前 52 个里）。
+const ST_CONNECTION_KEYS = [
+    'chat_completion_source', 'openai_model', 'claude_model', 'openrouter_model',
+    'openrouter_use_fallback', 'openrouter_group_models', 'openrouter_sort_models', 'openrouter_providers',
+    'openrouter_quantizations', 'openrouter_allow_fallbacks', 'openrouter_middleout', 'ai21_model',
+    'mistralai_model', 'cohere_model', 'perplexity_model', 'groq_model',
+    'chutes_model', 'chutes_sort_models', 'siliconflow_model', 'siliconflow_endpoint',
+    'electronhub_model', 'electronhub_sort_models', 'electronhub_group_models', 'nanogpt_model',
+    'deepseek_model', 'aimlapi_model', 'xai_model', 'pollinations_model',
+    'moonshot_model', 'fireworks_model', 'cometapi_model', 'custom_model',
+    'custom_url', 'custom_include_body', 'custom_exclude_body', 'custom_include_headers',
+    'custom_prompt_post_processing', 'google_model', 'vertexai_model', 'zai_model',
+    'zai_endpoint', 'reverse_proxy', 'show_external_models', 'proxy_password',
+    'vertexai_auth_mode', 'vertexai_region', 'vertexai_express_project_id', 'bypass_status_check',
+    'azure_base_url', 'azure_deployment_name', 'azure_api_version', 'azure_openai_model',
+    'group_models', 'sort_models', 'minimax_model', 'minimax_endpoint', 'nanogpt_provider',
+    'nanogpt_payg_override', 'pollinations_endpoint', 'workers_ai_model', 'workers_ai_account_id',
+];
+
+// 两版 default_settings 里都不在 settingsToUpdate 的键：酒馆不把它们存进预设文件。
+const ST_RUNTIME_KEYS = [
+    'preset_settings_openai', 'temp_openai', 'freq_pen_openai', 'pres_pen_openai', 'top_p_openai',
+    'top_k_openai', 'min_p_openai', 'top_a_openai', 'repetition_penalty_openai', 'bias_presets',
+    'bind_preset_to_connection',
+];
+
+test('the sent-settings allowlist equals the preset parameters SillyTavern marks in 1.17.0 and 1.19.1', () => {
+    // prompts / prompt_order 另行按条目列出，不进设置段。
+    const expected = [...ST_PRESET_PARAMETER_KEYS, 'tool_call_recurse_limit']
+        .filter((key) => key !== 'prompts' && key !== 'prompt_order');
+    assert.deepEqual([...L.ANTITRUNC_PRESET_SETTING_KEYS].sort(), expected.sort());
+    // 连接类键与运行时键一个都不在名单里。
+    for (const key of [...ST_CONNECTION_KEYS, ...ST_RUNTIME_KEYS]) {
+        assert.equal(L.ANTITRUNC_PRESET_SETTING_KEYS.includes(key), false, key);
+    }
+});
+
+test('plan prompt carries preset parameters only: never connection settings, runtime keys or unknown keys', () => {
     const markers = {
         custom_url: 'https://third-party.example/v1',
         custom_include_headers: 'HDR-PLACEHOLDER-123',
@@ -105,6 +158,9 @@ test('plan prompt never carries SillyTavern connection settings from the active 
         custom_model: 'MODEL-PLACEHOLDER-123',
         chat_completion_source: 'SOURCE-PLACEHOLDER-123',
         openrouter_model: 'ORMODEL-PLACEHOLDER-123',
+        workers_ai_account_id: 'ACCOUNT-PLACEHOLDER-123',
+        minimax_endpoint: 'https://minimax.example/v1',
+        reverse_proxy: 'https://proxy.example/v1',
     };
     const preset = {
         temperature: 0.9,
@@ -112,25 +168,34 @@ test('plan prompt never carries SillyTavern connection settings from the active 
         prompts: [{ identifier: 'main', name: 'Main', content: 'MAIN-CONTENT' }],
         prompt_order: [{ character_id: 100001, order: [{ identifier: 'main', enabled: true }] }],
     };
-    assert.equal(L.ANTITRUNC_CONNECTION_SETTING_KEYS.length, 52);
-    for (const key of L.ANTITRUNC_CONNECTION_SETTING_KEYS) {
+    // 名单外一律不发：两版酒馆的连接类键、运行时键，以及酒馆或扩展以后才加的键。
+    for (const key of [...ST_CONNECTION_KEYS, ...ST_RUNTIME_KEYS, 'future_connection_option', 'some_extension_state']) {
         preset[key] = `DROP-ME-${key}`;
     }
     Object.assign(preset, markers);
     const { prompt } = L.buildPlanPrompt(preset, L.presetEntries(preset));
     assert.ok(prompt.includes('"temperature":0.9'));
     assert.ok(prompt.includes('"names_behavior":1'));
+    assert.equal(prompt.includes('DROP-ME-'), false);
     for (const key of Object.keys(markers)) {
         assert.equal(prompt.includes(`"${key}"`), false, key);
     }
     for (const value of Object.values(markers)) {
         assert.equal(prompt.includes(value), false, value);
     }
-    assert.equal(prompt.includes('DROP-ME-'), false);
+    assert.ok(prompt.includes('[0]（启用）Main：MAIN-CONTENT'));
+});
+
+test('every key on the allowlist is sent, with its value untouched', () => {
+    const preset = Object.fromEntries(L.ANTITRUNC_PRESET_SETTING_KEYS.map((key) => [key, `SEND-ME-${key}`]));
+    const { prompt } = L.buildPlanPrompt(preset, []);
+    for (const key of L.ANTITRUNC_PRESET_SETTING_KEYS) {
+        assert.ok(prompt.includes(`"${key}":"SEND-ME-${key}"`), key);
+    }
 });
 
 test('plan prompt caps the settings block at 8000 characters and marks truncation', () => {
-    const preset = { huge: 'x'.repeat(L.ANTITRUNC_SETTINGS_INPUT_MAX_CHARS + 500) };
+    const preset = { wi_format: 'x'.repeat(L.ANTITRUNC_SETTINGS_INPUT_MAX_CHARS + 500) };
     const { prompt } = L.buildPlanPrompt(preset, []);
     // 设置段被截到 8000 字符（序列化前缀占几个字符），并带截断标记。
     assert.ok(prompt.includes('x'.repeat(L.ANTITRUNC_SETTINGS_INPUT_MAX_CHARS - 20)));
@@ -164,7 +229,7 @@ test('plan prompt stays within 32768 characters and 60KiB after JSON escaping', 
     }
     const preset = {
         temperature: 0.7,
-        note: '设'.repeat(30000),
+        wi_format: '设'.repeat(30000),
         prompts,
         prompt_order: [{ character_id: 100001, order }],
     };
@@ -197,11 +262,13 @@ test('a pure ASCII preset over 32768 characters is cut at the character budget',
 });
 
 test('the settings cut never splits a surrogate pair', () => {
-    // 序列化前缀 `{"huge":"` 占 9 个单元，第 8000 个单元恰好落在 emoji 的高代理项上：
-    // 硬切会留下孤立代理项。
-    const preset = { huge: `${'a'.repeat(7990)}😀${'b'.repeat(100)}` };
+    // 序列化前缀 `{"wi_format":"` 占 14 个单元（长度按实际序列化结果算）；emoji 的
+    // 高代理项放在第 8000 个单元上：硬切会留下孤立代理项。
+    const prefixLength = JSON.stringify({ wi_format: '' }).length - 2;
+    const lead = L.ANTITRUNC_SETTINGS_INPUT_MAX_CHARS - 1 - prefixLength;
+    const preset = { wi_format: `${'a'.repeat(lead)}😀${'b'.repeat(100)}` };
     const { prompt } = L.buildPlanPrompt(preset, []);
-    assert.ok(prompt.includes(`${'a'.repeat(7990)}${L.ANTITRUNC_TRUNCATED_MARK}`));
+    assert.ok(prompt.includes(`${'a'.repeat(lead)}${L.ANTITRUNC_TRUNCATED_MARK}`));
     // 没有孤立代理项（高代理项后必须跟低代理项，低代理项前必须有高代理项）。
     assert.equal(/[\uD800-\uDBFF](?![\uDC00-\uDFFF])/.test(prompt), false);
     assert.equal(/(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/.test(prompt), false);
@@ -273,9 +340,16 @@ test('preset redaction helpers are gone: preset content goes to the prompt as-is
     for (const name of ['redactPresetForSummary', 'redactSecretPatterns', 'redactEntryText']) {
         assert.equal(Object.hasOwn(L, name), false, name);
     }
-    const preset = { api_key: 'sk-live-abcdef123456', prompts: [], prompt_order: [] };
-    const { prompt } = L.buildPlanPrompt(preset, []);
+    // 不脱敏：预设参数与条目内容里长得像凭据的字符串原样进提示词，不做任何遮盖。
+    // （连接类设置与名单外的键不进提示词，那是「名单外不发」，不是脱敏。）
+    const preset = {
+        wi_format: 'sk-live-abcdef123456',
+        prompts: [{ identifier: 'main', name: 'Main', content: 'token-live-987654321' }],
+        prompt_order: [{ character_id: 100001, order: [{ identifier: 'main', enabled: true }] }],
+    };
+    const { prompt } = L.buildPlanPrompt(preset, L.presetEntries(preset));
     assert.ok(prompt.includes('sk-live-abcdef123456'));
+    assert.ok(prompt.includes('token-live-987654321'));
 });
 
 // ===== 节名单校验器 =====

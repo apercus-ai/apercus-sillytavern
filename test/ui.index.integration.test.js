@@ -800,6 +800,7 @@ test('the boundary-note dialog describes the single as-is /plan call and request
     // 「会发送」（弹窗别处提到的 custom_url 是接入 Custom 源的说明，与此无关）。
     const disclosure = text.slice(text.indexOf('生成节名单会把'), text.indexOf('超出上限的部分会被截断'));
     assert.ok(disclosure.includes('连接类设置不会发送'));
+    assert.ok(disclosure.includes('其余设置也不发送'));
     assert.equal(disclosure.includes('proxy_password'), false);
     assert.equal(disclosure.includes('custom_url'), false);
     assert.equal(disclosure.includes('custom_include_headers'), false);
