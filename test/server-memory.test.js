@@ -21,6 +21,8 @@ const MESSAGES = {
     forbidden: '未登录或会话无效。',
     origin: '跨源写请求被拒绝。',
     notConnected: '尚未完成 Apercus 网关账户绑定。',
+    loginInvalid: '登录已失效或已撤销，请重新连接 Apercus 网关。',
+    conflict: '登录状态已变更，本次操作已取消，请重试。',
     upstream: '网关暂时不可用，请稍后重试。',
 };
 
@@ -111,9 +113,15 @@ function gatewayClientOf(options) {
         client: {
             async startConnect() { throw new Error('not used'); },
             async pollConnect() { throw new Error('not used'); },
-            async logout() { throw new Error('not used'); },
+            async logout() { return { status: 'logged_out' }; },
             async fetchMeKey(credential) {
                 meKey.push(credential);
+                if (config.meKeyGate) await config.meKeyGate.promise;
+                if (config.meKeyUnauthorized) {
+                    const error = new Error('me/key unauthorized');
+                    error.unauthorized = true;
+                    throw error;
+                }
                 if (config.meKeyError) throw new Error('me/key failed');
                 return { key: 'agw_key_after_reset', username: 'alice' };
             },
@@ -126,7 +134,7 @@ function gatewayClientOf(options) {
 
 function buildCore(overrides) {
     const options = overrides || {};
-    const gateway = options.gateway || gatewayClientOf();
+    const gateway = options.gateway || gatewayClientOf(options);
     const refreshCalls = [];
     // 可变的绑定记录：刷新 key 之后 readBinding 必须回新 key（刷新流程写后会复读核对）。
     const binding = { record: options.record === undefined ? BINDING : options.record };
@@ -136,6 +144,10 @@ function buildCore(overrides) {
         || makeFetch(() => ({ status: 200, body: streamOf(completionBody('{"ok":1}')) }));
     const core = createCore({
         readBinding: options.readBinding || (async () => binding.record),
+        clearBinding: options.clearBinding || (async () => {
+            binding.record = null;
+            return true;
+        }),
         refreshKey: options.noRefreshKey
             ? null
             : async (directories, key, username) => {
@@ -153,7 +165,7 @@ function buildCore(overrides) {
         memoryChatRateLimitPerMinute: options.memoryChatRateLimitPerMinute,
         memoryCountRateLimitPerMinute: options.memoryCountRateLimitPerMinute,
     });
-    return { core, gateway, refreshCalls, fetchImpl, tick: (ms) => { clock += ms; } };
+    return { core, gateway, refreshCalls, fetchImpl, binding, tick: (ms) => { clock += ms; } };
 }
 
 function memoryReq(route, overrides) {
@@ -254,6 +266,83 @@ for (const [route, spec] of Object.entries(ROUTES)) {
         });
         assert.equal(rejected.statusCode, 422);
         assert.equal(oversized.fetchImpl.calls.length, 0);
+    });
+
+    test(`memory ${route}: a query-plane 401 during key refresh clears the login and answers 409 login invalid`, async () => {
+        const fetchImpl = makeFetch({ status: 401, body: streamOf('') });
+        const built = buildCore({
+            fetchImpl,
+            record: { key: BINDING, loginCredential: LOGIN_CREDENTIAL, username: 'alice' },
+            gateway: gatewayClientOf({ meKeyUnauthorized: true }),
+        });
+        const result = await invoke(built.core);
+        assert.equal(result.statusCode, 409);
+        assert.equal(result.json().error.code, 'not_connected');
+        assert.equal(result.json().error.message, MESSAGES.loginInvalid);
+        assert.equal(fetchImpl.calls.length, 1, 'no resend after a failed refresh');
+        assert.deepEqual(built.gateway.meKey, [LOGIN_CREDENTIAL]);
+        assert.equal(built.refreshCalls.length, 0);
+        assert.equal(built.binding.record, null);
+        assertNoStore(result);
+    });
+
+    test(`memory ${route}: a refresh that cannot write the envelope stays 502 binding_invalidated without a resend`, async () => {
+        const fetchImpl = makeFetch({ status: 401, body: streamOf('') });
+        const original = { key: BINDING, loginCredential: LOGIN_CREDENTIAL, username: 'alice' };
+        const built = buildCore({
+            fetchImpl,
+            record: original,
+            failRefresh: true,
+        });
+        const result = await invoke(built.core);
+        assert.equal(result.statusCode, 502);
+        assert.equal(result.json().error.code, 'binding_invalidated');
+        assert.equal(fetchImpl.calls.length, 1, 'no resend after a failed refresh');
+        assert.deepEqual(built.gateway.meKey, [LOGIN_CREDENTIAL]);
+        assert.deepEqual(built.refreshCalls, [{ directories: { root: '/u/alice' }, key: 'agw_key_after_reset' }]);
+        assert.deepEqual(built.binding.record, original);
+        assertNoStore(result);
+
+        // A failing me/key fetch is the same: no resend, no refresh write.
+        const meKeyFails = buildCore({
+            fetchImpl: makeFetch({ status: 401, body: streamOf('') }),
+            record: { key: BINDING, loginCredential: LOGIN_CREDENTIAL, username: 'alice' },
+            gateway: gatewayClientOf({ meKeyError: true }),
+        });
+        const failed = await invoke(meKeyFails.core);
+        assert.equal(failed.statusCode, 502);
+        assert.equal(failed.json().error.code, 'binding_invalidated');
+        assert.equal(meKeyFails.fetchImpl.calls.length, 1, 'no resend after a failed me/key');
+        assert.deepEqual(meKeyFails.gateway.meKey, [LOGIN_CREDENTIAL]);
+        assert.equal(meKeyFails.refreshCalls.length, 0);
+    });
+
+    test(`memory ${route}: a logout racing the me/key fetch answers 409 conflict and writes no envelope`, async () => {
+        let release;
+        const gate = new Promise((resolve) => { release = resolve; });
+        const gateway = gatewayClientOf({ meKeyGate: { promise: gate } });
+        const fetchImpl = makeFetch({ status: 401, body: streamOf('') });
+        const built = buildCore({
+            fetchImpl,
+            gateway,
+            record: { key: BINDING, loginCredential: LOGIN_CREDENTIAL, username: 'alice' },
+        });
+        const pending = invoke(built.core);
+        for (let attempt = 0; attempt < 20 && gateway.meKey.length === 0; attempt += 1) {
+            await new Promise((resolve) => setImmediate(resolve));
+        }
+        assert.deepEqual(gateway.meKey, [LOGIN_CREDENTIAL]);
+        const logout = await call(built.core.handlers.logout, memoryReq(route));
+        assert.equal(logout.statusCode, 200);
+        release();
+        const result = await pending;
+        assert.equal(result.statusCode, 409);
+        assert.equal(result.json().error.code, 'not_connected');
+        assert.equal(result.json().error.message, MESSAGES.conflict);
+        assert.equal(fetchImpl.calls.length, 1, 'no resend after the cancelled refresh');
+        assert.equal(built.refreshCalls.length, 0);
+        assert.equal(built.binding.record, null);
+        assertNoStore(result);
     });
 }
 
