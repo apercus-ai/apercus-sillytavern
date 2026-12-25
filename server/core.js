@@ -58,9 +58,6 @@ const MEMORY_CONTENT_MAX = 131072;
 const MEMORY_CONTENT_TOTAL_MAX = 262144;
 const MEMORY_MAX_BYTES = 1024 * 1024;
 
-// 记忆后台请求没有交互时限，但服务端仍要有界：长输入加推理模型的余量。
-const DEFAULT_MEMORY_TIMEOUT_MS = 60000;
-const DEFAULT_MEMORY_COUNT_TIMEOUT_MS = 15000;
 const DEFAULT_CONNECT_TIMEOUT_MS = 8000;
 const DEFAULT_MAX_BYTES = 512 * 1024;
 const DEFAULT_PLAN_RATE_LIMIT_PER_MINUTE = 6;
@@ -100,7 +97,6 @@ const MESSAGE_MEMORY_INVALID = '请求体仅接受 model 与 messages 两个字�
 const MESSAGE_UPSTREAM = '网关暂时不可用，请稍后重试。';
 const MESSAGE_BINDING_INVALIDATED = '绑定凭据失效（key 已重置或登录已撤销），请重新连接网关。';
 const MESSAGE_RATE_LIMITED = '请求过于频繁，请稍后重试。';
-const MESSAGE_TIMEOUT = '网关响应超时，请稍后重试。';
 const MESSAGE_INVALID = '网关返回了无法识别的响应。';
 const MESSAGE_INTERNAL = '网关插件内部错误。';
 const MESSAGE_CUSTOM_WRITE_FAILED = '网关 key 未能写入酒馆 Custom 源，模型接入未应用。';
@@ -238,7 +234,6 @@ function notConnected() { return new GatewayError(409, 'not_connected', MESSAGE_
 function loginInvalid() { return new GatewayError(409, 'not_connected', MESSAGE_LOGIN_INVALID); }
 function upstreamUnavailable() { return new GatewayError(502, 'upstream_unavailable', MESSAGE_UPSTREAM); }
 function bindingInvalidated() { return new GatewayError(502, 'binding_invalidated', MESSAGE_BINDING_INVALIDATED); }
-function upstreamTimeout() { return new GatewayError(504, 'upstream_timeout', MESSAGE_TIMEOUT); }
 function invalidResponse() { return new GatewayError(502, 'upstream_invalid_response', MESSAGE_INVALID); }
 function customSourceWriteFailed() { return new GatewayError(502, 'custom_source_write_failed', MESSAGE_CUSTOM_WRITE_FAILED); }
 function customTargetMismatch() { return new GatewayError(422, 'invalid_request', MESSAGE_CUSTOM_TARGET_NOT_GATEWAY); }
@@ -767,9 +762,8 @@ const COUNT_SCOPE_VALUES = ['request', 'text'];
 const COUNT_BOUND_VALUE = 'upper';
 const COUNT_INPUT_TOKENS_MAX = 2147483647;
 const COUNT_TOKENIZER_KEYS = ['id', 'family', 'encoding', 'version'];
-// 这三类上游失败在预检计数里不是路由错误，而是「拿不到数」：200 + unavailable。
+// 这两类上游失败在预检计数里不是路由错误，而是「拿不到数」：200 + unavailable。
 const COUNT_SOFT_REASONS = Object.freeze({
-    upstream_timeout: 'count_timeout',
     upstream_unavailable: 'count_failed',
     upstream_invalid_response: 'count_invalid_response',
 });
@@ -826,25 +820,9 @@ function normalizeCountResult(payload, model) {
 // 网络错误、运行时或网络层产生的超时、正文超限、坏 JSON → 抛 GatewayError。
 // 不设插件侧超时，fetch 不带 signal：超时表现为 fetch 或读正文时抛出的运行时
 // 错误，与连接失败一并映射 upstream_unavailable。TLS 一律 Node fetch 默认校验。
-// options.timeoutMs 只供记忆后台请求在实现批内沿用既有超时（v0.6 前）；/plan 不传。
 async function postPlanOnce(url, binding, payload, options) {
-    const timeoutMs = options && options.timeoutMs;
-    let controller = null;
-    let timer;
-    let timedOut = false;
-    let timeoutPromise = null;
-    if (timeoutMs !== undefined) {
-        controller = new AbortController();
-        timeoutPromise = new Promise((_, reject) => {
-            timer = setTimeout(() => {
-                timedOut = true;
-                controller.abort();
-                reject(upstreamTimeout());
-            }, timeoutMs);
-        });
-    }
     try {
-        const requestOptions = {
+        const response = await options.fetchImpl(url, {
             method: 'POST',
             redirect: 'error',
             headers: {
@@ -853,10 +831,7 @@ async function postPlanOnce(url, binding, payload, options) {
                 authorization: `Bearer ${binding}`,
             },
             body: JSON.stringify(payload),
-        };
-        if (controller) requestOptions.signal = controller.signal;
-        const request = Promise.resolve().then(() => options.fetchImpl(url, requestOptions));
-        const response = await (timeoutPromise ? Promise.race([request, timeoutPromise]) : request);
+        });
         if (!response) {
             throw upstreamUnavailable();
         }
@@ -865,9 +840,7 @@ async function postPlanOnce(url, binding, payload, options) {
             cancelBodyQuietly(response);
             return { status: response.status };
         }
-        const text = await (timeoutPromise
-            ? Promise.race([readBoundedBody(response, options.maxBytes), timeoutPromise])
-            : readBoundedBody(response, options.maxBytes));
+        const text = await readBoundedBody(response, options.maxBytes);
         let parsed;
         try {
             parsed = JSON.parse(text);
@@ -879,12 +852,7 @@ async function postPlanOnce(url, binding, payload, options) {
         if (error instanceof GatewayError) {
             throw error;
         }
-        if (timedOut) {
-            throw upstreamTimeout();
-        }
         throw upstreamUnavailable();
-    } finally {
-        if (timer) clearTimeout(timer);
     }
 }
 
@@ -904,53 +872,13 @@ async function postPlan(url, binding, payload, options) {
     return outcome.payload;
 }
 
-// 网络错误/超时/上游 5xx 恰好重试一次；4xx 与其他形态不重试，全部按现有固定错误风格映射。
-async function postPlanWithRetry(url, binding, payload, options) {
-    let attempt = 0;
-    while (attempt < 2) {
-        attempt += 1;
-        let error = null;
-        let outcome = null;
-        try {
-            outcome = await postPlanOnce(url, binding, payload, options);
-        } catch (caught) {
-            error = caught;
-        }
-        const retryable = error
-            ? error instanceof GatewayError
-                && (error.code === 'upstream_unavailable' || error.code === 'upstream_timeout')
-            : typeof outcome.status === 'number' && outcome.status >= 500 && outcome.status <= 599;
-        if (retryable && attempt === 1) continue;
-        if (error) throw error;
-        if (typeof outcome.status === 'number') {
-            if (outcome.status === 401) {
-                throw bindingInvalidated();
-            }
-            throw upstreamUnavailable();
-        }
-        return outcome.payload;
-    }
-    throw upstreamUnavailable();
-}
-
-// 预检计数：重试口径与 postPlanWithRetry 相同（网络/超时/5xx 恰好一次），差别在
-// 非 200 不折叠成 502，而是带回状态码 {status}，由调用方归类为不可用原因。
-// 数据面 401 同样抛 binding_invalidated，交给 key 刷新流程。
-async function postCountWithRetry(url, binding, payload, options) {
-    for (let attempt = 1; attempt <= 2; attempt += 1) {
-        try {
-            const outcome = await postPlanOnce(url, binding, payload, options);
-            if (Object.hasOwn(outcome, 'payload')) return outcome;
-            if (outcome.status === 401) throw bindingInvalidated();
-            if (attempt === 1 && outcome.status >= 500 && outcome.status <= 599) continue;
-            return outcome;
-        } catch (error) {
-            const retryable = error instanceof GatewayError
-                && (error.code === 'upstream_unavailable' || error.code === 'upstream_timeout');
-            if (!retryable || attempt === 2) throw error;
-        }
-    }
-    throw upstreamUnavailable();
+// 预检计数：单次调用，不重试；非 200 不折叠成 502，而是带回状态码 {status}，
+// 由调用方归类为不可用原因。数据面 401 抛 binding_invalidated，交给 key 刷新流程。
+async function postCountOnce(url, binding, payload, options) {
+    const outcome = await postPlanOnce(url, binding, payload, options);
+    if (Object.hasOwn(outcome, 'payload')) return outcome;
+    if (outcome.status === 401) throw bindingInvalidated();
+    return outcome;
 }
 
 // 只取 choices[0].message.content；其余字段一概不出口。
@@ -968,8 +896,6 @@ function extractPlanText(payload) {
 function createCore(deps) {
     const readBinding = deps && deps.readBinding;
     const fetchImpl = (deps && deps.fetchImpl) || globalThis.fetch;
-    const memoryTimeoutMs = (deps && deps.memoryTimeoutMs) || DEFAULT_MEMORY_TIMEOUT_MS;
-    const memoryCountTimeoutMs = (deps && deps.memoryCountTimeoutMs) || DEFAULT_MEMORY_COUNT_TIMEOUT_MS;
     const connectTimeoutMs = (deps && deps.connectTimeoutMs) || DEFAULT_CONNECT_TIMEOUT_MS;
     const maxBytes = (deps && deps.maxBytes) || DEFAULT_MAX_BYTES;
     const planRateLimitPerMinute = deps && deps.planRateLimitPerMinute !== undefined
@@ -1101,12 +1027,6 @@ function createCore(deps) {
     }
     if (typeof fetchImpl !== 'function') {
         throw new TypeError('createCore requires a fetch implementation');
-    }
-    if (!Number.isInteger(memoryTimeoutMs) || memoryTimeoutMs <= 0) {
-        throw new TypeError('memoryTimeoutMs must be a positive integer');
-    }
-    if (!Number.isInteger(memoryCountTimeoutMs) || memoryCountTimeoutMs <= 0) {
-        throw new TypeError('memoryCountTimeoutMs must be a positive integer');
     }
     if (!Number.isInteger(connectTimeoutMs) || connectTimeoutMs <= 0) {
         throw new TypeError('connectTimeoutMs must be a positive integer');
@@ -3334,10 +3254,10 @@ function createCore(deps) {
         try {
             const { directories, binding, epoch, body } = await memoryAdmission(req, takeMemoryCountToken);
             const url = `${DATA_ORIGIN}${MEMORY_COUNT_PATH}`;
-            const countOptions = { fetchImpl, timeoutMs: memoryCountTimeoutMs, maxBytes };
+            const countOptions = { fetchImpl, maxBytes };
             let result;
             try {
-                const outcome = await callDataPlane(directories, binding, epoch, (key) => postCountWithRetry(url, key, body, countOptions));
+                const outcome = await callDataPlane(directories, binding, epoch, (key) => postCountOnce(url, key, body, countOptions));
                 result = Object.hasOwn(outcome, 'payload')
                     ? normalizeCountResult(outcome.payload, body.model)
                     : countUnavailable(body.model, countReasonForStatus(outcome.status));
@@ -3363,8 +3283,8 @@ function createCore(deps) {
                 temperature: MEMORY_TEMPERATURE,
                 max_tokens: MEMORY_MAX_TOKENS,
             };
-            const chatOptions = { fetchImpl, timeoutMs: memoryTimeoutMs, maxBytes };
-            const upstream = await callDataPlane(directories, binding, epoch, (key) => postPlanWithRetry(
+            const chatOptions = { fetchImpl, maxBytes };
+            const upstream = await callDataPlane(directories, binding, epoch, (key) => postPlan(
                 `${DATA_ORIGIN}${PLAN_CHAT_COMPLETIONS_PATH}`,
                 key,
                 payload,

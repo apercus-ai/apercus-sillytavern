@@ -8,10 +8,6 @@
  */
 
 const ACCURACY_VALUES = ['exact', 'approx', 'rough'];
-// The server tries each call twice with a 60s / 15s budget and may refresh the
-// key in between; the browser waits a little longer than that.
-const COUNT_TIMEOUT_MS = 45000;
-const CHAT_TIMEOUT_MS = 150000;
 // No model or no messages: there is nothing to send, so nothing is sent.
 const NOTHING_TO_SEND = Symbol('nothing-to-send');
 
@@ -37,7 +33,6 @@ function transportReason(result) {
  *   request: (path: string, options: object) => Promise<object>,
  *   currentModel: () => (string|null),
  *   onLoginInvalid?: (result: object) => (void|Promise<void>),
- *   timeouts?: { count?: number, chat?: number },
  * }} deps
  */
 export function createMemoryRequestHooks(deps) {
@@ -45,9 +40,6 @@ export function createMemoryRequestHooks(deps) {
         throw new TypeError('deps must provide request(path, options) and currentModel()');
     }
     const onLoginInvalid = typeof deps.onLoginInvalid === 'function' ? deps.onLoginInvalid : () => {};
-    const timeouts = isPlainObject(deps.timeouts) ? deps.timeouts : {};
-    const countTimeoutMs = timeouts.count ?? COUNT_TIMEOUT_MS;
-    const chatTimeoutMs = timeouts.chat ?? CHAT_TIMEOUT_MS;
 
     // One body for both calls: what was counted is exactly what gets sent.
     function bodyFor(request) {
@@ -57,11 +49,13 @@ export function createMemoryRequestHooks(deps) {
         return JSON.stringify({ model, messages: request.messages });
     }
 
-    async function post(path, request, timeoutMs) {
+    async function post(path, request) {
         const body = bodyFor(request);
         if (body === null) return NOTHING_TO_SEND;
         try {
-            return await deps.request(path, { method: 'POST', body, timeoutMs });
+            // No plugin-set timeout (contract v0.6): Infinity leaves the request
+            // without a timer or AbortController, same as /plan.
+            return await deps.request(path, { method: 'POST', body, timeoutMs: Infinity });
         } catch {
             return { ok: false, status: 0, json: null, error: { code: 'network_error' } };
         }
@@ -71,7 +65,7 @@ export function createMemoryRequestHooks(deps) {
     // or {status:'unavailable', reason}. Values the server should never send fall
     // to the conservative side rather than being trusted.
     async function countRequestTokens(request) {
-        const result = await post('/memory/count', request, countTimeoutMs);
+        const result = await post('/memory/count', request);
         if (result === NOTHING_TO_SEND) return { status: 'unavailable', reason: 'request_unavailable' };
         if (!isPlainObject(result) || result.ok !== true) {
             return { status: 'unavailable', reason: transportReason(result) };
@@ -100,7 +94,7 @@ export function createMemoryRequestHooks(deps) {
     }
 
     async function requestAnalysis(request) {
-        const result = await post('/memory/chat', request, chatTimeoutMs);
+        const result = await post('/memory/chat', request);
         if (result === NOTHING_TO_SEND) return { ok: false, kind: 'request_unavailable' };
         if (!isPlainObject(result) || result.ok !== true) {
             try {

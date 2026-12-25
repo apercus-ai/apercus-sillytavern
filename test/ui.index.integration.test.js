@@ -500,7 +500,13 @@ async function fetchImpl(url, options) {
         return jsonResponse(200, { text: next.text });
     }
     if (target === `${ROUTE}/memory/count` || target === `${ROUTE}/memory/chat`) {
-        memoryCalls.push({ path: target.slice(ROUTE.length), body: JSON.parse(options.body) });
+        memoryCalls.push({
+            path: target.slice(ROUTE.length),
+            body: JSON.parse(options.body),
+            signal: options && options.signal ? options.signal : undefined,
+        });
+        // 不设超时的用例在此挂起响应，模拟“请求一直在等”。
+        if (queryFixtures.memoryDeferred) await queryFixtures.memoryDeferred;
         const next = memoryQueue.shift();
         if (!next) {
             return jsonResponse(500, { error: { code: 'no_memory_script', message: '测试未预置 memory 响应' } });
@@ -706,6 +712,7 @@ function resetAll() {
     delete queryFixtures.statusDeferred;
     delete queryFixtures.connectStatusStatus;
     delete queryFixtures.planDeferred;
+    delete queryFixtures.memoryDeferred;
     // 每个用例都从与默认 fetch fixture 一致的授权态起步；直接调用查询函数
     // 的用例不应继承上一条用例留下的 invalid / not_connected 状态。
     mod.state.status = { ok: true, value: statusPayload() };
@@ -5800,6 +5807,54 @@ test('memory: the analysis hooks count through /memory/count, then send the very
         { ok: false, kind: 'request_unavailable' },
     );
     assert.equal(memoryCalls.length, 0);
+});
+
+test('memory hooks install no timeout timer: no timer is scheduled while /memory/count or /memory/chat is in flight', async () => {
+    resetAll();
+    const timers = [];
+    const realSet = globalThis.window.setTimeout;
+    const realClear = globalThis.window.clearTimeout;
+    const realSetInterval = globalThis.window.setInterval;
+    const realClearInterval = globalThis.window.clearInterval;
+    globalThis.window.setTimeout = (handler, ms) => {
+        timers.push({ kind: 'timeout', handler, ms });
+        return timers.length;
+    };
+    globalThis.window.clearTimeout = () => {};
+    globalThis.window.setInterval = (handler, ms) => {
+        timers.push({ kind: 'interval', handler, ms });
+        return timers.length;
+    };
+    globalThis.window.clearInterval = () => {};
+    try {
+        const cases = [
+            ['/memory/count', { payload: { status: 'ok', model: 'model-a', total: 10, accuracy: 'exact', scope: 'request', countedBy: 'x', tokenizer: {} } },
+                () => mod.memoryHooks.countRequestTokens({ messages: [{ role: 'user', content: '第 1 楼' }] })],
+            ['/memory/chat', { payload: { text: '{}' } },
+                () => mod.memoryHooks.requestAnalysis({ messages: [{ role: 'user', content: '第 1 楼' }] })],
+        ];
+        for (const [path, reply, invoke] of cases) {
+            let release;
+            queryFixtures.memoryDeferred = new Promise((resolve) => { release = resolve; });
+            memoryQueue.push(reply);
+            const pending = invoke();
+            for (let index = 0; index < 3; index += 1) await tick();
+            const last = memoryCalls[memoryCalls.length - 1];
+            assert.equal(last.path, path);
+            // 没有计时器、没有 signal：运行时/网络层自己的默认上限在插件之外。
+            assert.equal(last.signal, undefined, path);
+            assert.deepEqual(timers, [], path);
+            release();
+            await pending;
+            assert.deepEqual(timers, [], path);
+        }
+    } finally {
+        delete queryFixtures.memoryDeferred;
+        globalThis.window.setTimeout = realSet;
+        globalThis.window.clearTimeout = realClear;
+        globalThis.window.setInterval = realSetInterval;
+        globalThis.window.clearInterval = realClearInterval;
+    }
 });
 
 test('memory: a login-invalid analysis answer clears the gateway Custom URL and refreshes status', async () => {

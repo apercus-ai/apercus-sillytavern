@@ -72,7 +72,7 @@ test('count: posts {model, messages} to /memory/count and projects the ok answer
     assert.equal(request.calls[0].route, '/memory/count');
     assert.equal(request.calls[0].options.method, 'POST');
     assert.deepEqual(JSON.parse(request.calls[0].options.body), BODY);
-    assert.ok(request.calls[0].options.timeoutMs > 0);
+    assert.equal(request.calls[0].options.timeoutMs, Infinity);
 });
 
 test('count: keeps bound and converted only when the server gives them', async () => {
@@ -192,7 +192,22 @@ test('chat: posts the very body that was counted to /memory/chat and returns the
     assert.equal(request.calls.length, 2);
     assert.equal(request.calls[1].route, '/memory/chat');
     assert.equal(request.calls[1].options.body, request.calls[0].options.body);
-    assert.ok(request.calls[1].options.timeoutMs >= request.calls[0].options.timeoutMs);
+    assert.equal(request.calls[1].options.timeoutMs, Infinity);
+});
+
+test('no plugin timeout: both routes ask for an unbounded request and never pass a signal', async () => {
+    const request = transport({ '/memory/count': OK_COUNT, '/memory/chat': OK_CHAT });
+    const hook = hooks(request);
+    await hook.countRequestTokens(REQUEST);
+    await hook.requestAnalysis(REQUEST);
+    assert.deepEqual(request.calls.map((call) => call.options.timeoutMs), [Infinity, Infinity]);
+    assert.deepEqual(request.calls.map((call) => call.options.signal), [undefined, undefined]);
+    // 旧版 timeouts 注入不再生效：即使传了也还是 Infinity。
+    const ignored = transport({ '/memory/count': OK_COUNT, '/memory/chat': OK_CHAT });
+    const withTimeouts = hooks(ignored, { timeouts: { count: 20, chat: 20 } });
+    await withTimeouts.countRequestTokens(REQUEST);
+    await withTimeouts.requestAnalysis(REQUEST);
+    assert.deepEqual(ignored.calls.map((call) => call.options.timeoutMs), [Infinity, Infinity]);
 });
 
 test('chat: failures are reported by kind and never reject', async () => {

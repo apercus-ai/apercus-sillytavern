@@ -1,7 +1,7 @@
 'use strict';
 
 // POST /memory/count 与 POST /memory/chat 的行为锁定：身份、同源写闸、绑定、严格
-// 请求体、固定上游目标、重试与 key 刷新语义。helper 与 server-plan.test.js 同款
+// 请求体、固定上游目标、失败映射与 key 刷新语义。helper 与 server-plan.test.js 同款
 // （假 req/res、录制型假 fetch），保持各文件独立、无共享运行时。
 
 const test = require('node:test');
@@ -92,16 +92,12 @@ function makeFetch(result) {
     return fetchImpl;
 }
 
-// 永不返回的上游：只在被 abort 时拒绝，用来驱动超时路径。
+// 永不返回的上游：用来确认插件不设超时、不带 signal。
 function hangingFetch() {
     const calls = [];
     function fetchImpl(url, options) {
         calls.push({ url, options });
-        return new Promise((_, reject) => {
-            options.signal.addEventListener('abort', () => {
-                reject(Object.assign(new Error('aborted'), { name: 'AbortError' }));
-            });
-        });
+        return new Promise(() => {});
     }
     fetchImpl.calls = calls;
     return fetchImpl;
@@ -153,8 +149,6 @@ function buildCore(overrides) {
         gatewayClient: gateway.client,
         fetchImpl,
         now: options.now || (() => clock),
-        memoryTimeoutMs: options.memoryTimeoutMs,
-        memoryCountTimeoutMs: options.memoryCountTimeoutMs,
         maxBytes: options.maxBytes,
         memoryChatRateLimitPerMinute: options.memoryChatRateLimitPerMinute,
         memoryCountRateLimitPerMinute: options.memoryCountRateLimitPerMinute,
@@ -326,54 +320,52 @@ test('count: unknown accuracy or scope fall to the conservative side; bound and 
     });
 });
 
-test('count: gateway status codes map to fixed unavailable reasons; only 5xx retries; the body is never echoed', async () => {
+test('count: gateway status codes map to fixed unavailable reasons without retry; the body is never echoed', async () => {
     const table = [
-        [404, 'count_unsupported', 1],
-        [400, 'count_unsupported', 1],
-        [413, 'count_unsupported', 1],
-        [422, 'count_unsupported', 1],
-        [403, 'count_forbidden', 1],
-        [429, 'count_rate_limited', 1],
-        [418, 'count_failed', 1],
-        // 网关等计数来源超时：按 5xx 重试一次，仍超时才报超时。
-        [504, 'count_timeout', 2],
+        [404, 'count_unsupported'],
+        [400, 'count_unsupported'],
+        [413, 'count_unsupported'],
+        [422, 'count_unsupported'],
+        [403, 'count_forbidden'],
+        [429, 'count_rate_limited'],
+        [418, 'count_failed'],
+        // 网关等计数来源超时：上游回 504，插件自己不设超时，也不重试。
+        [504, 'count_timeout'],
     ];
-    for (const [status, reason, attempts] of table) {
+    for (const [status, reason] of table) {
         const fetchImpl = makeFetch({ status, body: streamOf('{"error":{"code":"secret_upstream_code","message":"leak"}}') });
         const result = await call(buildCore({ fetchImpl }).core.handlers.memoryCount, memoryReq('count'));
         assert.equal(result.statusCode, 200, `status ${status}`);
         assertNoStore(result);
         assert.deepEqual(result.json(), { status: 'unavailable', model: MODEL, reason }, `status ${status}`);
-        assert.equal(fetchImpl.calls.length, attempts, `status ${status}`);
+        assert.equal(fetchImpl.calls.length, 1, `status ${status}`);
         assert.ok(!result.body.includes('secret_upstream_code'));
         assert.ok(!result.body.includes('leak'));
     }
 });
 
-test('count: 5xx retries exactly once then reports count_failed; 5xx then 200 recovers', async () => {
-    const alwaysDown = makeFetch(() => ({ status: 502, body: streamOf('{"error":"down"}') }));
-    const down = await call(buildCore({ fetchImpl: alwaysDown }).core.handlers.memoryCount, memoryReq('count'));
-    assert.deepEqual(down.json(), { status: 'unavailable', model: MODEL, reason: 'count_failed' });
-    assert.equal(alwaysDown.calls.length, 2);
-
-    const recovers = makeFetch((url, options, n) => (n === 1
-        ? { status: 503, body: streamOf('') }
-        : { status: 200, body: streamOf(JSON.stringify(GATEWAY_COUNT)) }));
-    const up = await call(buildCore({ fetchImpl: recovers }).core.handlers.memoryCount, memoryReq('count'));
-    assert.equal(up.json().status, 'ok');
-    assert.equal(recovers.calls.length, 2);
+test('count: upstream 5xx is sent exactly once and reports count_failed', async () => {
+    const down = makeFetch(() => ({ status: 502, body: streamOf('{"error":"down"}') }));
+    const result = await call(buildCore({ fetchImpl: down }).core.handlers.memoryCount, memoryReq('count'));
+    assert.deepEqual(result.json(), { status: 'unavailable', model: MODEL, reason: 'count_failed' });
+    assert.equal(down.calls.length, 1);
 });
 
-test('count: timeouts and network errors retry once and report count_timeout / count_failed', async () => {
-    const hanging = hangingFetch();
-    const slow = await call(buildCore({ fetchImpl: hanging, memoryCountTimeoutMs: 20 }).core.handlers.memoryCount, memoryReq('count'));
-    assert.deepEqual(slow.json(), { status: 'unavailable', model: MODEL, reason: 'count_timeout' });
-    assert.equal(hanging.calls.length, 2);
-
+test('count: network errors and runtime timeouts are sent exactly once and report count_failed', async () => {
     const broken = makeFetch(() => { throw new TypeError('fetch failed'); });
     const failed = await call(buildCore({ fetchImpl: broken }).core.handlers.memoryCount, memoryReq('count'));
     assert.deepEqual(failed.json(), { status: 'unavailable', model: MODEL, reason: 'count_failed' });
-    assert.equal(broken.calls.length, 2);
+    assert.equal(broken.calls.length, 1);
+
+    for (const name of ['TimeoutError', 'AbortError']) {
+        const fetchImpl = makeFetch(async () => {
+            throw Object.assign(new Error('timed out'), { name });
+        });
+        const result = await call(buildCore({ fetchImpl }).core.handlers.memoryCount, memoryReq('count'));
+        assert.equal(result.statusCode, 200, name);
+        assert.deepEqual(result.json(), { status: 'unavailable', model: MODEL, reason: 'count_failed' }, name);
+        assert.equal(fetchImpl.calls.length, 1, name);
+    }
 });
 
 test('count: a 200 that is not a valid count answer is count_invalid_response without retry', async () => {
@@ -416,7 +408,7 @@ test('count: data-plane 401 is 502 binding_invalidated when the key cannot be re
     assert.ok(!result.body.includes('leak'));
 });
 
-test('count: data-plane 401 with a login credential refreshes the key and retries once with it', async () => {
+test('count: data-plane 401 with a login credential refreshes the key once and resends once with it', async () => {
     const fetchImpl = makeFetch((url, options, n) => (n === 1
         ? { status: 401, body: streamOf('') }
         : { status: 200, body: streamOf(JSON.stringify(GATEWAY_COUNT)) }));
@@ -431,6 +423,20 @@ test('count: data-plane 401 with a login credential refreshes the key and retrie
     assert.equal(fetchImpl.calls[1].options.headers.authorization, 'Bearer agw_key_after_reset');
     assert.deepEqual(built.gateway.meKey, [LOGIN_CREDENTIAL]);
     assert.deepEqual(built.refreshCalls, [{ directories: { root: '/u/alice' }, key: 'agw_key_after_reset' }]);
+});
+
+test('count: a resend that is still 401 is 502 binding_invalidated without another refresh', async () => {
+    const fetchImpl = makeFetch({ status: 401, body: streamOf('') });
+    const built = buildCore({
+        fetchImpl,
+        record: { key: BINDING, loginCredential: LOGIN_CREDENTIAL, username: 'alice' },
+    });
+    const result = await call(built.core.handlers.memoryCount, memoryReq('count'));
+    assert.equal(result.statusCode, 502);
+    assert.equal(result.json().error.code, 'binding_invalidated');
+    assert.equal(fetchImpl.calls.length, 2);
+    assert.equal(built.gateway.meKey.length, 1);
+    assert.equal(built.refreshCalls.length, 1);
 });
 
 test('chat: success posts the fixed shape to the fixed data-plane URL and returns only {text}', async () => {
@@ -452,14 +458,18 @@ test('chat: success posts the fixed shape to the fixed data-plane URL and return
     });
 });
 
-test('chat: upstream semantics match /plan', async () => {
-    const down = makeFetch(() => ({ status: 500, body: streamOf('{"error":"down"}') }));
-    const retried = await call(buildCore({ fetchImpl: down }).core.handlers.memoryChat, memoryReq('chat'));
-    assert.equal(retried.statusCode, 502);
-    assert.equal(retried.json().error.code, 'upstream_unavailable');
-    assert.equal(retried.json().error.message, MESSAGES.upstream);
-    assert.equal(down.calls.length, 2);
+test('chat: upstream 5xx is sent exactly once and maps to 502 upstream_unavailable', async () => {
+    const fetchImpl = makeFetch({ status: 500, body: streamOf('{"error":"down"}') });
+    const built = buildCore({ fetchImpl });
+    const result = await call(built.core.handlers.memoryChat, memoryReq('chat'));
+    assert.equal(result.statusCode, 502);
+    assert.equal(result.json().error.code, 'upstream_unavailable');
+    assert.equal(result.json().error.message, MESSAGES.upstream);
+    assert.equal(fetchImpl.calls.length, 1);
+    assert.ok(!result.body.includes('down'));
+});
 
+test('chat: upstream semantics match /plan', async () => {
     const forbidden = makeFetch({ status: 403, body: streamOf('{"error":"quota_insufficient"}') });
     const denied = await call(buildCore({ fetchImpl: forbidden }).core.handlers.memoryChat, memoryReq('chat'));
     assert.equal(denied.statusCode, 502);
@@ -467,11 +477,15 @@ test('chat: upstream semantics match /plan', async () => {
     assert.equal(forbidden.calls.length, 1);
     assert.ok(!denied.body.includes('quota_insufficient'));
 
-    const hanging = hangingFetch();
-    const slow = await call(buildCore({ fetchImpl: hanging, memoryTimeoutMs: 20 }).core.handlers.memoryChat, memoryReq('chat'));
-    assert.equal(slow.statusCode, 504);
-    assert.equal(slow.json().error.code, 'upstream_timeout');
-    assert.equal(hanging.calls.length, 2);
+    for (const name of ['TimeoutError', 'AbortError']) {
+        const fetchImpl = makeFetch(async () => {
+            throw Object.assign(new Error('timed out'), { name });
+        });
+        const timedOut = await call(buildCore({ fetchImpl }).core.handlers.memoryChat, memoryReq('chat'));
+        assert.equal(timedOut.statusCode, 502, name);
+        assert.equal(timedOut.json().error.code, 'upstream_unavailable', name);
+        assert.equal(fetchImpl.calls.length, 1, name);
+    }
 
     for (const body of ['not json', '{}', '{"choices":[]}', '{"choices":[{"message":{"content":5}}]}']) {
         const fetchImpl = makeFetch({ status: 200, body: streamOf(body) });
@@ -482,7 +496,7 @@ test('chat: upstream semantics match /plan', async () => {
     }
 });
 
-test('chat: data-plane 401 refreshes the key once and retries with it; without a refresher it is 502', async () => {
+test('chat: data-plane 401 refreshes the key once and resends once with it; without a refresher it is 502', async () => {
     const fetchImpl = makeFetch((url, options, n) => (n === 1
         ? { status: 401, body: streamOf('') }
         : { status: 200, body: streamOf(completionBody('done')) }));
@@ -495,6 +509,8 @@ test('chat: data-plane 401 refreshes the key once and retries with it; without a
     assert.deepEqual(result.json(), { text: 'done' });
     assert.equal(fetchImpl.calls.length, 2);
     assert.equal(fetchImpl.calls[1].options.headers.authorization, 'Bearer agw_key_after_reset');
+    assert.deepEqual(built.gateway.meKey, [LOGIN_CREDENTIAL]);
+    assert.deepEqual(built.refreshCalls, [{ directories: { root: '/u/alice' }, key: 'agw_key_after_reset' }]);
 
     const stale = buildCore({
         fetchImpl: makeFetch({ status: 401, body: streamOf('') }),
@@ -504,6 +520,53 @@ test('chat: data-plane 401 refreshes the key once and retries with it; without a
     const failed = await call(stale.core.handlers.memoryChat, memoryReq('chat'));
     assert.equal(failed.statusCode, 502);
     assert.equal(failed.json().error.code, 'binding_invalidated');
+});
+
+test('chat: a resend that is still 401 is 502 binding_invalidated without another refresh', async () => {
+    const fetchImpl = makeFetch({ status: 401, body: streamOf('') });
+    const built = buildCore({
+        fetchImpl,
+        record: { key: BINDING, loginCredential: LOGIN_CREDENTIAL, username: 'alice' },
+    });
+    const result = await call(built.core.handlers.memoryChat, memoryReq('chat'));
+    assert.equal(result.statusCode, 502);
+    assert.equal(result.json().error.code, 'binding_invalidated');
+    assert.equal(fetchImpl.calls.length, 2);
+    assert.equal(built.gateway.meKey.length, 1);
+    assert.equal(built.refreshCalls.length, 1);
+});
+
+test('memory: a hanging upstream is never aborted by a plugin timer and fetch gets no signal', async (t) => {
+    // 与 server-plan.test.js 同款：直接盯着全局计时器——两条记忆路由上一个都不该设。
+    const armed = [];
+    const realSetTimeout = globalThis.setTimeout;
+    const realSetInterval = globalThis.setInterval;
+    globalThis.setTimeout = function (handler, ms, ...args) {
+        armed.push(ms);
+        return realSetTimeout.call(this, handler, ms, ...args);
+    };
+    globalThis.setInterval = function (handler, ms, ...args) {
+        armed.push(ms);
+        return realSetInterval.call(this, handler, ms, ...args);
+    };
+    t.after(() => {
+        globalThis.setTimeout = realSetTimeout;
+        globalThis.setInterval = realSetInterval;
+    });
+    for (const [route, spec] of Object.entries(ROUTES)) {
+        const fetchImpl = hangingFetch();
+        const core = buildCore({ fetchImpl }).core;
+        let settled = null;
+        const pending = call(core.handlers[spec.handler], memoryReq(route)).then((value) => { settled = value; });
+        for (let index = 0; index < 5; index += 1) await new Promise((resolve) => setImmediate(resolve));
+        assert.equal(fetchImpl.calls.length, 1, route);
+        const sent = fetchImpl.calls[0].options;
+        assert.deepEqual(armed, [], route);
+        assert.equal(settled, null, route);
+        assert.equal(sent.signal, undefined, route);
+        assert.equal(Object.hasOwn(sent, 'signal'), false, route);
+        void pending;
+    }
 });
 
 test('memory: count and chat have separate per-user fixed-window limits that reset after the window', async () => {
