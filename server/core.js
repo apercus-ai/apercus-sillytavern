@@ -3151,7 +3151,7 @@ function createCore(deps) {
     // 负责真正调用上游，数据面 401 时抛 binding_invalidated。
     //
     // key 重置自动刷新：数据面 401（invalid_key / key 重置）且记录带 login_credential
-    // 时，经查询面 GET /api/plugin/me/key 取当前 key，信封刷新成功后再重试
+    // 时，经查询面 GET /api/plugin/me/key 取当前 key，信封刷新成功后再重发
     // 一次上游。查询面 401（P3 起）属登录失效，与数据面 key 401 区分：前者刷新
     // 也不会成功，最终按固定 409 返回，不把两类混成一个用户提示。
     async function callDataPlane(directories, binding, dataEpoch, send) {
@@ -3228,8 +3228,8 @@ function createCore(deps) {
             }
             if (refreshOutcome.conflict) throw bindingConflict();
             if (!refreshOutcome.envelope) throw error;
-            // Custom 同步失败只是 best-effort：信封已刷新，重试仍用新 key。
-            // 新 key 双写成功：只重试一次；仍失败 → 固定 502（不循环刷新）。
+            // Custom 同步失败只是 best-effort：信封已刷新，重发仍用新 key。
+            // 新 key 双写成功：只重发一次；仍失败 → 固定 502（不循环刷新）。
             return await send(refreshed.key);
         }
     }
