@@ -234,6 +234,25 @@ test('chat: failures are reported by kind and never reject', async () => {
     }
 });
 
+test('count: the login-invalid handler runs only for failed requests, and its own failure changes nothing', async () => {
+    const seen = [];
+    const onLoginInvalid = async (result) => { seen.push(result); };
+    const ok = await hooks(transport({ '/memory/count': OK_COUNT }), { onLoginInvalid }).countRequestTokens(REQUEST);
+    assert.equal(ok.status, 'ok');
+    assert.deepEqual(seen, []);
+
+    const conflict = { ok: false, status: 409, json: { error: { code: 'not_connected', message: '登录已失效或已撤销，请重新连接 Apercus 网关。' } } };
+    const failed = await hooks(transport({ '/memory/count': conflict }), { onLoginInvalid }).countRequestTokens(REQUEST);
+    assert.deepEqual(failed, { status: 'unavailable', reason: 'not_connected' });
+    assert.equal(seen.length, 1);
+    assert.equal(seen[0], conflict);
+
+    const exploding = await hooks(transport({ '/memory/count': conflict }), {
+        onLoginInvalid: async () => { throw new Error('cleanup failed'); },
+    }).countRequestTokens(REQUEST);
+    assert.deepEqual(exploding, { status: 'unavailable', reason: 'not_connected' });
+});
+
 test('chat: the login-invalid handler runs only for failed requests, and its own failure changes nothing', async () => {
     const seen = [];
     const onLoginInvalid = async (result) => { seen.push(result.status); };

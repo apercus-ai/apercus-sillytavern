@@ -68,6 +68,11 @@ export function createMemoryRequestHooks(deps) {
         const result = await post('/memory/count', request);
         if (result === NOTHING_TO_SEND) return { status: 'unavailable', reason: 'request_unavailable' };
         if (!isPlainObject(result) || result.ok !== true) {
+            try {
+                await onLoginInvalid(result);
+            } catch {
+                // 处置失败不改变本次结果：这次请求仍然是失败的。
+            }
             return { status: 'unavailable', reason: transportReason(result) };
         }
         if (!isPlainObject(result.json)) {

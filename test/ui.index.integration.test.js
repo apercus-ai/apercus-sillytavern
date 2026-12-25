@@ -5897,6 +5897,46 @@ test('memory: a login-invalid analysis answer clears the gateway Custom URL and 
     assert.equal(ctx.chatCompletionSettings.custom_url, 'https://api.apercus.ai/v1');
 });
 
+test('memory: a login-invalid count answer clears the gateway Custom URL and refreshes status', async () => {
+    resetAll();
+    ctx.chatCompletionSettings.chat_completion_source = 'custom';
+    ctx.chatCompletionSettings.custom_url = 'https://api.apercus.ai/v1';
+    ctx.chatCompletionSettings.custom_model = 'model-a';
+    await mod.refreshStatus();
+    await settle();
+    queryFixtures.status = {
+        ...statusPayload(),
+        state: 'invalid',
+        reason: 'login_invalidated',
+        local_cleared: false,
+        custom_cleared: false,
+    };
+    delete queryFixtures.status.username;
+    memoryQueue.push({
+        fail: true,
+        status: 409,
+        code: 'not_connected',
+        message: '登录已失效或已撤销，请重新连接 Apercus 网关。',
+    });
+
+    const count = await mod.memoryHooks.countRequestTokens({ messages: [{ role: 'user', content: '第 1 楼' }] });
+    assert.deepEqual(count, { status: 'unavailable', reason: 'not_connected' });
+    await settle();
+
+    assert.equal(mod.state.status.value.state, 'invalid');
+    assert.equal(ctx.chatCompletionSettings.custom_url, '');
+    assert.ok(lastToast('warning').message.includes('登录已失效'), '登录失效必须如实提示');
+
+    // 普通失败（不是登录失效）不清用户的 Custom 设置。
+    resetAll();
+    ctx.chatCompletionSettings.custom_url = 'https://api.apercus.ai/v1';
+    memoryQueue.push({ fail: true, status: 502, code: 'upstream_unavailable', message: '网关暂时不可用，请稍后重试。' });
+    const failed = await mod.memoryHooks.countRequestTokens({ messages: [{ role: 'user', content: '第 1 楼' }] });
+    assert.deepEqual(failed, { status: 'unavailable', reason: 'upstream_unavailable' });
+    await settle();
+    assert.equal(ctx.chatCompletionSettings.custom_url, 'https://api.apercus.ai/v1');
+});
+
 test('memory: the analysis budget is the requestTokenBudget of the chat\'s summary config, or nothing', () => {
     resetAll();
     // 没有摘要配置：没有预算，不伪造默认值。
