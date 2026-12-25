@@ -148,21 +148,21 @@
 
 **设计稿**：`memory-retrieval.md`、`long-term-state.md`、`memory-assistant.md`、`api/api.md` 与 `api/api-changelog.md`（v0.6）。
 
-**随实现批同步的实现与测试**（分支 `feat/memory-data-plane`；契约批只含文档）：
+**已随本 PR 同步的实现与测试**（分支 `feat/memory-data-plane`）：
 
 - 新增 schema 模块与测试：`ui/memory/entry-schema.mjs`、`search-schema.mjs`、`state-schema.mjs`；`test/entry-schema.test.js`、`search-schema.test.js`、`state-schema.test.js`。
 - 新增名册与状态分析模块与测试（2026-12-24）：`ui/memory/roster.mjs`（名册校验与 `new / alias / merge` 三种改动）、`ui/memory/state-analysis.mjs`（按楼取段、一次请求、输出校验、写回计算、补历史连跑、写回前核对）；`test/roster.test.js`、`test/state-analysis.test.js`。`ui/memory/state-input.mjs`（每楼 800 字截断）与 `test/state-input.test.js` 已删除。
 - 长期状态接入界面（2026-12-24，只做不依赖网关的部分）：`ui/memory/state-store.mjs`（`chat_metadata` 里名册与 `apercus_state` 的读写，写回前过核对）、`ui/memory/state-floors.mjs`（从聊天数组生成楼层视图）、`ui/state-panel.js`（记忆面板里的状态行、人物名册、分析设置）；`ui/index.js` 只加挂载点与事件登记。测试 `test/state-store.test.js`、`test/state-floors.test.js`、`test/state-panel.test.js`（假界面在 `test/helpers/dom-stub.js`）。拿不到精确计数（`count_unavailable`）不再计入连续失败。
-- 记忆后台请求的服务端路由与界面钩子（2026-12-24，契约 v0.6；2026-12-26 按上游 v0.5 的 `/plan` 规则改为不设超时、不自动重试、不产生 504，代码随实现批改）：`server/core.js` 新增 `POST /memory/count`（预检计数，只数不发）与 `POST /memory/chat`（后台模型请求转发），数据面 401 的 key 刷新流程从 `/plan` 处理器提成 `callDataPlane`，三条路由共用；`ui/memory/request-hooks.mjs` 用同一个请求体先数后发。测试 `test/server-memory.test.js`、`test/request-hooks.test.js`，`test/ui.index.integration.test.js` 加两条；本地 mock 网关加了 `/v1/chat/completions/count`，形状按网关已落地契约（v2.05–v2.07）回应。2026-12-26 按网关契约原文对齐这两条路由，并加穿到底的联调测试 `test/memory-count-flow.test.js`。
+- 记忆后台请求的服务端路由与界面钩子（2026-12-24，契约 v0.6；2026-12-26 按上游 v0.5 的 `/plan` 规则改为不设超时、不自动重试、不产生 504，已随本 PR 实现）：`server/core.js` 新增 `POST /memory/count`（预检计数，只数不发）与 `POST /memory/chat`（后台模型请求转发），数据面 401 的 key 刷新流程从 `/plan` 处理器提成 `callDataPlane`，三条路由共用；`ui/memory/request-hooks.mjs` 用同一个请求体先数后发。测试 `test/server-memory.test.js`、`test/request-hooks.test.js`，`test/ui.index.integration.test.js` 加两条；本地 mock 网关加了 `/v1/chat/completions/count`，形状按网关已落地契约（v2.05–v2.07）回应。2026-12-26 按网关契约原文对齐这两条路由，并加穿到底的联调测试 `test/memory-count-flow.test.js`。
 - 摘要配置面板（2026-12-26）：记忆面板里的「摘要设置」接通，写入当前聊天的 `chat_metadata.apercus_memory.config`；存取与校验在 `ui/memory/state-store.mjs`（`validateSummaryConfig` / `readSummaryConfig` / `writeSummaryConfig`），默认提示词与表单文案在 `ui/memory/panel-logic.mjs`，界面在 `ui/state-panel.js`。测试并入 `test/state-store.test.js`、`test/memory-panel-logic.test.js`、`test/state-panel.test.js`、`test/ui.index.integration.test.js`。
 - 已改用新契约：`recall-resolve.mjs`（输出 `ids`）、`recall.mjs`（结果先过 `validateRecall`）、`presence.mjs`（按名册名字判在场）、`visibility.mjs`、`source-identity.mjs`、`state-guard.mjs`、`injection-lifecycle.mjs`（状态块按名册 id 挂载）、`reload.mjs`、`panel-logic.mjs`（名册视图与草稿校验、状态配置、分析状态提示）、`injection.mjs`、`ui/token/budget.mjs`。
 - 对应测试夹具已换成新字段：`recall*`、`presence`、`visibility`、`source-identity`、`state-*`、`reload`、`runtime-integration`、`token-budget`、`compression-runner`、`memory-panel-logic`。
 
-**待接入**（主控集成步骤，机制与面板不动，只把占位换成真字段；本段写的是实现批 `feat/memory-data-plane` 上的进展，契约批不含这些代码）：
+**待接入**（主控集成步骤，机制与面板不动，只把占位换成真字段）：
 
 - 摘要：请求里带 `SUMMARY_EVENT_SCHEMA`，输出过 `validateSummaryEvents`，写回的 Entry 过 `validateEntry`。
 - 搜索：`read_summaries` 入参过 `validateReadSummariesInput`，`too_large` 信封按新 `counts`。
-- 状态：界面侧已接好不依赖网关的部分——面板里查看、改名、加别称、勾「始终注入」并保存进当前聊天的 `chat_metadata.apercus_memory.characters`；分析开关与间隔保存进 `apercus_state.config`；生成结束后按间隔触发。实现批上 2026-12-24 接上了服务端两条路由与界面钩子：`POST /memory/count` 先数、`POST /memory/chat` 再发，两次用的是同一个请求体。运行器放行网关数出的完整请求计数（`scope:'request'` 且 `accuracy` 为 `exact` 或 `approx`，`memory-retrieval.md` §5.5；2026-12-26 拍板放行估算：数字原样使用、不乘系数，面板标「按估算计数」）。网关的预检计数端点已进网关契约（`POST /v1/chat/completions/count`，v2.05 新增、v2.06 / v2.07 修订）；2026-12-26 插件侧按契约原文对齐（`tokenizer` 四键、原因码归类、`object` 与 `bound` 校验），并有一条穿到底的联调测试 `test/memory-count-flow.test.js`（运行器 → 钩子 → 插件路由 → mock 网关 → 写回；隔离 stub，不是验收）。请求预算按设计稿读摘要配置里的 `requestTokenBudget`（`memory-retrieval.md` §2.3，存在当前聊天的 `chat_metadata.apercus_memory.config`），没有或数值不合法时不数也不发；摘要设置自 2026-12-26 起可在记忆面板里填写保存，所以实现批上插件侧这条链路已通，真机联调待用户在本地 SillyTavern 上做。仍待接入：状态分析用哪个模型（现在暂取 B3 模型选择写入的 `custom_model`，待用户定）、`state_analyze`。
+- 状态：界面侧已接好不依赖网关的部分——面板里查看、改名、加别称、勾「始终注入」并保存进当前聊天的 `chat_metadata.apercus_memory.characters`；分析开关与间隔保存进 `apercus_state.config`；生成结束后按间隔触发。2026-12-24 又接上了服务端两条路由与界面钩子：`POST /memory/count` 先数、`POST /memory/chat` 再发，两次用的是同一个请求体。运行器放行网关数出的完整请求计数（`scope:'request'` 且 `accuracy` 为 `exact` 或 `approx`，`memory-retrieval.md` §5.5；2026-12-26 拍板放行估算：数字原样使用、不乘系数，面板标「按估算计数」）。网关的预检计数端点已进网关契约（`POST /v1/chat/completions/count`，v2.05 新增、v2.06 / v2.07 修订）；2026-12-26 插件侧按契约原文对齐（`tokenizer` 四键、原因码归类、`object` 与 `bound` 校验），并有一条穿到底的联调测试 `test/memory-count-flow.test.js`（运行器 → 钩子 → 插件路由 → mock 网关 → 写回；隔离 stub，不是验收）。请求预算按设计稿读摘要配置里的 `requestTokenBudget`（`memory-retrieval.md` §2.3，存在当前聊天的 `chat_metadata.apercus_memory.config`），没有或数值不合法时不数也不发；摘要设置自 2026-12-26 起可在记忆面板里填写保存，所以插件侧这条链路已经通了，真机联调待用户在本地 SillyTavern 上做。仍待接入：状态分析用哪个模型（现在暂取 B3 模型选择写入的 `custom_model`，待用户定）、`state_analyze`。
 - 画像：两份画像的存取，摘要请求只带 `summaryProfile`，「应用并学习」。
 
 **提示词需要同步的点**（摘要提示词、状态分析提示词、搜索工具描述由主控修改）：
