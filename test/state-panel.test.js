@@ -328,7 +328,7 @@ test('an invalid roster edit is not saved and says which row to fix', async () =
     assert.equal(view.world.saves, 0);
     assert.deepEqual(view.world.metadata, before);
     assert.equal(view.rosterError.hidden, false);
-    assert.equal(view.rosterError.textContent, '第 1 行：别称每条 1–8 字，多个用顿号分开，不能留空，未保存。');
+    assert.equal(view.rosterError.textContent, '第 1 行：别称每条 1–32 字，多个用顿号分开，不能留空，未保存。');
     // Typing again clears the message; a valid edit then saves.
     zhou.aliases.value = '周老头、灰袍人';
     zhou.aliases.emit('input');
