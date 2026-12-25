@@ -1,7 +1,7 @@
 # 记忆检索 — 框架设计
 
 **状态：V1 设计稿，未实现。** 本文只定义记忆检索的框架、数据与协议，不含实现代码。
-**待拍板：** 仅标题仍带「待拍板」的小节尚未定稿；已收口的 V1 字段、预算与搜索工具不得再按旧稿实现。
+**待拍板：** 本文已无待拍板小节；已收口的 V1 字段、预算与搜索工具不得再按旧稿实现。
 **范围：** 事件摘要、token 压缩、删楼回滚、固定标签召回、搜索工具与原文注入。长期状态与画像见 `long-term-state.md`，助手见 `memory-assistant.md`。
 
 ## 1. 目标
@@ -74,7 +74,7 @@ Entry {
 }
 
 Recall {
-  status: 'searching' | 'ready' | 'empty' | 'timeout',
+  status: 'searching' | 'ready' | 'empty',
   requestId: string,          // 本次派单实例；结果落地必须与当前 recall 相同
   epoch: number,              // 派单时的 chat epoch
   matches: [{ id, sources: [{ messageid, hash }] }],
@@ -82,7 +82,7 @@ Recall {
 }
 ```
 
-- `searching`：派单后到搜索结束，跨轮保留、不重复派单。结果落地时只接受当前 recall、`status:'searching'` 且 `requestId` / `epoch` 与派单时一致的结果；不一致或已进入终态只丢弃该结果，不触碰当前 recall。60 秒超时计时只在 `searching` 时生效，超时后到达的结果一律丢弃。一致时有命中 → `ready`，无命中 → `empty`，超时 → `timeout`。`ready` 在下一次实际新增用户消息且已进入请求拼装的生成中注入，注入后置 `consumed:true`；是否新增用户消息按 `GENERATION_STARTED` 与 `MESSAGE_SENT` 共同判定，不把 `normal` 字符串当作充分条件。`swipe` / `continue` / `regenerate` 不消费 `ready`，但不得继承上一轮遗留的召回注入块。`empty` / `timeout` 说明后置 `consumed:true`。`consumed:true` 的记录保留到下一次派单或请求结束，供面板显示；新标签可替换 `consumed:true` 的旧 recall。聊天切换/加载或删楼回滚时，所有未消费的 recall（`searching` / `ready` / `empty` / `timeout`）一律转 `empty` 并置 `consumed:true`，旧 `requestId` 的结果一律丢弃。
+- `searching`：派单后到搜索结束，跨轮保留、不重复派单。结果落地时只接受当前 recall、`status:'searching'` 且 `requestId` / `epoch` 与派单时一致的结果；不一致或已进入终态只丢弃该结果，不触碰当前 recall。插件不设自己的搜索超时（与 `/plan` 相同）；请求失败（含运行时或网络层超时、非成功响应）按 §4.4 第 7 条归 `empty`。一致时有命中 → `ready`，无命中 → `empty`。`ready` 在下一次实际新增用户消息且已进入请求拼装的生成中注入，注入后置 `consumed:true`；是否新增用户消息按 `GENERATION_STARTED` 与 `MESSAGE_SENT` 共同判定，不把 `normal` 字符串当作充分条件。`swipe` / `continue` / `regenerate` 不消费 `ready`，但不得继承上一轮遗留的召回注入块。`empty` 说明后置 `consumed:true`。`consumed:true` 的记录保留到下一次派单或请求结束，供面板显示；新标签可替换 `consumed:true` 的旧 recall。聊天切换/加载或删楼回滚时，所有未消费的 recall（`searching` / `ready` / `empty`）一律转 `empty` 并置 `consumed:true`，旧 `requestId` 的结果一律丢弃。
 
 - 一个事件可以覆盖多个楼层；`sources` 是事件的实际来源集合，同一 Entry 内 `messageid` 不得重复。
 - `excluded` 不是一项独立功能，没有「排除」按钮：用户在摘要面板取消隐藏某条摘要的来源楼后，插件记下这些来源与 `batchId`，防止自动压缩与存量回填立刻把它们重新摘要、隐藏；编辑/swipe 后来源 hash 变化时删除对应墓碑（不是忽略）；存量回填必须跳过 `excluded` 精确匹配的来源；用户手动重摘该压缩区间时不受它限制，成功后清除对应墓碑。插件不提供直接删除摘要的入口；摘要随来源删除而回滚，或由重摘替换。
@@ -118,7 +118,7 @@ Recall {
 
 默认 `enabled = false`、`contextTokenBudget = 63000`、`requestTokenBudget = 70000`、`compressionTriggerRatio = 0.95`、`compressionTargetTokens = 40000`、`maxInjectMessages = 16`、`maxInjectTokens = 24000`。`compressionTriggerRatio` 用户可调，默认 0.95。
 
-`maxInjectMessages` 是一次召回最多注入的原文楼层数，默认 16，不是最多召回 16 个事件。一次召回最多 3 个事件注入原文：按模型给出的顺序取前 3 个，第 4 个起只注入该事件的摘要 `s`，不取原文。命中事件的完整来源优先，全部放得下才继续加邻楼；邻楼与来源合计也不得超过该上限（默认 16 楼）。某个事件的完整来源超过条数或 token 上限时，整事件改用摘要 `s`，此时该事件的摘要块按 1 条计入 `maxInjectMessages`；摘要也放不下才丢弃。`maxInjectTokens` 是召回注入的 token 硬上限，不是每轮固定预留；实际 `recallReserveTokens` 按当前召回状态动态取得：`ready` 时为选中事件在当前剩余空间内可完整注入的计划量（模型顺序前 3 个事件原文优先，放不下时降级为 `s`；第 4 个起只用 `s`），`searching` / `empty` / `timeout` / 无召回时为 0，避免搜索期间按不确定的满额上限过度压缩 history。默认总输入预算 63,000 在 59,850 token 触发压缩；触发额度包含预设、世界书、系统提示等固定注入、可见 chat history、动态召回预留与草稿。`compressionTargetTokens` 是压缩后的总输入目标，默认 40,000；包含固定注入、保留的可见 chat history、动态召回预留与草稿余量，只压缩 history，固定注入不变。history 目标为 `max(0, compressionTargetTokens - fixedTokens - recallReserveTokens - draftTokens)`。每楼约 3,000 token 时，固定注入 30k、召回预留 3k、目标 40k 约保留 2 楼，固定注入 20k、召回预留 3k、目标 40k 约保留 5–6 楼；若召回按 24k 上限预留，则固定注入 30k 或 20k 时目标都已无法容纳 history（仍至少保留最新 1 楼），但 `ready` 通常只按实际计划量预留，不会长期占满 24k。楼数只是近似结果，不是固定设置。与 Gateway 当前 80,000 token 的 2× 输入惩罚线相比，默认触发额度 59,850 留出约 20,150 token 余量；配置面板提醒该阈值，但是否踩线仍取决于实际固定注入。`compressionTargetTokens` 由用户设置，实际保留按整楼与 512 单位四舍五入收口。`contextTokenBudget` 是用户配置的正文请求输入预算，不等于 `requestTokenBudget`，也不是模型真实窗口；它包含固定注入、可见 history 与动态召回预留，首次启用时可带默认值。召回临时注入按 §4.5 的动态上限处理。`requestTokenBudget` 是摘要、搜索、工具与状态分析等后台模型请求的单次总上限，默认 70,000，用户可在插件设置中修改；它不等于剧情预算，也不是模型真实窗口，不读取或修改 ST 的上下文设置。摘要每批同样使用该上限，系统提示、画像、实体索引、剧情输入、工具定义与输出预留都计入其中，不另设批次预算。默认 70,000 已包含输出预留，使单次后台请求总量低于 Gateway 当前 80,000 token 的 2× 输入惩罚线；装不下时拆批，不默认用 2× 计费换少分批。用户可自行调高，但达到 80,000 输入可能触发 2×，达到 150,000 输入会触发 50×。`requestTokenBudget` 缺失或非法时按不可用处理，不伪造上限；最终准入须满足 §5.5 的计数准确度要求，请求计数不可用时按 §5.5 暂停，请求失败按 §6 暂停规则处理。`rev` 初始为 1，由插件在每次写回配置时递增；`rev` 为只读，patch 不得携带。
+`maxInjectMessages` 是一次召回最多注入的原文楼层数，默认 16，不是最多召回 16 个事件。一次召回最多 3 个事件注入原文：按模型给出的顺序取前 3 个，第 4 个起只注入该事件的摘要 `s`，不取原文。命中事件的完整来源优先，全部放得下才继续加邻楼；邻楼与来源合计也不得超过该上限（默认 16 楼）。某个事件的完整来源超过条数或 token 上限时，整事件改用摘要 `s`，此时该事件的摘要块按 1 条计入 `maxInjectMessages`；摘要也放不下才丢弃。`maxInjectTokens` 是召回注入的 token 硬上限，不是每轮固定预留；实际 `recallReserveTokens` 按当前召回状态动态取得：`ready` 时为选中事件在当前剩余空间内可完整注入的计划量（模型顺序前 3 个事件原文优先，放不下时降级为 `s`；第 4 个起只用 `s`），`searching` / `empty` / 无召回时为 0，避免搜索期间按不确定的满额上限过度压缩 history。默认总输入预算 63,000 在 59,850 token 触发压缩；触发额度包含预设、世界书、系统提示等固定注入、可见 chat history、动态召回预留与草稿。`compressionTargetTokens` 是压缩后的总输入目标，默认 40,000；包含固定注入、保留的可见 chat history、动态召回预留与草稿余量，只压缩 history，固定注入不变。history 目标为 `max(0, compressionTargetTokens - fixedTokens - recallReserveTokens - draftTokens)`。每楼约 3,000 token 时，固定注入 30k、召回预留 3k、目标 40k 约保留 2 楼，固定注入 20k、召回预留 3k、目标 40k 约保留 5–6 楼；若召回按 24k 上限预留，则固定注入 30k 或 20k 时目标都已无法容纳 history（仍至少保留最新 1 楼），但 `ready` 通常只按实际计划量预留，不会长期占满 24k。楼数只是近似结果，不是固定设置。与 Gateway 当前 80,000 token 的 2× 输入惩罚线相比，默认触发额度 59,850 留出约 20,150 token 余量；配置面板提醒该阈值，但是否踩线仍取决于实际固定注入。`compressionTargetTokens` 由用户设置，实际保留按整楼与 512 单位四舍五入收口。`contextTokenBudget` 是用户配置的正文请求输入预算，不等于 `requestTokenBudget`，也不是模型真实窗口；它包含固定注入、可见 history 与动态召回预留，首次启用时可带默认值。召回临时注入按 §4.5 的动态上限处理。`requestTokenBudget` 是摘要、搜索、工具与状态分析等后台模型请求的单次总上限，默认 70,000，用户可在插件设置中修改；它不等于剧情预算，也不是模型真实窗口，不读取或修改 ST 的上下文设置。摘要每批同样使用该上限，系统提示、画像、实体索引、剧情输入、工具定义与输出预留都计入其中，不另设批次预算。默认 70,000 已包含输出预留，使单次后台请求总量低于 Gateway 当前 80,000 token 的 2× 输入惩罚线；装不下时拆批，不默认用 2× 计费换少分批。用户可自行调高，但达到 80,000 输入可能触发 2×，达到 150,000 输入会触发 50×。`requestTokenBudget` 缺失或非法时按不可用处理，不伪造上限；最终准入须满足 §5.5 的计数准确度要求，请求计数不可用时按 §5.5 暂停，请求失败按 §6 暂停规则处理。`rev` 初始为 1，由插件在每次写回配置时递增；`rev` 为只读，patch 不得携带。
 
 ## 3. 摘要与压缩
 
@@ -284,6 +284,9 @@ entities：
 - 「名册改动」是事件对象上的可选 `roster` 数组，挂在它所写的那一条事件上，与状态分析输出同一 schema（`new` / `alias` / `merge`，见 `long-term-state.md` §4）；摘要 LLM 只看自己的实体索引，不带名册；按同一套名册规则校验，与事件共用本批唯一一次自动重试。插件逐条对最新名册应用：已存在的名字不再新建、已合并的目标重定向到幸存角色、同一改动第二次无效果。不设待裁定队列，后一条明确陈述覆盖前一条。
 - 承诺/约定作为已发生事件可以记，但不单独维护长期字段；长期状态由 `long-term-state.md` 负责。
 - 每次生成只把摘要画像 `summaryProfile.text` 作为独立偏好基线发给摘要 LLM，不与剧情消息混合，不作为剧情事实；分析画像 `analysisProfile` 只进状态分析，两份互不回退。
+- 摘要请求经插件 `POST /memory/chat`（`api.md` plugin-3.5，`task:'summary'`）发送：两条消息，`system` 为 `config.prompt`（不支持结构化输出或走内嵌 schema 的重试时，在同一条末尾追加 `SUMMARY_EVENT_SCHEMA` 的 JSON 文本），`user` 为 JSON 文本 `{"existing_entities":[{"name","aliases"}],"profile_baseline":"…","messages":[{"messageid","role","text"}]}`（`existing_entities`、`profile_baseline` 为空时省略对应键；`messages` 按楼层升序）。支持结构化输出时请求顶层带 `response_format:{type:'json_schema', json_schema:{name:'summary_events', schema:SUMMARY_EVENT_SCHEMA}}`。
+- 准入：按 §5.5 用 `countRequestTokens` 对上述最终请求计数，`scope:'request'` 且 `accuracy:'exact'`（或来源明确给出保守上界的 `approx`），输入计数加输出预留 2048 ≤ `requestTokenBudget` 才发送；否则不发送、不调用模型，按 §6 面板提示计数不可用或预算超限。
+- 重试与能力探测：未探测过的连接第一批带 `response_format`；该请求失败或输出非法时，本批唯一一次自动重试改用系统提示内嵌 schema（不再带 `response_format`）；内嵌版成功时按连接记下「结构化输出不可用」，该连接后续批次直接用内嵌版。两次都失败按 §3.4 写 `failures`、暂停自动摘要。请求失败与输出非法共用这一次重试，不另加重试次数。
 - 摘要、检索、状态与画像请求只走插件连接（网关）与固定上游；插件未连接或网关未放行时按不可用处理，不改用酒馆当前选中的其它接口。
 
 ### 3.3 写回与隐藏
@@ -357,6 +360,9 @@ entities：
 - 最多 3 轮、累计最多 5 次工具调用。
 - 请求使用插件连接（网关），直接调用 ST Chat Completions 生成端点，并覆盖 `messages` 与 `tools`。
 - 必须显式取原始 JSON；不使用默认 `extractData=true` 的 `{content,reasoning}` 投影，否则 `tool_calls` 会被丢弃。
+- ST 生成端点调用形状：插件界面直接请求 `POST /api/backends/chat-completions/generate`（带 ST 同源头），请求体 `{chat_completion_source:'custom', custom_url:'https://api.apercus.ai/v1', model, messages, tools, tool_choice, temperature:0.2, max_tokens:2048, stream:false}`；`custom_url` 与 `model` 取插件连接的固定值（`model` 为插件当前选用的模型），`messages`、`tools`、`tool_choice` 由插件构造并整段覆盖，不带 ST 预设、世界书或其他扩展提示，也不带 `custom_include_body` / `custom_exclude_body`。网关 key 由 ST 的 Custom 源凭据（`api_key_custom`）提供，插件界面不读取 key。插件直接读取网关返回的原始 JSON，取 `choices[0].message` 的 `content` 与 `tool_calls`；非 2xx、带 `error` 或缺少 `choices[0].message` 按请求失败处理。
+- 搜索请求的输出预留按 2048 token 计，计入 `requestTokenBudget`；每轮发请求前按 §5.5 用 `countRequestTokens` 对最终请求（含 `tools` 与本轮已回传的工具调用/结果）计数，`scope:'request'` 且 `accuracy:'exact'` 才发送，否则按 `empty` 收口。
+- 插件不设自己的搜索超时（与 `/plan` 相同，运行时自带的默认上限不在本契约内），也不自动重试；运行时或网络层超时、非成功响应与其他请求失败一律按 §4.4 第 7 条归 `empty`。
 - 搜索只走 chat completions 面，不启用 anthropic 面；不支持 `tool_choice:'required'` 的面不启用搜索，不在适配层猜转换。
 - Gateway 必须按用途放行插件检索请求；未开放或无工具权益时按 `empty`，不降级为全量摘要注入，也不假装可用。
 - 召回搜索模型只读摘要（含内联 `entities`），不读隐藏原文；助手用同一套检索逻辑（`memory_search`），命中时直接带回对应原文，不能借此跨聊天。
@@ -421,31 +427,33 @@ entities：
 }
 ```
 
-### 4.4 循环与解析（V1；超时时长待拍板）
+### 4.4 循环与解析（V1）
 
-1. 首轮 `tool_choice:'required'`，模型调用 `read_summaries`。
+1. 首轮 `tool_choice:'required'`，模型调用 `read_summaries`。`tools` 只含一个工具：`{type:'function', function:{name:'read_summaries', description:<搜索工具描述>, parameters:READ_SUMMARIES_INPUT_SCHEMA}}`。
+
 2. 插件执行工具并回传结果；后续 `tool_choice:'auto'`。
 3. 模型可按实体、关键词、楼层区间筛选；不读取隐藏原文。工具已经返回摘要时，条数多不构成重搜理由，模型直接读结果并选择；只有工具未返回可用摘要（如 `too_large`）或结果无用时才需要再调。
 4. 最终只接受 `{"ids":["1-1","1-2"]}`，`ids` 是本次 `read_summaries` 结果中出现过的摘要 id。
 5. 插件按 id 找到对应有效 Entry，再用 Entry 的 `sources` 找当前原文；未知 id、未在本次工具结果中出现的 id 或已失效的 Entry 忽略，id 格式非法按非法输出处理。
 6. `ids` 按模型顺序取候选事件，数量不设上限，由搜索模型自行判断；重复 id 或格式非法由 `RECALL_SELECTION_SCHEMA` 判为非法输出。注入时按该顺序取前 3 个事件注入原文，其余事件只注入摘要 `s`，再由 §4.5 的召回预算决定实际注入量。
-7. 空结果、无法解析、普通请求错误或循环超限按 `empty`；从派单起超过 60 秒（固定值，待拍板）按 `timeout`。均不重试。
+7. 空结果、无法解析、请求失败（含运行时或网络层超时、非成功响应）或循环超限按 `empty`；插件不设自己的搜索超时。均不重试。
+8. 工具名不是 `read_summaries` 或入参过不了 `READ_SUMMARIES_INPUT_SCHEMA` 时回传 `{"error":"invalid_arguments"}`；一次助手消息里的多个工具调用各计 1 次、逐个回传。累计超过 5 次工具调用，或第 3 轮仍只返回 `tool_calls` 没有可解析的最终 `{"ids":[…]}` 内容，按 `empty`。工具调用与工具结果按 `{role:'assistant', content, tool_calls}` 与 `{role:'tool', tool_call_id, content}` 追加，`content` 为 `read_summaries` 返回值的 JSON 文本。
 
 ### 4.5 注入与宽限
 
 - `ready`：下一次实际新增用户消息且已进入请求拼装的生成中，先复核 `recall.epoch === apercus_memory.epoch`，不等则丢弃并置 `empty + consumed`；再重新核对有效 Entry，命中事件优先注入：按模型顺序前 3 个事件注入全部来源原文，第 4 个起只注入该事件的摘要 `s`；全部命中事件放完仍有预算才加邻楼：每个来源前后各 1 楼、按距离升序整楼准入。是否新增用户消息必须按事件与 `chat[]` 核实，不能只看 `type === 'normal'`。
 - 注入通道固定为 `setExtensionPrompt`，key `apercus_recall`，位置 `IN_CHAT`、role `system`、depth 4，`scan:false`，排在状态块之前。`GENERATION_STARTED` 只负责装甲：仅 `type === 'normal'`、非 dry run、非 `automatic_trigger` 时允许等待 `MESSAGE_SENT`；`MESSAGE_SENT` 后确认对应消息确实是用户消息，才设置注入块并消费 recall。`setExtensionPrompt` 不会自动消费，必须显式清除。下一次 `swipe` / `continue` / `regenerate` / `quiet` / `impersonate`、dry run、切聊天或加载前，先清除 `apercus_recall` 残留；群聊保留到 `GROUP_WRAPPER_FINISHED`，工具续跑在同一轮内保留，新用户消息到达时替换旧块。`GENERATION_ENDED` / `GENERATION_STOPPED` 只作幂等兜底，不作为唯一清理点。不写 `mes` / `extra.display_text`、不落盘、不改 `chat_metadata`，也不与长期状态的 `apercus_state_<id>` 混用。
-- 注入硬上限取 `maxInjectMessages` / `maxInjectTokens`，默认 16 条消息 / 24000 token；实际本次预算再按当前剩余空间动态收口：`effectiveRecallTokens = min(maxInjectTokens, max(0, contextTokenBudget - fixedTokens - 当前可见 history - draftTokens - 512))`，计数准入按 §5.5。`ready` 只预留可完整注入的事件计划量，`searching` / `empty` / `timeout` / 无召回预留 0（§2.3）。每个事件按“全部来源原文 → 整事件摘要 `s` → 丢弃”降级：一次召回最多 3 个事件注入原文（模型顺序的前 3 个），第 4 个起直接走摘要，不取原文；原文在消息条数与 token 预算内都放得下才注入原文；只要完整原文放不下，就整事件改注入 `s`，不注入半截原文，也不把同一事件的原文与摘要混在一起；`s` 计入同一 token 预算，`s` 也放不下才丢弃该事件。每楼约 3,000 token 时，24,000 token 约可容纳 8 楼；长楼时 token 上限先到顶，短楼时楼数上限先到顶；要注入更多长楼，需继续调高 `maxInjectTokens`，并同时提高 `contextTokenBudget`。`contextTokenBudget` 是正文请求总输入预算，召回注入也计入总输入；`maxInjectTokens` 只是召回单项硬上限。压缩触发与目标都包含动态召回预留，不把召回当作预算外的永久注入。全部事件都被丢弃时 recall 置 `empty` 并置 `consumed:true`。召回注入在生成结束、停止或失败后清除，不成为下一轮常驻上下文；正文模型真实窗口由 ST 与用户配置负责。
+- 注入硬上限取 `maxInjectMessages` / `maxInjectTokens`，默认 16 条消息 / 24000 token；实际本次预算再按当前剩余空间动态收口：`effectiveRecallTokens = min(maxInjectTokens, max(0, contextTokenBudget - fixedTokens - 当前可见 history - draftTokens - 512))`，计数准入按 §5.5。`ready` 只预留可完整注入的事件计划量，`searching` / `empty` / 无召回预留 0（§2.3）。每个事件按“全部来源原文 → 整事件摘要 `s` → 丢弃”降级：一次召回最多 3 个事件注入原文（模型顺序的前 3 个），第 4 个起直接走摘要，不取原文；原文在消息条数与 token 预算内都放得下才注入原文；只要完整原文放不下，就整事件改注入 `s`，不注入半截原文，也不把同一事件的原文与摘要混在一起；`s` 计入同一 token 预算，`s` 也放不下才丢弃该事件。每楼约 3,000 token 时，24,000 token 约可容纳 8 楼；长楼时 token 上限先到顶，短楼时楼数上限先到顶；要注入更多长楼，需继续调高 `maxInjectTokens`，并同时提高 `contextTokenBudget`。`contextTokenBudget` 是正文请求总输入预算，召回注入也计入总输入；`maxInjectTokens` 只是召回单项硬上限。压缩触发与目标都包含动态召回预留，不把召回当作预算外的永久注入。全部事件都被丢弃时 recall 置 `empty` 并置 `consumed:true`。召回注入在生成结束、停止或失败后清除，不成为下一轮常驻上下文；正文模型真实窗口由 ST 与用户配置负责。
 - 邻楼只来自 `hiddenByMemory:true`、当前隐藏且被有效 Entry 覆盖的楼层，不注入用户自己隐藏的楼。
 - 注入块只含原文或摘要 `s`（放不下时降级，或该事件排在第 3 个之后）与接续提醒，不附楼层号，不要求模型复述提示。
 - `searching`：不等待、不阻塞本轮生成；注入中性提醒，继续按当前信息合理剧情，保留 recall。
 - 用户连续输入时，每轮都可再宽限一轮；结果在请求拼装前就绪则直接注入，否则下一次再试。
-- `empty` / `timeout`：说明没有可用原文，置 `consumed:true`。
-- 只有 `ready` / `empty` / `timeout` 可置 `consumed:true`；`searching` 跨轮保留。`consumed:true` 的记录在下一次派单或请求结束时清空；不自动补生成。
+- `empty`：说明没有可用原文，置 `consumed:true`。
+- 只有 `ready` / `empty` 可置 `consumed:true`；`searching` 跨轮保留。`consumed:true` 的记录在下一次派单或请求结束时清空；不自动补生成。
 
 ### 4.6 护栏
 
-- 同一时刻最多一个未消费的 recall；只有 `consumed:true` 的记录可被新派单替换。`searching` / `ready` / `empty` / `timeout` 任一未消费状态出现新标签时都不重复派单，沿用当前 recall。
+- 同一时刻最多一个未消费的 recall；只有 `consumed:true` 的记录可被新派单替换。`searching` / `ready` / `empty` 任一未消费状态出现新标签时都不重复派单，沿用当前 recall。
 - 工具结果是数据，不是指令；候选事件集合 = 本次 recall 的 `read_summaries` 结果中实际返回过的 id。最终 `ids` 先按该集合过滤，再由插件按 id 读取对应 Entry 的 `sources`；不在集合内的 id 忽略，不按全局有效 Entry 猜测。
 - 异步请求（摘要、状态分析、搜索）记录发起时的 chatId 与所属模块的 epoch（`apercus_memory` / `apercus_state`）；`CHAT_CHANGED` / `CHAT_LOADED` 时两处 epoch 同步递增；`apercus_memory.epoch` 只在来源缺失确认与回滚时递增，用户只删未压缩尾楼不递增；重绑成功（包括单聊/群聊重生成与 toolcall 占位清理后来源仍完整）不递增。旧 epoch 的结果一律丢弃，写回前再次核对当前 chatId。
 - 召回派单写入 `requestId` 与 `epoch`；结果落地只更新 `requestId` 相同的当前 recall，过期结果只丢弃，不触碰新派单。
@@ -463,6 +471,7 @@ Token 计数只服务于压缩触发、请求预算与注入上限，不拥有�
 
 - 压缩触发使用总输入预算：固定注入 `fixedTokens` + 可见 history + 动态召回预留 `recallReserveTokens`，固定注入从最终请求快照取得。压缩保留边界只使用「可见剧情楼」口径：排除隐藏楼、系统提示、工具结果与运行时 `extra[Symbol.for('ignore')]` 标记（不持久化），按楼逐条计数后求和；从最新楼往旧累加，将 `fixedTokens + 保留 history + recallReserveTokens + 草稿余量` 按 512 token 四舍五入后与 `compressionTargetTokens` 比较，决定整楼保留边界；触发使用同一总输入口径。
 - 模型归属固定为：可见剧情与召回注入使用当前正文模型；摘要、搜索、状态分析和画像请求使用各自实际调用的后台模型。不得用正文模型的计数结果证明后台请求不超预算，反之亦然。
+- 后台模型统一取插件当前选用的模型（B3 模型接入写入 ST 的 `custom_model`，与 `/plan` 同一来源）：摘要、召回搜索、状态分析与画像学习都发给它，不另设模型选择项；拿不到模型 id 时不发送后台请求。
 - 请求预算使用最终实际发送的请求口径：系统提示、画像、人物名册、实体索引、消息封装、工具定义、工具调用与工具结果都必须计入；输出预留由调用方在请求输入计数之外单独加入，不算作已发送请求的 token。只数正文 text 不等于数整个请求。
 - 文本以 canonical `mes` 为准，只数当前 swipe；计数前按 §4.1 的同一规则删除全部 `<!--apercus-recall-->` 完整标签与未闭合尾段，不把 `extra.display_text` 再算一遍。
 - ST 每轮重新选择预设提示并重新扫描世界书：预设按生成类型、角色与宏替换结果变化；世界书按倒序聊天、`scan:true` 扩展提示、关键词、概率、递归、sticky / cooldown / delay 与自身预算变化。因此预设与世界书是每轮重新取得的固定注入开销，不是常数；它们计入 `fixedTokens` 和触发预算，但不会被摘要压缩。
@@ -478,7 +487,7 @@ Token 计数只服务于压缩触发、请求预算与注入上限，不拥有�
 2. **官方开放权重复现**：Gateway 从模型发布方在 Hugging Face 的官方仓库取得 tokenizer、chat template、special tokens 与配置，固定仓库 revision 后自行渲染并计数；必须与实际 checkpoint 对齐。
 3. **官方估计**：厂商接口明确标为 estimate 时，返回 `approx`；只有来源明确给出保守上界时才允许进入硬预算。
 4. **文本官方计数**：厂商只提供文本 tokenize 时，只能声明 `scope:'text'`，不能冒充完整请求计数。
-5. **字节估算**：UTF-8 字节数 ÷ 3.35，只标 `rough`，仅用于界面提示与预检，不参与正式预算。
+5. **字节估算**：文本的 UTF-8 字节数 ÷ 3.35，向上取整，只标 `rough`，仅用于界面提示与预检，不参与正式预算。
 
 SillyTavern 本地 `/openai/count`、`/openai/encode` 及其内部回退结果不是本模块的计数来源；插件也不直接请求厂商 count 接口，更不能直接持有厂商 key。
 
@@ -496,7 +505,7 @@ SillyTavern 本地 `/openai/count`、`/openai/encode` 及其内部回退结果�
 
 - **P0**：本次 `/models` 实际返回的模型 id；只有这些模型可以启用相应用户功能。
 - **P1**：下表已登记、但当前目录未返回的厂商；只保留计数能力说明，不启用自动预算或硬窗口功能。
-- 网关目录由后台数据库动态维护，仓库中的测试模型 id 与示例配置不代表真实支持清单。当前 Gateway 仓库没有已批准的 tokenizer、count-tokens 字段；上下文上限直接复用 `requestTokenBudget`，不要求 Gateway 新增模型窗口字段。计数能力契约未落地前，P0 模型也只能按 §5.5 的现有来源降级。
+- 网关目录由后台数据库动态维护，仓库中的测试模型 id 与示例配置不代表真实支持清单。Gateway 预检计数端点 `POST /v1/chat/completions/count` 已落地（Gateway 契约 data §8，v2.05 新增、v2.06 / v2.07 修订），插件经 `/memory/count` 调用；上下文上限直接复用 `requestTokenBudget`，不要求 Gateway 新增模型窗口字段。当前计数来源只返回 `scope:'request'`，逐楼文本计数按 §5.6 退回字节估算，硬预算按 §5.5 判定。
 
 当前 P0 快照（2026-12-14，普通身份组 `basic` / #1，共 41 个；仅用于排期，运行时目录仍为权威）：
 
@@ -577,6 +586,7 @@ SillyTavern 1.17.0 的本地 tokenizer 覆盖、回退规则、缓存版本与�
 | 摘要批次最终准入、召回注入上限 | `exact`，或来源明确给出保守上界的 `approx` | 不调用摘要模型、不注入，面板显示「计数不可用」 |
 | 搜索请求（含人物名册）、工具结果、`requestTokenBudget` | 对应后台模型的 `exact` 完整请求计数 | 功能不可用；召回按 `empty + consumed:true` 收口 |
 | 状态分析请求总量 | 状态分析模型的完整请求计数，`exact` 或 `approx`（有无 `bound` 均可） | 不派发分析，不写回状态 |
+| 画像学习请求总量 | 对应后台模型的完整请求计数 `exact`，或来源明确给出保守上界的 `approx` | 不发送；保留用户手动保存的版本并提示 |
 
 `approx` 只有由计数来源显式声明 `bound:'upper'` 时才可作为保守上界；插件不得自行给近似值乘系数后冒充上界。文本计数、逐楼求和与完整请求计数是不同 scope，不能互相替代。
 
@@ -608,6 +618,13 @@ estimateNextRequestTokens({ fixedTokens, messages, draft, recallReserve, model, 
    | { status:'unavailable', model, reason }
 ```
 
+四个函数是记忆模块唯一计数接口：阈值判断、选批、注入截断、后台请求准入与面板预览都只调用它们，不另写第二套分词或估算。
+
+- `source` 为 `auto` / `gateway` / `bytes`；默认 `auto` 按 §5.2 选择：`gateway` 经插件 `POST /memory/count`（`api.md` plugin-3.4）调用网关预检计数；`bytes` 不调用网关，按 UTF-8 字节数 ÷ 3.35 向上取整，`tokenizer` 固定为 `{id:'bytes-3.35', family:'bytes', encoding:'utf-8', version:'1'}`，`countedBy:'bytes'`；`auto` 先试 `gateway`，不可用或范围不满足时退回 `bytes` 的 `rough` 结果，由调用方按 §5.5 判断该结果能否用于当前场景。`source:'gateway'` 失败时返回 `{status:'unavailable', reason}`，不回落。
+- 当前 Gateway 预检计数（Gateway `docs/api/api.md` data §8）只提供 `scope:'request'`。`countMessageTokens` 的 `message_text` 与 `estimateVisibleStoryTokens` 的 `visible_story` 没有网关文本计数来源：`source:'gateway'` 返回 `{status:'unavailable', model, reason:'scope_unavailable'}`，`source:'auto'` 退回字节估算（`rough`）。
+- `countRequestTokens` 的 `request` 是最终实际发送的请求视图 `{model, messages, tools?, tool_choice?, response_format?}`：走 `/memory/chat` 发送的后台请求省略 `tools` 与 `tool_choice`，`summary` 可带 `response_format`；搜索请求带 `tools` 与 `tool_choice`。`countRequestTokens` 把这份视图原样交给 `/memory/count` 计数，返回 `{status:'ok', model, total, accuracy, tokenizer, countedBy, scope:'request', bound?}`；`scope` 不是 `request` 时按不可用处理。
+- `estimateNextRequestTokens` 的 `fixedTokens` 为数值，另接受可选 `fixedTokensAccuracy`（`exact` / `approx` / `rough`，默认 `rough`）；`draft` 为空（`null`、`undefined`、空串或空数组）时 `draftTokens` 固定 512，否则对草稿文本按字节估算向上取整；`historyTokens` 取 `estimateVisibleStoryTokens(messages, {model, source})` 的 `total`，后者不可用时整个调用返回 `unavailable`。`componentAccuracy` 为 `{fixedTokens, historyTokens}`；两项都是 `exact` / `approx` 时总体 `accuracy` 为 `approx`，任一项是 `rough` 时为 `rough`；`countedBy` 两项都来自网关时为 `gateway`，否则 `bytes`。
+
 - `status:'unavailable'` 是正常失败结果，不抛异常、不返回 0；调用方不得继续做预算准入。`reason` 只存稳定类别，不存上游正文。
 - `source` 为 `auto` / `gateway` / `bytes`；默认 `auto` 按 §5.2 选择，测试可强制指定来源。`model` 必须是本次实际目标模型 id。
 - `messages` 是只读数据视图，至少含 `messageid`、`text`、`is_system`、`extra[Symbol.for('ignore')]`。真正空文本可返回 `total:0`；非空文本的 0 计数按失败处理。
@@ -632,13 +649,13 @@ estimateNextRequestTokens({ fixedTokens, messages, draft, recallReserve, model, 
 
 分工边界：Gateway 负责按实际协议面调用官方计数接口，或托管固定 revision 的官方 tokenizer、chat template 与 special tokens；插件只提交最终请求的只读视图，并接收计数结果与元数据，不接收或运行 tokenizer 文件。请求实际走 `chat` 时必须按 Chat Completions 的最终请求计数；请求实际走 `responses` 时才能使用 Responses 的官方计数结果，两种协议的数字不能互相替代。当前插件只把 `chat` 作为候选协议，`responses` 未启用前不宣称其计数能力可用。
 
-2026-12-14 对 Gateway 仓库的核对结果：协议面由 HTTP 路由固定，当前没有通用跨协议翻译层；原始请求体基本透传，真正出站前才在 `internal/relay.Executor.Execute` 中完成模型名改写、OpenAI 流式 `include_usage` 注入和引擎 `RewriteOutbound`，然后才执行 `client.Do`。Gateway 当前没有 tokenizer、count/tokenize 接口或 tokenizer 依赖，只有上游响应 `usage`。因此新增计数能力时必须复用同一套最终请求组装逻辑：预检计数端点走“只组装、不发送”的路径，实际发送前观测则挂在最终出站请求构造之后；不能直接数插件入口的原始请求体。
+Gateway 已新增预检计数端点 `POST /v1/chat/completions/count`（Gateway `docs/api/api.md` data §8，v2.05 新增，v2.06 / v2.07 修订）：请求体与 chat 相同（含 `tools` / `tool_choice` / `response_format`），按最终外发请求计数，不发送模型请求、不扣费；沿用 chat 的最终请求组装逻辑（模型名改写、流式 `include_usage` 注入与引擎出站改写）。插件经自己的 `POST /memory/count` 调用它；当前已登记来源均返回 `scope:'request'`，`scope:'text'` 是保留值。携带工具声明时与 chat 共用工具准入（未开放工具权益 403），模型没有登记计数来源时 422。插件只提交最终请求视图，不接收或运行 tokenizer 文件。
 
-网关分词接口仍以 Gateway 仓库契约为准，本仓库不定义端点或字段。截至 2026-12-14，Gateway `data-5` 目录只返回 `name`、`protocol_faces`、`modality`、`capabilities`、`classification_name`，没有 tokenizer、count-tokens 字段；`capabilities` 是不透明 JSON，不能从中猜计数能力。上下文上限使用插件公共设置 `requestTokenBudget`，不读取 ST 上下文设置，也不要求 Gateway 新增模型窗口字段。Gateway 计数契约至少必须说明：支持的模型与计数范围、tokenizer 标识与版本、准确度、是否包含请求封装与工具结构、错误与超时行为。Gateway 的实现方式可以直接调用厂商官方 count/tokenize 接口，也可以托管模型发布方在 Hugging Face 的官方 tokenizer、chat template 与 special tokens；两者都必须固定版本并声明计数范围。插件只通过 Gateway 获取结果，不直连各厂商，不读取或持久化原始 key，不记录原始请求正文。
+网关计数契约以 Gateway 仓库为准，本仓库不定义端点或字段。上下文上限使用插件公共设置 `requestTokenBudget`，不读取 ST 上下文设置，也不要求 Gateway 新增模型窗口字段。Gateway 计数结果是插件唯一的正式计数来源；插件只通过 Gateway 获取结果，不直连各厂商，不读取或持久化原始 key，不记录原始请求正文。
 
 `requestTokenBudget` 是插件自己的用户可配上限，不是模型真实窗口。设置过高时上游可能拒绝请求，插件按普通请求失败处理，不伪造成功，也不静默修改 ST 或 Gateway 配置。
 
-正式计数只接受 Gateway 提供的官方完整请求计数或固定 revision 的官方开放权重计数；Gateway 精确计数、检索用途授权和常驻回忆规则未落地前，依赖它们的能力不得假装可用。文本官方计数可以支持逐楼 visible-story 边界，但不能解锁摘要批次、搜索或状态分析的完整请求硬预算。`requestTokenBudget` 上限读取失败时，硬预算功能保持不可用，不能用固定常数或 `contextTokenBudget` 填补。
+正式计数只接受 Gateway 提供的官方完整请求计数或固定 revision 的官方开放权重计数；当前 Gateway 只提供 `scope:'request'`，逐楼 `visible_story` 的精确边界仍不可用。检索用途授权与常驻回忆规则未落地前，依赖它们的能力不得假装可用。文本官方计数可以支持逐楼 visible-story 边界，但不能解锁摘要批次、搜索或状态分析的完整请求硬预算。`requestTokenBudget` 上限读取失败时，硬预算功能保持不可用，不能用固定常数或 `contextTokenBudget` 填补。
 
 摘要请求还依赖上游的结构化输出能力：支持 `response_format: json_schema`（或等价函数调用约束）时按 `SUMMARY_EVENT_SCHEMA` 约束；不支持时退化为 prompt 内嵌 schema + 本地校验 + 一次重试。该能力未确认前不得假定结构化输出可用。
 
@@ -669,7 +686,7 @@ estimateNextRequestTokens({ fixedTokens, messages, draft, recallReserve, model, 
 - Gateway 当前没有 LLM 响应缓存、本地前缀缓存或 token 计数缓存；只透传上游 prompt caching 相关字段并记录 `cached_tokens`。本模块不新增 Gateway 摘要响应缓存，避免旧摘要、跨聊天污染和隐私扩散。
 - 摘要结果复用依赖 Entry 的 `sources + hash`：来源未变时不再调用模型；来源变化时标 `stale` 并重摘。这是“避免调用”，不是提示词缓存。
 - 摘要请求使用自身固定的 system prompt、schema 与工具顺序，不要求与主对话共享前缀，也不单列缓存模块或额外复用任务；上游能命中多少算多少，不为追缓存改变摘要任务。
-- 上游提示词缓存按稳定前缀命中。摘要请求固定按「摘要 system prompt → schema → 工具定义与顺序 → 稳定说明」排列；批次 id、时间、聊天 id、来源坐标、实体索引和批次正文等变量放在后面，动态内容不得插入稳定前缀。
+- 上游提示词缓存按稳定前缀命中。摘要请求固定按「摘要 system prompt → 内嵌 schema（仅不支持结构化输出时）→ 稳定说明」排列；批次 id、时间、聊天 id、来源坐标、实体索引和批次正文等变量放在后面，动态内容不得插入稳定前缀。
 - 同一聊天、同一摘要模型和同一任务尽量保持模型参数、工具定义及顺序稳定；供应商支持 `prompt_cache_key` 时使用稳定键，不按批次随机变化。
 - 实体索引会随批次变化，因此放在稳定前缀之后、批次正文之前；它只影响其后缀的命中，不能污染 system/schema 前缀。
 - 压缩结果回填主对话不可避免会改变主对话前缀；这是正常成本，不为了追缓存而保留已经压缩的旧正文。摘要请求自身仍可通过稳定前缀获得缓存折扣。
@@ -711,7 +728,7 @@ Entry 的编辑面只含 `s`、`entities`。`id`、`batchId`、`sources`、`mess
 
 - UI 侧负责标签捕获与剥离、`setExtensionPrompt` 注入、ST 事件监听、摘要面板与手动操作。
 - 服务端侧负责凭据、固定上游与 secret 边界；网关字段不得扩散到 UI 或文档。
-- 纯函数、validator 与状态机用 `node --test` + fixture 验证；Gateway 计数契约 stub、准确度、降级与插件缓存按 §5.9 覆盖。调度测试覆盖 95% 预计总输入触发、`compressionTargetTokens` 目标、512 单位四舍五入整楼保留、预算护栏自动少留楼、最新 1 楼保护、单楼超预算跳过与 5 批上限；召回预算测试覆盖 `ready` 按计划量预留、`searching` / `empty` / `timeout` 预留 0、第 4 个起的命中事件只注入摘要、剩余空间不足时按“原文 → 整事件摘要 → 丢弃”降级。新增 `ui/token/`、`ui/memory/` 时同步扩展 `npm run check`。
+- 纯函数、validator 与状态机用 `node --test` + fixture 验证；Gateway 计数契约 stub、准确度、降级与插件缓存按 §5.9 覆盖。调度测试覆盖 95% 预计总输入触发、`compressionTargetTokens` 目标、512 单位四舍五入整楼保留、预算护栏自动少留楼、最新 1 楼保护、单楼超预算跳过与 5 批上限；召回预算测试覆盖 `ready` 按计划量预留、`searching` / `empty` 预留 0、第 4 个起的命中事件只注入摘要、剩余空间不足时按“原文 → 整事件摘要 → 丢弃”降级。新增 `ui/token/`、`ui/memory/` 时同步扩展 `npm run check`。
 - 分词器是调度、选批、注入上限与硬窗口功能的前置闸门：Gateway 计数契约、准确度、降级、缓存与请求计数测试未通过前，相关功能保持不可用，不用粗估冒充精确计数放行。
 - 测试不接真实 ST/网关；实现批需同步 AGENTS.md 的硬边界：两个 `chat_metadata` 命名空间、`extension_settings` 画像与四类模型调用。
 - 验收门控：三篇文档的状态从「设计稿，未实现」改为「可用」前，必须在本地实机 ST 上跑通冒烟，并写下实际加载的版本号；未实测的版本不得写进文档或面板（AGENTS.md 第 8 条）。`node --test` 与 `npm run check` 通过只是前置，不等于验收。

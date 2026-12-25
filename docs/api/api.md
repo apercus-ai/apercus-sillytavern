@@ -1,6 +1,6 @@
 # 插件 API 接口规格
 
-> v0.6。登记 15 条插件内部路由：13 条沿用 v0.5 的登记（`/login` 仍为固定 501 的保留骨架），`/memory/count`、`/memory/chat` 为记忆后台请求（2026-12-26 登记，契约先行，实现随实现批合入）。memory-* 是 #4 三篇设计稿的接口摘要，均为设计稿、未实现；V1/V3/V5 字段已按当前设计稿收口，仍未实现为 HTTP 路由。模型表现的正式路由契约见 plugin-2.5。变更记录：[api-changelog.md](api-changelog.md)。
+> v0.6。登记 15 条插件内部路由：13 条沿用 v0.5 的登记（`/login` 仍为固定 501 的保留骨架），`/memory/count`、`/memory/chat` 为记忆后台请求（2026-12-26 登记，契约先行，实现随实现批合入）。memory-* 是 #4 三篇设计稿的接口摘要，均未实现；memory-1 四个估算函数已定稿，V1/V3/V5 字段已按当前设计稿收口，仍未实现为 HTTP 路由。模型表现的正式路由契约见 plugin-2.5。变更记录：[api-changelog.md](api-changelog.md)。
 > 实现依赖与核对基准见 [api-changelog.md](api-changelog.md)。
 > 本文只写插件内部契约；网关侧端点、字段、错误码与权限不在本仓库重新定义，以 Gateway 仓库 `docs/api/api.md` 为准。
 
@@ -93,8 +93,8 @@
 | POST `/apply-model` | ST 用户＋严格同源＋已授权 | 写 Custom 源 key |
 | POST `/release-custom-key` | ST 用户＋严格同源 | 清理插件自有 Custom key |
 | POST `/plan` | ST 用户＋严格同源＋已授权 | 防截断分节规划转发 |
-| POST `/memory/count` | ST 用户＋严格同源＋已授权 | 记忆后台请求的预检计数（只数、不发；契约先行，实现随实现批合入） |
-| POST `/memory/chat` | ST 用户＋严格同源＋已授权 | 记忆后台模型请求转发（契约先行，实现随实现批合入） |
+| POST `/memory/count` | ST 用户＋严格同源＋已授权 | 记忆后台请求的预检计数（只数、不发；接受完整请求视图含 `tools` / `response_format`；契约先行，实现随实现批合入） |
+| POST `/memory/chat` | ST 用户＋严格同源＋已授权 | 记忆后台模型请求转发（`task`: `state` / `summary` / `profile`；契约先行，实现随实现批合入） |
 
 ## plugin-1. 状态与连接
 
@@ -289,16 +289,23 @@
 
 实现状态：契约先行，未实现（登记时实现尚未合入主线）；随实现批合入。
 
-请求：`{model:string, messages:array}`，恰好这两个字段。`model` 为非空字符串、≤512。`messages` 为 1–64 项的数组，每项恰好 `{role, content}`：`role` ∈ `system` / `user` / `assistant`，`content` 为非空字符串、≤131072；全部 `content` 合计 ≤262144 字符。体上限 1 MiB。
+请求：`{model, messages, tools?, tool_choice?, response_format?}` 的 JSON 对象，只接受这些字段。`model` 为非空字符串、≤512。`messages` 为 1–64 项的数组，每项只接受 `role`、`content`，`assistant` 可另带 `tool_calls`，`tool` 可另带 `tool_call_id`：
 
-用途：记忆模块的后台请求（当前为长期状态分析）发送前，先数「这次请求一共多少输入 token」。本路由不发送模型请求。
+- `role` ∈ `system` / `user` / `assistant` / `tool`。
+- `content` 为字符串、≤1,000,000 字符；`system` / `user` / `tool` 非空；`assistant` 带非空 `tool_calls` 时可省略或为空串。
+- `assistant` 的 `tool_calls` 为 1–16 项数组，每项恰好 `{id, type, function}`：`id` 为 1–128 字符的字符串，`type` 为 `"function"`，`function` 恰好 `{name, arguments}`，`name` 为 1–128 字符，`arguments` 为 ≤131,072 字符的字符串。`system` / `user` / `tool` 不得带 `tool_calls`。
+- `tool` 必须带 `tool_call_id`（1–128 字符的字符串）；其余角色不得带它。
+
+`tools` 可选：1–8 项数组，每项为 JSON 对象（OpenAI function tool 形状），序列化后每项 ≤32,768 字符。`tool_choice` 可选：`auto` / `none` / `required` 之一，或 `{type:"function", function:{name}}`（`name` 1–128 字符）；只能与 `tools` 一起出现。`response_format` 可选：JSON 对象，序列化后 ≤65,536 字符（本仓库目前只发 `{type:"json_schema", json_schema:{name:"summary_events", schema:SUMMARY_EVENT_SCHEMA}}`）。全部 `content` 字符数合计 ≤2,000,000；请求体上限 4 MiB。
+
+用途：记忆模块的后台请求（摘要、召回搜索、状态分析、画像学习）发送前，先数「这次请求一共多少输入 token」；也是 memory-1 `countRequestTokens` 的网关来源通道。本路由不发送模型请求。
 
 成功 200，两种结果：
 
 - 数到了：`{status:"ok", model, total, accuracy, scope, countedBy, tokenizer:{id, family, encoding, version}, bound?, converted?}`。`total` 为非负整数（上限 2147483647）；`accuracy` ∈ `exact` / `approx` / `rough`（上游给了不认识的值按 `rough`；`rough` 是插件的保守落点，不是网关取值）；`scope` ∈ `request` / `text`（不认识按 `text`）；`countedBy` 为 ≤64 的字符串；`tokenizer` 四个字段各为 ≤128 的字符串，缺省为空串；`bound` 只会是 `"upper"`，`converted` 为布尔，都只在上游给出且合法时出现。这些是插件自己的投影：取自网关预检计数的返回并做白名单校验；字段的业务含义与合法取值以 Gateway 契约为准（`POST /v1/chat/completions/count`，v2.05 新增、v2.06 与 v2.07 修订）。上游还可能返回 `accuracy_basis`，插件不投影。
-- 没数到：`{status:"unavailable", model, reason}`。`reason` 是插件的固定码，按上游状态码归类，不读上游错误体：`count_unsupported`（400 / 404 / 413 / 422：该模型没有登记计数来源、请求形状不支持计数、模型不存在或没有可用通道）、`count_forbidden`（403）、`count_rate_limited`（429）、`count_timeout`（上游回 504，即网关的计数来源超时；插件自己不设超时）、`count_failed`（网络错误、运行时或网络层的超时或连接失败、上游 5xx 或其他未归类的状态；不重试）、`count_invalid_response`（上游 200 但不是 `chat.completions.count`、缺 `input_tokens`、字段不合法或响应超限）。客户端把任一 `unavailable` 当作「拿不到数」，不派发对应的后台请求。
+- 没数到：`{status:"unavailable", model, reason}`。`reason` 是插件的固定码，按上游状态码归类，不读上游错误体：`count_unsupported`（400 / 404 / 413 / 422：该模型没有登记计数来源、请求形状不支持计数、模型不存在或没有可用通道）、`count_forbidden`（403；包括携带 `tools` 但权益未开放工具调用）、`count_rate_limited`（429）、`count_timeout`（上游回 504，即网关的计数来源超时；插件自己不设超时）、`count_failed`（网络错误、运行时或网络层的超时或连接失败、上游 5xx 或其他未归类的状态；不重试）、`count_invalid_response`（上游 200 但不是 `chat.completions.count`、缺 `input_tokens`、字段不合法或响应超限）。客户端把任一 `unavailable` 当作「拿不到数」，不派发对应的后台请求；在搜索中 `count_forbidden` 表示工具或检索用途未放行，按 `empty` 收口。
 
-上游：数据面 `https://api.apercus.ai` 上的 `POST /v1/chat/completions/count`，编译期常量。鉴权与 `/plan` 相同，用绑定里的 key；请求体 `{model, messages}` 原样转发（服务端给对话请求加的 `temperature` / `max_tokens` 不影响输入 token 数，所以数的输入和发的输入一致）。与 `/plan` 一样，插件（界面与服务端两侧）不设超时，也不自动重试，一次调用只发一次（数据面 401 后刷新一次 key 再重发一次除外）。网关对该端点自身的限流以 Gateway 契约为准（登记时为每用户每分钟 30 次，`token_count.rpm` 可调，与本路由 plugin-4 的上限相同）；网关版本早于该端点时，未知路由也按 404 回答，会落进 `count_unsupported`。数据面 401 的刷新流程与 `/plan` 相同（含刷新时的全部写副作用与 409 分支）；刷新无法进行、刷新失败或重发仍 401 → 502 `binding_invalidated`。重发不再刷新、不再重发。刷新路径上内部 epoch 已变 → 409，不写信封。
+上游：数据面 `https://api.apercus.ai` 上的 `POST /v1/chat/completions/count`，编译期常量。鉴权与 `/plan` 相同，用绑定里的 key；请求体按校验后重建的 `{model, messages}`，带 `tools` / `tool_choice` / `response_format` 时一并转发（没有的字段不补）；这些字段共同构成网关计数的最终请求视图（`temperature` / `max_tokens` 不影响输入 token 数，所以数的输入和发的输入一致）。与 `/plan` 一样，插件（界面与服务端两侧）不设超时，也不自动重试，一次调用只发一次（数据面 401 后刷新一次 key 再重发一次除外）。网关对该端点自身的限流以 Gateway 契约为准（登记时为每用户每分钟 30 次，`token_count.rpm` 可调，与本路由 plugin-4 的上限相同）；网关版本早于该端点时，未知路由也按 404 回答，会落进 `count_unsupported`。数据面 401 的刷新流程与 `/plan` 相同（含刷新时的全部写副作用与 409 分支）；刷新无法进行、刷新失败或重发仍 401 → 502 `binding_invalidated`。重发不再刷新、不再重发。刷新路径上内部 epoch 已变 → 409，不写信封。
 
 请求体、上游响应体、key 一律不落盘、不回显、不落日志。
 
@@ -308,9 +315,11 @@
 
 实现状态：契约先行，未实现（登记时实现尚未合入主线）；随实现批合入。
 
-请求：与 `/memory/count` 相同的 `{model, messages}`，校验规则与体上限相同。
+请求：`{model, messages, task?, response_format?}` 的 JSON 对象，只接受这些字段。`model` 为非空字符串、≤512。`messages` 为 1–64 项的数组，每项恰好 `{role, content}`：`role` ∈ `system` / `user` / `assistant`，`content` 为非空字符串、≤1,000,000 字符，全部 `content` 合计 ≤2,000,000 字符。`task` ∈ `state` / `summary` / `profile`，省略时按 `state`；`response_format` 只允许在 `task:"summary"` 时出现，为 JSON 对象、序列化后 ≤65,536 字符。体上限 4 MiB。
 
-用途：记忆模块的后台模型请求（当前为长期状态分析）。服务端向上游发 `{model, messages, temperature:0.2, max_tokens:2048}`；`temperature` 与 `max_tokens` 是服务端固定值，请求方不能改。`max_tokens` 等于记忆模块的输出预留（2048），预算判断 `输入 token 数 + 2048 ≤ 请求预算` 据此成立。
+用途：记忆模块的后台模型请求。`state` 为长期状态分析，`summary` 为摘要（含按压缩区间重摘），`profile` 为画像「应用并学习」。记忆模块实际只发送 `system` 与 `user` 两条消息。
+
+服务端向上游发 `{model, messages, temperature:0.2, max_tokens, ...(response_format ? {response_format} : {})}`：`temperature` 与服务端 `max_tokens` 固定，请求方不能改；`task` 为 `state` / `summary` 时 `max_tokens` 为 2048（等于记忆模块的默认输出预留），`profile` 时为 16384（画像输出预留，覆盖 ≤12000 字的新画像文本）。预算判断 `输入 token 数 + 对应输出预留 ≤ 请求预算` 据此成立。
 
 成功 200：`{text}`，只取第一候选的消息正文。
 
@@ -336,20 +345,20 @@
 
 ## memory-0. 说明
 
-memory-1 到 memory-4 摘自 #4 引入的三篇设计稿（`docs/memory-retrieval.md`、`docs/long-term-state.md`、`docs/memory-assistant.md`）。均为设计稿、未实现，不得暴露为 HTTP 路由；这里列接口摘要与边界，完整 schema、权限与确认要求以设计稿为准。
+memory-1 到 memory-4 摘自 #4 引入的三篇设计稿（`docs/memory-retrieval.md`、`docs/long-term-state.md`、`docs/memory-assistant.md`）。均未实现，不得暴露为 HTTP 路由；这里列接口摘要与边界，完整 schema、权限与确认要求以设计稿为准。memory-1 已定稿（四个估算函数）；V1/V3/V5 字段清单以当前设计稿为准，但不得据此暴露 HTTP 路由。
 
-设计稿里仍标为「待拍板」的小节尚未定稿；V1/V3/V5 已收口的字段清单以当前设计稿为准，但不得据此暴露 HTTP 路由。
-
-## memory-1. Token 估算接口（设计稿，未实现；待拍板）
+## memory-1. Token 估算接口（契约先行，未实现；随实现批合入）
 
 | 接口 | 输入 | 输出 |
 |---|---|---|
-| `countMessageTokens` | `messages, {model, source}` | `{counts: Map<messageid, number>, total, accuracy, tokenizer}` |
-| `estimateVisibleStoryTokens` | `messages, {model, source}` | `{total, accuracy}` |
+| `countMessageTokens` | `messages, {model, source}` | `{status:'ok', model, counts:Map<messageid,number>, total, accuracy, tokenizer, countedBy, scope:'message_text', bound?}` 或 `{status:'unavailable', model, reason}` |
+| `countRequestTokens` | `request, {model, source}` | `{status:'ok', model, total, accuracy, tokenizer, countedBy, scope:'request', bound?}` 或 `{status:'unavailable', model, reason}` |
+| `estimateVisibleStoryTokens` | `messages, {model, source}` | `{status:'ok', model, total, accuracy, tokenizer, countedBy, scope:'visible_story', bound?}` 或 `{status:'unavailable', model, reason}` |
+| `estimateNextRequestTokens` | `{fixedTokens, messages, draft, recallReserve, model, source}`（可选 `fixedTokensAccuracy`） | `{status:'ok', model, total, breakdown:{fixedTokens,historyTokens,recallReserve,draftTokens}, accuracy:'approx' / 'rough', componentAccuracy, countedBy, scope:'next_request_estimate'}` 或 `{status:'unavailable', model, reason}` |
 
-`messages` 至少含 `messageid`、`text`、`is_system`、`extra[symbols]`；记忆模块不自行实现第二套分词。
+四个函数是记忆模块唯一计数接口（阈值判断、选批、注入截断、后台请求准入与面板预览都只经它们），不另写第二套分词或估算；完整返回值与语义见 `memory-retrieval.md` §5.6。`messages` 至少含 `messageid`、`text`、`is_system`、`extra[Symbol.for('ignore')]`。`source` 为 `auto` / `gateway` / `bytes`：`gateway` 经 `POST /memory/count`（plugin-3.4）取得；`bytes` 按文本 UTF-8 字节数 ÷ 3.35 向上取整，`tokenizer` 固定为 `{id:'bytes-3.35', family:'bytes', encoding:'utf-8', version:'1'}`，`countedBy:'bytes'`，只标 `rough`；`auto` 先试 `gateway`，不可用或范围不满足时退回 `bytes` 的 `rough` 结果。`request` 是最终请求视图 `{model, messages, tools?, tool_choice?, response_format?}`，经 `/memory/count` 计数。当前 Gateway 预检计数只提供 `scope:'request'`，所以 `message_text` / `visible_story` 的 `gateway` 来源返回 `{status:'unavailable', model, reason:'scope_unavailable'}`，`auto` 退回 `bytes`。`status:'unavailable'` 是正常失败结果，不抛异常、不返回 0；调用方不得继续做预算准入。
 
-实现状态（2026-12-26）：表中两个函数仍是设计稿。状态分析需要的「完整请求计数」（`exact` 或 `approx`）改经 `POST /memory/count`（plugin-3.4）取得，不经过这两个函数；数到的请求随后经 `POST /memory/chat`（plugin-3.5）发送。两条路由契约先行，实现随实现批合入。
+实现状态（2026-12-26）：契约先行，未实现；四个函数随实现批实现（`ui/token/estimator.mjs`）。`/memory/count`（plugin-3.4）与 `/memory/chat`（plugin-3.5）同批合入；状态分析、摘要、搜索、画像与面板都经这四个函数计数。
 
 ## memory-2. 记忆检索工具（设计稿，未实现；V1/V5 字段已收口）
 
@@ -362,6 +371,8 @@ memory-1 到 memory-4 摘自 #4 引入的三篇设计稿（`docs/memory-retrieva
 搜索模式的启用门槛：必须先取得插件设置的 `requestTokenBudget`，并取得 `memory-retrieval.md` §5.5 要求的精确请求计数。该上限是用户可调的插件请求预算，不是模型真实窗口，也不要求 Gateway 新增模型窗口字段。`requestTokenBudget` 或精确计数来源不可用时保持不可用，不派单、不用固定常数或 `contextTokenBudget` 替代；召回按 `empty + consumed:true` 收口，助手稳定显示不可用。其余门槛（Gateway 按用途放行检索/工具权益、仅走 chat completions、目标面须支持 `tool_choice:'required'`）见 `memory-retrieval.md` §4.2。
 
 `Entry` 是一条事件摘要：`id`、`batchId`、`sources[{messageid,hash,role,hiddenByMemory}]`、`rev`、`s`、`entities[{name,type,aliases?}]`（`type` 为 `character|object|other`）、`status:ok|stale|orphan`。实体与摘要内联存储，不单独维护实体表；`read_summaries` 只返回 `{id,s,entities}`，完整 Entry 由 `memory_get` 返回。最终搜索输出为 `{"ids":["1-1","1-2"]}`，数量不设上限，只能包含本次工具结果中出现过的摘要 id。注入时按模型顺序取前 3 个事件注入原文，其余事件只注入摘要 `s`；实际注入量受召回预算约束（`memory-retrieval.md` §4.5）。
+
+搜索请求经 ST Chat Completions 生成端点发送（请求与响应形状见 `memory-retrieval.md` §4.2）；每轮发送前用 `countRequestTokens` 对最终请求（含 `tools` 与已回传的工具调用结果）计数，经 `POST /memory/count` 取得，`scope:'request'` 且 `accuracy:'exact'` 才发送。插件不设搜索超时，不自动重试；请求失败、计数不可用或循环超限按 `empty + consumed:true` 收口。`tools` 只含 `read_summaries`（入参 `READ_SUMMARIES_INPUT_SCHEMA`），非法入参回传 `{"error":"invalid_arguments"}`；最多 3 轮、累计最多 5 次工具调用。
 
 ## memory-3. 记忆助手工具（设计稿，未实现；工具与写协议已收口）
 
@@ -392,9 +403,11 @@ memory-1 到 memory-4 摘自 #4 引入的三篇设计稿（`docs/memory-retrieva
 | `StateConfig` | `rev/enabled/maxCommit/analysisInterval` |
 | `extension_settings.apercus_state_profile` | `schema` + `summaryProfile` / `analysisProfile`（各 `text/locked/updatedAt`）；前者只注入摘要生成，后者只注入状态分析 |
 
+画像学习：摘要画像 / 分析画像编辑器的「应用并学习」只处理该份画像（旧 `text`、用户手动保存的新 `text` 与字段级 diff），经 `POST /memory/chat`（plugin-3.5，`task:'profile'`）发送；输出为去除首尾空白的纯文本、≤12000 字。发送前 `requestTokenBudget` 有效，且 `countRequestTokens` 给出 `scope:'request'`、`exact`（或来源明确给出保守上界的 `approx`）的完整请求计数，加输出预留 16384 ≤ `requestTokenBudget`；否则不发送，保留手动保存的版本并提示。学习结果展示 diff，用户确认后写入并只复核这一份的 `updatedAt`；失败保留手动版本、不自动重试。完整规则见 `long-term-state.md` §6.2。
+
 写协议：接受旧快照的助手写入带 `expected_rev` 或 `expected_updatedAt`；`state_analyze` 基于当前状态执行，不带快照。`memory_resummarize` 不带快照，执行前重新核对压缩区间全部来源的坐标与 hash。确认走对话里的 IDE 逻辑：用户明确同意后助手才调用写工具，插件不另设确认面板，也不设 `dry_run` / `snapshot_token`。完整 schema 见 `long-term-state.md`。
 
-实现状态（2026-12-26）：未实现，随实现批合入。合入后上表里有三处由记忆面板在界面层直接读写（经 SillyTavern 的 `saveMetadata`，不经 HTTP 路由）：`apercus_memory.characters`（人物名册）、`apercus_memory.config`（摘要配置：聊天没有配置时表单预填文档默认值与 `memory-retrieval.md` §3 的默认摘要提示词，首次保存 `rev` 为 1）、`apercus_state.config`（分析设置）。后两处的写入带它所依据的 `rev`，对不上就不写，并重新载入现存设置。状态分析的写回（`blocks`、`progress`、`history`）同样随实现批合入。助手工具、画像存取、摘要请求与 Entry 写回仍未实现。
+实现状态（2026-12-26）：未实现，随实现批合入。合入后上表里有三处由记忆面板在界面层直接读写（经 SillyTavern 的 `saveMetadata`，不经 HTTP 路由）：`apercus_memory.characters`（人物名册）、`apercus_memory.config`（摘要配置：聊天没有配置时表单预填文档默认值与 `memory-retrieval.md` §3 的默认摘要提示词，首次保存 `rev` 为 1）、`apercus_state.config`（分析设置）。后两处的写入带它所依据的 `rev`，对不上就不写，并重新载入现存设置。状态分析的写回（`blocks`、`progress`、`history`）同样随实现批合入。画像存取与学习、摘要请求与 Entry 写回、召回搜索执行随实现批接入；助手工具依赖网关 Agent/MCP 契约，未落地前保持不可用。
 
 ## plugin-5. 变更纪律
 
