@@ -206,7 +206,7 @@ for (const [route, spec] of Object.entries(ROUTES)) {
         assert.equal(unbound.gateway.meKey.length, 0);
     });
 
-    test(`memory ${route}: strict body whitelist rejects anything but {model, messages[{role, content}]}`, async () => {
+    test(`memory ${route}: strict body whitelist rejects unknown fields and malformed messages`, async () => {
         const bad = [
             {},
             { model: MODEL },
@@ -223,9 +223,10 @@ for (const [route, spec] of Object.entries(ROUTES)) {
             { model: MODEL, messages: [{ role: 'tool', content: 'hi' }] },
             { model: MODEL, messages: [{ role: 'user', content: '' }] },
             { model: MODEL, messages: [{ role: 'user', content: 42 }] },
-            { model: MODEL, messages: [{ role: 'user', content: 'x'.repeat(131073) }] },
+            { model: MODEL, messages: [{ role: 'assistant', content: '' }] },
+            { model: MODEL, messages: [{ role: 'assistant' }] },
+            { model: MODEL, messages: [{ role: 'bogus', content: 'x' }] },
             { model: MODEL, messages: Array.from({ length: 65 }, () => ({ role: 'user', content: 'x' })) },
-            { model: MODEL, messages: Array.from({ length: 3 }, () => ({ role: 'user', content: 'x'.repeat(100000) })) },
             'not json',
             null,
         ];
@@ -240,7 +241,7 @@ for (const [route, spec] of Object.entries(ROUTES)) {
         }
     });
 
-    test(`memory ${route}: exact bounds pass and the body limit gates before the upstream call`, async () => {
+    test(`memory ${route}: exact bounds pass and the 4 MiB body limit gates before the upstream call`, async () => {
         const exact = { model: 'm'.repeat(512), messages: Array.from({ length: 64 }, () => ({ role: 'user', content: 'x'.repeat(4096) })) };
         const built = buildCore();
         const result = await invoke(built.core, { body: exact });
@@ -250,19 +251,38 @@ for (const [route, spec] of Object.entries(ROUTES)) {
         assert.equal(sent.url, spec.url);
         assert.deepEqual(JSON.parse(sent.options.body).messages.length, 64);
 
-        // 合计上限正好用满的 CJK 请求体（约 768 KiB）也要能到达上游。
-        const cjk = { model: MODEL, messages: [
-            { role: 'system', content: '汉'.repeat(131072) },
-            { role: 'user', content: '汉'.repeat(131072) },
+        // 单条 1,000,000 字符与合计 2,000,000 字符（ASCII，约 2 MiB 体）都要能到达上游。
+        const single = { model: MODEL, messages: [{ role: 'user', content: 'x'.repeat(1000000) }] };
+        const one = buildCore();
+        const singleResult = await invoke(one.core, { body: single });
+        assert.equal(singleResult.statusCode, 200, singleResult.body.slice(0, 120));
+        assert.equal(one.fetchImpl.calls.length, 1);
+
+        const total = { model: MODEL, messages: [
+            { role: 'user', content: 'x'.repeat(1000000) },
+            { role: 'assistant', content: 'y'.repeat(1000000) },
         ] };
+        const both = buildCore();
+        const totalResult = await invoke(both.core, { body: total });
+        assert.equal(totalResult.statusCode, 200, totalResult.body.slice(0, 120));
+        assert.equal(both.fetchImpl.calls.length, 1);
+
+        // 1,000,000 CJK 字符约 3 MiB，仍在 4 MiB 体上限内。
+        const cjk = { model: MODEL, messages: [{ role: 'user', content: '汉'.repeat(1000000) }] };
         const wide = buildCore();
         const passed = await invoke(wide.core, { body: cjk });
         assert.equal(passed.statusCode, 200, passed.body.slice(0, 120));
         assert.equal(wide.fetchImpl.calls.length, 1);
 
+        const allowedLength = buildCore();
+        const allowed = await invoke(allowedLength.core, {
+            headers: { 'content-length': String(4 * 1024 * 1024) },
+        });
+        assert.equal(allowed.statusCode, 200, allowed.body.slice(0, 120));
+
         const oversized = buildCore();
         const rejected = await invoke(oversized.core, {
-            headers: { 'content-length': String(1024 * 1024 + 1) },
+            headers: { 'content-length': String(4 * 1024 * 1024 + 1) },
         });
         assert.equal(rejected.statusCode, 422);
         assert.equal(oversized.fetchImpl.calls.length, 0);
@@ -345,6 +365,195 @@ for (const [route, spec] of Object.entries(ROUTES)) {
         assertNoStore(result);
     });
 }
+
+test('count: forwards tools, tool_choice and response_format and rebuilds tool messages', async () => {
+    const toolCall = (id, args) => ({
+        id,
+        type: 'function',
+        function: { name: 'read_summaries', arguments: args },
+    });
+    const tools = [{
+        type: 'function',
+        function: {
+            name: 'read_summaries',
+            description: '检索摘要',
+            parameters: { type: 'object', properties: { q: { type: 'array' } } },
+        },
+    }];
+    const responseFormat = {
+        type: 'json_schema',
+        json_schema: { name: 'summary_events', schema: { type: 'array', items: { type: 'object' } } },
+    };
+    const body = {
+        model: MODEL,
+        messages: [
+            { role: 'system', content: '系统提示' },
+            { role: 'user', content: '查一下旧钥匙' },
+            { role: 'assistant', content: '', tool_calls: [toolCall('call_1', '{"q":["钥匙"]}')] },
+            { role: 'assistant', tool_calls: [toolCall('call_2', '{}')] },
+            { role: 'tool', tool_call_id: 'call_1', content: '{"items":[]}' },
+        ],
+        tools,
+        tool_choice: 'required',
+        response_format: responseFormat,
+    };
+    const fetchImpl = makeFetch({ status: 200, body: streamOf(JSON.stringify(GATEWAY_COUNT)) });
+    const built = buildCore({ fetchImpl });
+    const result = await call(built.core.handlers.memoryCount, memoryReq('count', { body }));
+    assert.equal(result.statusCode, 200, result.body);
+    assert.equal(fetchImpl.calls.length, 1);
+    assert.equal(fetchImpl.calls[0].url, COUNT_URL);
+    assert.deepEqual(JSON.parse(fetchImpl.calls[0].options.body), {
+        model: MODEL,
+        messages: [
+            { role: 'system', content: '系统提示' },
+            { role: 'user', content: '查一下旧钥匙' },
+            { role: 'assistant', content: '', tool_calls: [toolCall('call_1', '{"q":["钥匙"]}')] },
+            { role: 'assistant', tool_calls: [toolCall('call_2', '{}')] },
+            { role: 'tool', content: '{"items":[]}', tool_call_id: 'call_1' },
+        ],
+        tools,
+        tool_choice: 'required',
+        response_format: responseFormat,
+    });
+
+    // tool_choice 也接受 function 对象形式；没有 tools 时不能出现。
+    const objectChoice = {
+        model: MODEL,
+        messages: [{ role: 'user', content: 'hi' }],
+        tools,
+        tool_choice: { type: 'function', function: { name: 'read_summaries' } },
+    };
+    const second = buildCore({ fetchImpl: makeFetch({ status: 200, body: streamOf(JSON.stringify(GATEWAY_COUNT)) }) });
+    const accepted = await call(second.core.handlers.memoryCount, memoryReq('count', { body: objectChoice }));
+    assert.equal(accepted.statusCode, 200, accepted.body);
+    assert.deepEqual(
+        JSON.parse(second.fetchImpl.calls[0].options.body).tool_choice,
+        { type: 'function', function: { name: 'read_summaries' } },
+    );
+});
+
+test('count: rejects malformed messages, tool calls, tools, tool_choice and response_format', async () => {
+    const call0 = { id: 'c1', type: 'function', function: { name: 'f', arguments: '{}' } };
+    const validTool = { type: 'function', function: { name: 'f', parameters: { type: 'object' } } };
+    const bad = [
+        { model: MODEL, messages: CONTENT, tools: [] },
+        { model: MODEL, messages: CONTENT, tools: 'x' },
+        { model: MODEL, messages: CONTENT, tools: [null] },
+        { model: MODEL, messages: CONTENT, tools: ['x'] },
+        { model: MODEL, messages: CONTENT, tools: Array.from({ length: 9 }, () => validTool) },
+        { model: MODEL, messages: CONTENT, tools: [{ type: 'function', function: { name: 'f', description: 'x'.repeat(32768) } }] },
+        { model: MODEL, messages: CONTENT, tool_choice: 'auto' },
+        { model: MODEL, messages: CONTENT, tool_choice: 'any' },
+        { model: MODEL, messages: CONTENT, tools: [validTool], tool_choice: null },
+        { model: MODEL, messages: CONTENT, tools: [validTool], tool_choice: 7 },
+        { model: MODEL, messages: CONTENT, tools: [validTool], tool_choice: { type: 'function', function: { name: '' } } },
+        { model: MODEL, messages: CONTENT, tools: [validTool], tool_choice: { type: 'function', function: { name: 'n'.repeat(129) } } },
+        { model: MODEL, messages: CONTENT, tools: [validTool], tool_choice: { type: 'function', function: { name: 'f', extra: 1 } } },
+        { model: MODEL, messages: CONTENT, tools: [validTool], tool_choice: { type: 'other', function: { name: 'f' } } },
+        { model: MODEL, messages: CONTENT, tools: [validTool], tool_choice: { type: 'function', function: { name: 'f' }, extra: 1 } },
+        { model: MODEL, messages: CONTENT, response_format: [] },
+        { model: MODEL, messages: CONTENT, response_format: 'json' },
+        { model: MODEL, messages: CONTENT, response_format: { type: 'json_schema', schema: { x: 'x'.repeat(65536) } } },
+        { model: MODEL, messages: [{ role: 'system', content: '' }] },
+        { model: MODEL, messages: [{ role: 'system' }] },
+        { model: MODEL, messages: [{ role: 'tool', content: 'r' }] },
+        { model: MODEL, messages: [{ role: 'tool', tool_call_id: 'c1' }] },
+        { model: MODEL, messages: [{ role: 'tool', tool_call_id: '', content: 'r' }] },
+        { model: MODEL, messages: [{ role: 'tool', tool_call_id: 'c'.repeat(129), content: 'r' }] },
+        { model: MODEL, messages: [{ role: 'tool', tool_call_id: 7, content: 'r' }] },
+        { model: MODEL, messages: [{ role: 'tool', tool_call_id: 'c1', content: '', }] },
+        { model: MODEL, messages: [{ role: 'user', content: 'x', tool_call_id: 'c1' }] },
+        { model: MODEL, messages: [{ role: 'assistant', content: 'x', tool_call_id: 'c1' }] },
+        { model: MODEL, messages: [{ role: 'assistant', content: 'x', tool_calls: [] }] },
+        { model: MODEL, messages: [{ role: 'assistant', content: 'x', tool_calls: 'x' }] },
+        { model: MODEL, messages: [{ role: 'assistant', content: 'x', tool_calls: Array.from({ length: 17 }, (_, i) => ({ ...call0, id: `c${i}` })) }] },
+        { model: MODEL, messages: [{ role: 'assistant', content: 'x', tool_calls: [{ ...call0, extra: 1 }] }] },
+        { model: MODEL, messages: [{ role: 'assistant', content: 'x', tool_calls: [{ ...call0, type: 'other' }] }] },
+        { model: MODEL, messages: [{ role: 'assistant', content: 'x', tool_calls: [{ ...call0, id: '' }] }] },
+        { model: MODEL, messages: [{ role: 'assistant', content: 'x', tool_calls: [{ ...call0, id: 'c'.repeat(129) }] }] },
+        { model: MODEL, messages: [{ role: 'assistant', content: 'x', tool_calls: [{ ...call0, function: { name: '', arguments: '{}' } }] }] },
+        { model: MODEL, messages: [{ role: 'assistant', content: 'x', tool_calls: [{ ...call0, function: { name: 'f', arguments: 5 } }] }] },
+        { model: MODEL, messages: [{ role: 'assistant', content: 'x', tool_calls: [{ ...call0, function: { name: 'f', arguments: 'x'.repeat(131073) } }] }] },
+        { model: MODEL, messages: [{ role: 'assistant', content: 'x', tool_calls: [{ ...call0, function: { name: 'f', arguments: '{}', extra: 1 } }] }] },
+        { model: MODEL, messages: [{ role: 'assistant', content: 'x', tool_calls: [{ ...call0, function: { name: 'f' } }] }] },
+        { model: MODEL, messages: [{ role: 'assistant', content: 'x', tool_calls: [{ ...call0, function: null }] }] },
+        { model: MODEL, messages: [{ role: 'assistant', content: 'x', tool_calls: [{ ...call0, function: [] }] }] },
+        { model: MODEL, messages: [{ role: 'user', content: 'x', tool_calls: [call0] }] },
+        { model: MODEL, messages: [{ role: 'system', content: 'x', tool_calls: [call0] }] },
+        { model: MODEL, messages: [{ role: 'tool', content: 'r', tool_call_id: 'c1', tool_calls: [call0] }] },
+        { model: MODEL, messages: [{ role: 'assistant', content: 'x'.repeat(1000001), tool_calls: [call0] }] },
+        { model: MODEL, messages: [{ role: 'user', content: 'x'.repeat(1000001) }] },
+        { model: MODEL, messages: Array.from({ length: 3 }, () => ({ role: 'user', content: 'x'.repeat(700000) })) },
+        { model: MODEL, messages: [{ role: 'user', content: '汉'.repeat(1000000) }, { role: 'user', content: '汉'.repeat(1000000) }] },
+    ];
+    for (const body of bad) {
+        const built = buildCore();
+        const result = await call(built.core.handlers.memoryCount, memoryReq('count', { body }));
+        assert.equal(result.statusCode, 422, JSON.stringify(body).slice(0, 100));
+        assert.equal(result.json().error.code, 'invalid_request');
+        assert.equal(built.fetchImpl.calls.length, 0);
+    }
+});
+
+test('chat: task selects max_tokens and summary forwards response_format', async () => {
+    const responseFormat = {
+        type: 'json_schema',
+        json_schema: { name: 'summary_events', schema: { type: 'array', items: { type: 'object' } } },
+    };
+    const cases = [
+        { body: { model: MODEL, messages: CONTENT, task: 'state' }, expected: { model: MODEL, messages: CONTENT, temperature: 0.2, max_tokens: 2048 } },
+        { body: { model: MODEL, messages: CONTENT, task: 'summary' }, expected: { model: MODEL, messages: CONTENT, temperature: 0.2, max_tokens: 2048 } },
+        { body: { model: MODEL, messages: CONTENT, task: 'summary', response_format: responseFormat }, expected: { model: MODEL, messages: CONTENT, temperature: 0.2, max_tokens: 2048, response_format: responseFormat } },
+        { body: { model: MODEL, messages: CONTENT, task: 'profile' }, expected: { model: MODEL, messages: CONTENT, temperature: 0.2, max_tokens: 16384 } },
+    ];
+    for (const item of cases) {
+        const fetchImpl = makeFetch({ status: 200, body: streamOf(completionBody('ok')) });
+        const built = buildCore({ fetchImpl });
+        const result = await call(built.core.handlers.memoryChat, memoryReq('chat', { body: item.body }));
+        assert.equal(result.statusCode, 200, result.body);
+        assert.deepEqual(result.json(), { text: 'ok' });
+        assert.equal(fetchImpl.calls.length, 1);
+        assert.equal(fetchImpl.calls[0].url, CHAT_URL);
+        assert.deepEqual(JSON.parse(fetchImpl.calls[0].options.body), item.expected);
+    }
+});
+
+test('chat: rejects invalid task, response_format and message shapes', async () => {
+    const bad = [
+        { model: MODEL, messages: CONTENT, temperature: 0.2 },
+        { model: MODEL, messages: CONTENT, task: 'analysis' },
+        { model: MODEL, messages: CONTENT, task: '' },
+        { model: MODEL, messages: CONTENT, task: null },
+        { model: MODEL, messages: CONTENT, task: 5 },
+        { model: MODEL, messages: CONTENT, response_format: { type: 'json_object' } },
+        { model: MODEL, messages: CONTENT, task: 'state', response_format: { type: 'json_object' } },
+        { model: MODEL, messages: CONTENT, task: 'profile', response_format: { type: 'json_object' } },
+        { model: MODEL, messages: CONTENT, task: 'summary', response_format: null },
+        { model: MODEL, messages: CONTENT, task: 'summary', response_format: [] },
+        { model: MODEL, messages: CONTENT, task: 'summary', response_format: 'json' },
+        { model: MODEL, messages: CONTENT, task: 'summary', response_format: { type: 'json_schema', schema: { x: 'x'.repeat(65536) } } },
+        { model: MODEL, messages: [{ role: 'tool', content: 'r' }] },
+        { model: MODEL, messages: [{ role: 'user', content: 'x', name: 'narrator' }] },
+        { model: MODEL, messages: [{ role: 'user', content: '' }] },
+        { model: MODEL, messages: [{ role: 'system' }] },
+        { model: MODEL, messages: [{ role: 'assistant', content: '' }] },
+        { model: MODEL, messages: [{ role: 'assistant', content: 5 }] },
+        { model: MODEL, messages: [{ role: 'user', content: 'x'.repeat(1000001) }] },
+        { model: MODEL, messages: Array.from({ length: 65 }, () => ({ role: 'user', content: 'x' })) },
+        { model: MODEL, messages: Array.from({ length: 3 }, () => ({ role: 'user', content: 'x'.repeat(700000) })) },
+        { model: MODEL, messages: [{ role: 'user', content: '汉'.repeat(1000000) }, { role: 'user', content: '汉'.repeat(1000000) }] },
+        { model: '', messages: CONTENT },
+        { model: 'm'.repeat(513), messages: CONTENT },
+    ];
+    for (const body of bad) {
+        const built = buildCore();
+        const result = await call(built.core.handlers.memoryChat, memoryReq('chat', { body }));
+        assert.equal(result.statusCode, 422, JSON.stringify(body).slice(0, 100));
+        assert.equal(result.json().error.code, 'invalid_request');
+        assert.equal(built.fetchImpl.calls.length, 0);
+    }
+});
 
 test('count: success projects the gateway answer and forwards {model, messages} to the fixed count URL', async () => {
     const fetchImpl = makeFetch({ status: 200, body: streamOf(JSON.stringify(GATEWAY_COUNT)) });

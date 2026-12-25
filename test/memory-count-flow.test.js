@@ -198,6 +198,7 @@ test('count through the plugin route comes back as the plugin projection of the 
     const request = { messages: [{ role: 'user', content: '甲'.repeat(600) }] };
     assert.deepEqual(await world.hooks.countRequestTokens(request), {
         status: 'ok',
+        model: 'mock-chat-a',
         total: 300,
         accuracy: 'exact',
         scope: 'request',
@@ -220,15 +221,20 @@ test('a run counts, sends the very same request, and writes the state back windo
     assert.equal(world.counts(), 2);
     assert.equal(world.chats(), 2);
 
-    // 每一窗都是「先数、后发」，而且数的那份和发的那份一字不差。
+    // 每一窗都是「先数、后发」：计数的请求视图与发送的 model/messages 一致，
+    // 发送时只多带固定 task。
     assert.deepEqual(world.sent.map((call) => call.route), [
         '/memory/count', '/memory/chat', '/memory/count', '/memory/chat',
     ]);
-    assert.equal(world.sent[0].body, world.sent[1].body);
-    assert.equal(world.sent[2].body, world.sent[3].body);
+    const firstCount = JSON.parse(world.sent[0].body);
+    const firstChat = JSON.parse(world.sent[1].body);
+    assert.deepEqual(firstChat, { ...firstCount, task: 'state' });
+    const secondCount = JSON.parse(world.sent[2].body);
+    const secondChat = JSON.parse(world.sent[3].body);
+    assert.deepEqual(secondChat, { ...secondCount, task: 'state' });
     assert.notEqual(world.sent[0].body, world.sent[2].body);
     assert.ok(world.sent.every((call) => call.status === 200));
-    const secondWindow = JSON.parse(world.sent[3].body);
+    const secondWindow = secondChat;
     assert.equal(secondWindow.model, 'mock-chat-a');
     assert.ok(secondWindow.messages[1].content.includes('第 20 到第 39 楼'));
 
@@ -254,9 +260,19 @@ test('a run counts, sends the very same request, and writes the state back windo
     assert.equal(world.chats(), 2);
 });
 
-test('a model the gateway cannot count is reported unsupported, and nothing is sent or written', async () => {
+test('a model the gateway cannot count is reported unsupported for source gateway, while auto falls back to bytes rough', async () => {
     const world = await start('mock-uncountable');
-    const count = await world.hooks.countRequestTokens({ messages: [{ role: 'user', content: '甲' }] });
+    // auto 先走网关，网关答不支持后退回字节粗估。
+    const auto = await world.hooks.countRequestTokens({ messages: [{ role: 'user', content: '甲' }] });
+    assert.equal(auto.status, 'ok');
+    assert.equal(auto.accuracy, 'rough');
+    assert.equal(auto.countedBy, 'bytes');
+    assert.equal(auto.scope, 'request');
+
+    const count = await world.hooks.countRequestTokens(
+        { messages: [{ role: 'user', content: '甲' }] },
+        { source: 'gateway' },
+    );
     assert.deepEqual(count, { status: 'unavailable', reason: 'count_unsupported' });
     world.sent.length = 0;
 
@@ -276,6 +292,7 @@ test('an official estimate without an upper bound is used as it is: counted, sen
     const count = await world.hooks.countRequestTokens({ messages: [{ role: 'user', content: '甲' }] });
     assert.deepEqual(count, {
         status: 'ok',
+        model: 'mock-approx',
         total: 1,
         accuracy: 'approx',
         scope: 'request',
@@ -294,11 +311,50 @@ test('an official estimate without an upper bound is used as it is: counted, sen
     assert.deepEqual(world.sent.map((call) => call.route), [
         '/memory/count', '/memory/chat', '/memory/count', '/memory/chat',
     ]);
-    assert.equal(world.sent[0].body, world.sent[1].body);
-    assert.equal(world.sent[2].body, world.sent[3].body);
+    assert.deepEqual(JSON.parse(world.sent[1].body), { ...JSON.parse(world.sent[0].body), task: 'state' });
+    assert.deepEqual(JSON.parse(world.sent[3].body), { ...JSON.parse(world.sent[2].body), task: 'state' });
     assert.ok(world.sent.every((call) => call.status === 200));
     assert.equal(world.metadata.apercus_state.progress.messageid, 39);
     assert.equal(world.metadata.apercus_memory.characters.length, 1);
+});
+
+test('summary and profile tasks through the plugin route carry task and summary response_format', async () => {
+    const world = await start('mock-chat-a');
+    const responseFormat = {
+        type: 'json_schema',
+        json_schema: { name: 'summary_events', schema: { type: 'array', items: { type: 'object' } } },
+    };
+    const messages = [
+        { role: 'system', content: '摘要提示词' },
+        { role: 'user', content: '{"messages":[]}' },
+    ];
+    const summary = await world.hooks.requestChat({ messages }, { task: 'summary', responseFormat });
+    assert.equal(summary.ok, true);
+    const profile = await world.hooks.requestChat({ messages }, { task: 'profile' });
+    assert.equal(profile.ok, true);
+    assert.deepEqual(world.sent.map((call) => call.route), ['/memory/chat', '/memory/chat']);
+    assert.deepEqual(JSON.parse(world.sent[0].body), {
+        model: 'mock-chat-a',
+        messages,
+        task: 'summary',
+        response_format: responseFormat,
+    });
+    assert.deepEqual(JSON.parse(world.sent[1].body), {
+        model: 'mock-chat-a',
+        messages,
+        task: 'profile',
+    });
+    assert.ok(world.sent.every((call) => call.status === 200));
+});
+
+test('a request view carrying model works through the plugin route', async () => {
+    const world = await start('mock-chat-a');
+    const request = { model: 'mock-chat-a', messages: [{ role: 'user', content: '甲'.repeat(600) }] };
+    const count = await world.hooks.countRequestTokens(request);
+    assert.equal(count.status, 'ok');
+    assert.equal(count.model, 'mock-chat-a');
+    assert.equal(count.total, 300);
+    assert.deepEqual(JSON.parse(world.sent[0].body), { model: 'mock-chat-a', messages: request.messages });
 });
 
 test('without a request budget the counter is not even asked', async () => {

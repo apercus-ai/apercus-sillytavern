@@ -30,7 +30,6 @@ test('only missing or consumed recalls allow a new dispatch', () => {
     assert.equal(R.canDispatch({ status: 'searching', consumed: false }), false);
     assert.equal(R.canDispatch({ status: 'ready', consumed: false }), false);
     assert.equal(R.canDispatch({ status: 'empty', consumed: false }), false);
-    assert.equal(R.canDispatch({ status: 'timeout', consumed: false }), false);
     assert.equal(R.canDispatch({ status: 'ready', consumed: true }), true);
 });
 
@@ -71,14 +70,24 @@ test('stale requestId, epoch or terminal state discards the result', () => {
     assert.equal(R.settleSearchResult(ready, { requestId: 'req-1', epoch: 3, matches: [] }).applied, false);
 });
 
-test('timeout only applies to the matching searching recall', () => {
+test('a failed search settles empty and consumed, and late results are discarded', () => {
     const recall = R.createDispatch('req-1', 3);
-    const timedOut = R.settleSearchTimeout(recall, 'req-1', 3);
-    assert.equal(timedOut.applied, true);
-    assert.equal(timedOut.recall.status, 'timeout');
-    assert.equal(timedOut.recall.consumed, true);
-    assert.equal(R.settleSearchTimeout(recall, 'req-2', 3).applied, false);
-    assert.equal(R.settleSearchTimeout(recall, 'req-1', 4).applied, false);
+    // Request failure (including runtime/network timeouts) is reported as an
+    // empty result with no matches; there is no separate timeout status.
+    const failed = R.settleSearchResult(recall, { requestId: 'req-1', epoch: 3, matches: [] });
+    assert.equal(failed.applied, true);
+    assert.equal(failed.recall.status, 'empty');
+    assert.equal(failed.recall.consumed, true);
+    assert.deepEqual(failed.recall.matches, []);
+
+    const late = R.settleSearchResult(failed.recall, {
+        requestId: 'req-1',
+        epoch: 3,
+        matches: [match('1-1')],
+    });
+    assert.equal(late.applied, false);
+    assert.equal(late.recall.status, 'empty');
+    assert.equal(late.recall.consumed, true);
 });
 
 test('ready is consumed only by a real new user message with matching epoch', () => {

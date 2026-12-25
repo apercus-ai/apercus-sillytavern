@@ -223,13 +223,16 @@ function createRecallProvider(st, options = {}) {
             pending = null;
             return settleText(requestId, epoch, finalText);
         },
-        timeoutPending() {
+        // A failed search (network error, runtime timeout, non-success answer)
+        // is reported as an empty result with no matches; no separate timeout
+        // status exists.
+        failPending() {
             if (!pending) return { applied: false, recall };
             const { requestId, epoch } = pending;
             pending = null;
-            const timedOut = Recall.settleSearchTimeout(recall, requestId, epoch);
-            if (timedOut.applied) setRecallLocal(timedOut.recall);
-            return timedOut;
+            const failed = Recall.settleSearchResult(recall, { requestId, epoch, matches: [] });
+            if (failed.applied) setRecallLocal(failed.recall);
+            return failed;
         },
     };
 }
@@ -320,7 +323,7 @@ test('searching recall injects neutral hint across a round, then injects ready r
     assert.equal(p.log.builds, 1);
 });
 
-test('timeout discards late result, empty output consumes, chat reset drops in-flight search', async () => {
+test('request failure settles empty+consumed, discards late result, empty output consumes, chat reset drops in-flight search', async () => {
     const st = makeChatWithHiddenFloors();
     const p = createRecallProvider(st, { deferred: true });
     const prompts = capturePrompts(st);
@@ -333,9 +336,9 @@ test('timeout discards late result, empty output consumes, chat reset drops in-f
         replyText: '答一<!--apercus-recall-->',
         chunks: ['答一<!--apercus-recall-->'],
     });
-    const timedOut = p.timeoutPending();
-    assert.equal(timedOut.applied, true);
-    assert.equal(p.getRecall().status, 'timeout');
+    const failed = p.failPending();
+    assert.equal(failed.applied, true);
+    assert.equal(p.getRecall().status, 'empty');
     assert.equal(p.getRecall().consumed, true);
     const late = Recall.settleSearchResult(p.getRecall(), {
         requestId: p.getRecall().requestId,
@@ -343,7 +346,8 @@ test('timeout discards late result, empty output consumes, chat reset drops in-f
         matches: [{ id: '1-1', sources: [{ messageid: 0, hash: '0000000000000000' }] }],
     });
     assert.equal(late.applied, false);
-    assert.equal(p.getRecall().status, 'timeout');
+    assert.equal(p.getRecall().status, 'empty');
+    assert.equal(p.getRecall().consumed, true);
 
     await st.generate({ type: 'normal', userText: '问二', replyText: '答二' });
     assert.equal('apercus_recall' in prompts[1], false);

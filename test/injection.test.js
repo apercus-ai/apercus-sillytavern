@@ -192,3 +192,22 @@ test('neighbor planning fails closed on malformed input', () => {
         remainingTokens: 10,
     }).ok, false);
 });
+
+test('only the first three events may inject sources; later events use summaries', () => {
+    const result = I.planRecallInjection({
+        events: [
+            event('e1', [100], 10),
+            event('e2', [100], 10),
+            event('e3', [100], 10),
+            event('e4', [100], 10),
+        ],
+        maxInjectMessages: 16,
+        maxInjectTokens: 10000,
+    });
+    assert.equal(result.ok, true);
+    assert.deepEqual(result.selected.map((item) => [item.eventId, item.mode]), [
+        ['e1', 'sources'], ['e2', 'sources'], ['e3', 'sources'], ['e4', 'summary'],
+    ]);
+    assert.equal(result.usedMessages, 4);
+    assert.equal(result.usedTokens, 310);
+});

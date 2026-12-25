@@ -7,6 +7,7 @@
 
 export const DEFAULT_MAX_INJECT_MESSAGES = 16;
 export const DEFAULT_MAX_INJECT_TOKENS = 24000;
+export const DEFAULT_MAX_SOURCE_EVENTS = 3;
 
 function isNonNegativeInteger(value) {
     return Number.isInteger(value) && value >= 0;
@@ -29,8 +30,10 @@ function validEvent(event) {
  * Plan one recall injection under the independent message/token caps.
  *
  * Each event is an atomic candidate:
- * 1. all source messages fit -> inject sources;
- * 2. they do not fit -> fall back to the event summary if that fits;
+ * 1. all source messages fit -> inject sources (only the first 3 events in
+ *    model order may inject sources; the 4th onwards inject the summary `s`);
+ * 2. they do not fit or the event is past the source cap -> fall back to the
+ *    event summary if that fits;
  * 3. otherwise drop the event.
  * A dropped event never blocks later events.
  */
@@ -39,11 +42,15 @@ export function planRecallInjection(input) {
     if (!Array.isArray(input.events)) return { ok: false, reason: 'events_invalid' };
     const maxInjectMessages = input.maxInjectMessages ?? DEFAULT_MAX_INJECT_MESSAGES;
     const maxInjectTokens = input.maxInjectTokens ?? DEFAULT_MAX_INJECT_TOKENS;
+    const maxSourceEvents = input.maxSourceEvents ?? DEFAULT_MAX_SOURCE_EVENTS;
     if (!Number.isInteger(maxInjectMessages) || maxInjectMessages < 1) {
         return { ok: false, reason: 'maxInjectMessages_invalid' };
     }
     if (!Number.isInteger(maxInjectTokens) || maxInjectTokens < 1) {
         return { ok: false, reason: 'maxInjectTokens_invalid' };
+    }
+    if (!Number.isInteger(maxSourceEvents) || maxSourceEvents < 0) {
+        return { ok: false, reason: 'maxSourceEvents_invalid' };
     }
 
     const events = [];
@@ -58,10 +65,13 @@ export function planRecallInjection(input) {
     const selected = [];
     const droppedEventIds = [];
 
-    for (const event of events) {
+    for (let eventIndex = 0; eventIndex < events.length; eventIndex += 1) {
+        const event = events[eventIndex];
         const sourceTokens = event.sources.reduce((sum, source) => sum + source.tokens, 0);
         const sourceCount = event.sources.length;
-        if (usedMessages + sourceCount <= maxInjectMessages
+        const mayInjectSources = eventIndex < maxSourceEvents;
+        if (mayInjectSources
+            && usedMessages + sourceCount <= maxInjectMessages
             && usedTokens + sourceTokens <= maxInjectTokens) {
             selected.push({
                 eventId: event.id,
@@ -96,6 +106,7 @@ export function planRecallInjection(input) {
         ok: true,
         maxInjectMessages,
         maxInjectTokens,
+        maxSourceEvents,
         selected,
         droppedEventIds,
         usedMessages,

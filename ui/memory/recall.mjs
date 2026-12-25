@@ -103,28 +103,6 @@ export function settleSearchResult(recall, result) {
 }
 
 /**
- * Apply the 60-second timeout transition. Only the matching searching request
- * may time out; late results are discarded elsewhere.
- */
-export function settleSearchTimeout(recall, requestId, epoch) {
-    if (!recall || recall.status !== 'searching' || recall.consumed === true) {
-        return { applied: false, recall };
-    }
-    if (!isRequestId(requestId) || !isEpoch(epoch)
-        || requestId !== recall.requestId || epoch !== recall.epoch) {
-        return { applied: false, recall };
-    }
-    return {
-        applied: true,
-        recall: cloneWith(recall, {
-            status: 'timeout',
-            matches: [],
-            consumed: true,
-        }),
-    };
-}
-
-/**
  * Decide whether a ready recall is consumed by this generation.
  *
  * `newUserMessage` must be true only after the ST events and chat[] confirm an

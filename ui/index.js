@@ -31,14 +31,18 @@
  *   custom_include_body and merges tool-declaration keys into the request copy's
  *   custom_exclude_body at CHAT_COMPLETION_SETTINGS_READY. No fallback list, no
  *   silent default, and preset edits never trigger a model call.
- * - Memory panel: summary events are read-only. The character roster, the
+ * - Memory panel: summary events are display-only. The character roster, the
  *   analysis settings and the summary settings are written to the chat's own
- *   chat_metadata (apercus_memory.characters, apercus_memory.config,
- *   apercus_state) through saveMetadata. State
+ *   chat_metadata (apercus_memory, apercus_state) through saveMetadata; the two
+ *   profiles (summaryProfile / analysisProfile) are written only to
+ *   extension_settings.apercus_state_profile through ST settings save. State
  *   analysis is triggered after a generation and only sends once it has both a
  *   request budget and a whole-request count (exact or approximate): it counts
  *   through the plugin /memory/count route, then sends the very same request through
- *   /memory/chat, with the model selected for the plugin.
+ *   /memory/chat, with the model selected for the plugin. The memory runtime
+ *   wires state/recall injection, recall-tag search (ST Chat Completions
+ *   generate endpoint), summary compression/backfill and profile learning
+ *   through the same memory-1 estimator and fixed plugin routes.
  * - All remote strings are assigned with textContent. No HTML string sinks,
  *   no browser storage, and no credentials or raw keys are persisted.
  */
@@ -49,11 +53,20 @@ import { getContext } from '../../../extensions.js';
 // saveSettingsDebounced。G2：写 custom_url/custom_model 后必须 await 它，并用
 // SETTINGS_UPDATED 事件确认保存成功，再请求服务端写 Custom key。
 import { saveSettings as nativeSaveSettings } from '../../../../script.js';
+import {
+    syncMesToSwipe as nativeSyncMesToSwipe,
+    extension_prompt_types as nativePromptTypes,
+    extension_prompt_roles as nativePromptRoles,
+} from '../../../../script.js';
+import { hideChatMessageRange as nativeHideChatMessageRange } from '../../../../scripts/chats.js';
 import * as L from './logic.mjs';
 import * as MP from './memory/panel-logic.mjs';
 import { createMemoryRequestHooks } from './memory/request-hooks.mjs';
 import { readRequestTokenBudget } from './memory/state-store.mjs';
 import { createStatePanel } from './state-panel.mjs';
+import { createStAdapter } from './memory/st-adapter.mjs';
+import { createMemoryFeature } from './memory/feature.mjs';
+import { createProfilePanel } from './profile-panel.mjs';
 
 const ROUTE = '/api/plugins/apercus-gateway';
 const STATUS_KEYS = L.STATUS_PROTOCOLS;
@@ -195,6 +208,8 @@ let els = null;
 let memEls = null;
 let statePanel = null;
 let memoryHooks = null;
+let memoryFeature = null;
+let profilePanel = null;
 let infoDialog = null;
 let infoOpener = null;
 let evaluateSeq = 0;
@@ -631,8 +646,18 @@ function buildMemoryPanel() {
     const entriesNote = h('p', 'ag-note');
     const entriesList = h('div', 'ag-list');
 
-    // 长期状态区（状态行、人物名册、分析设置、摘要设置）由 state-panel.mjs 填充。
+    // 长期状态区（状态行、人物名册、分析设置、摘要设置、画像）由 state-panel.mjs
+    // 与 profile-panel.mjs 填充。
     const stateMount = h('div');
+
+    const entriesActions = h('div', 'ag-actions');
+    const scanButton = h('button', 'menu_button ag-btn', '校验来源');
+    scanButton.type = 'button';
+    scanButton.title = '扫描已隐藏来源的可见性并核对来源身份。';
+    const backfillButton = h('button', 'menu_button ag-btn', '存量回填');
+    backfillButton.type = 'button';
+    backfillButton.title = '按摘要设置对未覆盖的旧楼层生成摘要（不等待压缩阈值）。';
+    entriesActions.append(scanButton, backfillButton);
 
     const assistantRow = h('div', 'ag-actions');
     const assistantButton = h('button', 'menu_button ag-btn', '记忆助手');
@@ -642,10 +667,10 @@ function buildMemoryPanel() {
     assistantRow.append(assistantButton, assistantNote);
 
     const boundary = h('p', 'ag-boundary');
-    boundary.textContent = '摘要事件只读展示；摘要设置、人物名册与分析设置写入当前聊天的 chat_metadata。不写 SillyTavern 设置或 secret。';
+    boundary.textContent = '摘要事件只读展示；摘要设置、人物名册与分析设置写入当前聊天的 chat_metadata；画像只写 extension_settings.apercus_state_profile。不写其他 SillyTavern 设置或 secret。';
 
     section.append(header, statusLine, recallLine, compressionLine,
-        entriesTitle, entriesNote, entriesList,
+        entriesTitle, entriesNote, entriesList, entriesActions,
         stateMount,
         assistantRow, boundary);
 
@@ -656,6 +681,9 @@ function buildMemoryPanel() {
         compressionLine,
         entriesNote,
         entriesList,
+        entriesActions,
+        scanButton,
+        backfillButton,
         stateMount,
         assistantButton,
         assistantNote,
@@ -722,6 +750,157 @@ function buildStatePanel() {
         ...memoryHooks,
     });
     memEls.stateMount.append(statePanel.root);
+    profilePanel = createProfilePanel({
+        h,
+        clear,
+        toast: agToast,
+        getExtensionSettings: () => {
+            const settings = liveContext()?.extensionSettings;
+            return isPlainObj(settings) ? settings : null;
+        },
+        saveSettings: persistSettings,
+        getRequestTokenBudget: currentRequestTokenBudget,
+        currentModel: currentPlanModel,
+        countRequestTokens: memoryHooks.countRequestTokens,
+        requestChat: memoryHooks.requestChat,
+    });
+    memEls.stateMount.append(profilePanel.root);
+}
+
+// ST 1.17.0 的 Chat Completions 生成端点：召回搜索固定走插件 Custom 源，
+// 覆盖 messages/tools/tool_choice，stream:false 取原始 JSON（不经过默认
+// extractData 投影，避免丢掉 tool_calls）。不设插件超时，也不重试。
+async function generateSearchCompletion(body) {
+    const context = liveContext();
+    if (!context || typeof context.getRequestHeaders !== 'function') {
+        return { ok: false, status: 0, json: null };
+    }
+    try {
+        const response = await fetch('/api/backends/chat-completions/generate', {
+            method: 'POST',
+            headers: context.getRequestHeaders(),
+            body: JSON.stringify(body),
+        });
+        let json = null;
+        try {
+            json = await response.json();
+        } catch {
+            json = null;
+        }
+        return { ok: response.ok === true, status: response.status, json };
+    } catch {
+        return { ok: false, status: 0, json: null };
+    }
+}
+
+function buildMemoryFeature() {
+    if (!memEls || !memoryHooks || memoryFeature) return;
+    const script = {
+        syncMesToSwipe: nativeSyncMesToSwipe,
+        extension_prompt_types: nativePromptTypes,
+        extension_prompt_roles: nativePromptRoles,
+    };
+    if (typeof nativeHideChatMessageRange === 'function') {
+        script.hideChatMessageRange = nativeHideChatMessageRange;
+    }
+    let st;
+    try {
+        st = createStAdapter({
+            getContext: () => {
+                refreshCtx();
+                return ctx;
+            },
+            script,
+        });
+    } catch {
+        // 宿主缺少 ST 1.17.0 记忆运行所需接口时保持面板只读，不假装已启用。
+        return;
+    }
+    try {
+        memoryFeature = createMemoryFeature({
+            st,
+            getMetadata: () => {
+                const metadata = liveContext()?.chatMetadata;
+                return isPlainObj(metadata) ? metadata : null;
+            },
+            getExtensionSettings: () => {
+                const settings = liveContext()?.extensionSettings;
+                return isPlainObj(settings) ? settings : null;
+            },
+            saveMetadata: async () => {
+                const context = liveContext();
+                if (context && typeof context.saveMetadata === 'function') {
+                    await context.saveMetadata();
+                }
+            },
+            saveChat: async () => {
+                const context = liveContext();
+                if (context && typeof context.saveChat === 'function') {
+                    await context.saveChat();
+                }
+            },
+            hooks: memoryHooks,
+            currentModel: currentPlanModel,
+            generate: generateSearchCompletion,
+            onChange: () => {
+                refreshMemory();
+                if (profilePanel) profilePanel.refresh();
+            },
+        });
+        void memoryFeature.start().catch(() => undefined);
+    } catch {
+        memoryFeature = null;
+    }
+}
+
+function handleMemoryScan() {
+    if (!memoryFeature) {
+        agToast('warning', '记忆运行器未启动，无法校验来源。');
+        return;
+    }
+    Promise.resolve(memoryFeature.scanVisibility()).then((result) => {
+        refreshMemory();
+        if (result && result.ok) {
+            const stale = Array.isArray(result.staleEntryIds) ? result.staleEntryIds.length : 0;
+            agToast(stale > 0 ? 'warning' : 'success', stale > 0
+                ? `已校验来源：${stale} 条摘要因来源被取消隐藏而标为待重摘。`
+                : '已校验来源。');
+        } else {
+            agToast('warning', '来源校验没有完成，当前聊天数据可能无效。');
+        }
+    }).catch(() => {
+        agToast('warning', '来源校验没有完成。');
+    });
+}
+
+function handleMemoryBackfill() {
+    if (!memoryFeature) {
+        agToast('warning', '记忆运行器未启动，无法执行存量回填。');
+        return;
+    }
+    if (memEls) memEls.backfillButton.disabled = true;
+    Promise.resolve(memoryFeature.runBackfill()).then((result) => {
+        refreshMemory();
+        if (result && result.ok) {
+            if (result.skipped === 'paused') {
+                agToast('warning', '存在未处理的摘要失败，已暂停自动摘要；请先重试失败批次。');
+            } else if (result.skipped === 'count_unavailable') {
+                agToast('warning', '计数不可用，存量回填没有调用模型。');
+            } else if (result.batchesRun > 0) {
+                agToast('success', `存量回填完成 ${result.batchesRun} 批。`);
+            } else {
+                agToast('info', '没有需要回填的楼层。');
+            }
+        } else if (result && result.skipped) {
+            agToast('info', '当前没有执行回填。');
+        } else {
+            agToast('warning', '存量回填没有完成，请稍后重试。');
+        }
+    }).catch(() => {
+        agToast('warning', '存量回填没有完成。');
+    }).finally(() => {
+        if (memEls) memEls.backfillButton.disabled = false;
+    });
 }
 
 function readMemory() {
@@ -1007,11 +1186,19 @@ function attach() {
     settings.append(built.root);
     els = built;
     buildStatePanel();
+    buildMemoryFeature();
+    if (memEls) {
+        memEls.scanButton.addEventListener('click', handleMemoryScan);
+        memEls.backfillButton.addEventListener('click', handleMemoryBackfill);
+    }
 
     const events = (ctx && ctx.eventTypes) || {};
     if (ctx && ctx.eventSource && typeof ctx.eventSource.on === 'function') {
         for (const name of ['CHAT_CHANGED', 'CHAT_LOADED', 'MESSAGE_SENT', 'MESSAGE_RECEIVED', 'GENERATION_ENDED']) {
-            if (events[name]) ctx.eventSource.on(events[name], refreshMemory);
+            if (events[name]) ctx.eventSource.on(events[name], () => {
+                refreshMemory();
+                if (profilePanel) profilePanel.refresh();
+            });
         }
         // 长期状态：切聊或加载聊天后丢弃在途结果；生成结束后按间隔触发一次分析。
         for (const name of ['CHAT_CHANGED', 'CHAT_LOADED']) {

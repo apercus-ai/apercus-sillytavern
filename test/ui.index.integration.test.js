@@ -67,6 +67,10 @@ let orderLog = [];
 let logoutCalls = 0;
 let selectedName = 'Preset A';
 let savedPreset = null;
+globalThis.__AG_TEST_SYNC_MES__ = () => {};
+globalThis.__AG_TEST_PROMPT_TYPES__ = { IN_CHAT: 0, BEFORE_AFTER: 1, NONE: -1 };
+globalThis.__AG_TEST_PROMPT_ROLES__ = { SYSTEM: 0, USER: 1, ASSISTANT: 2 };
+globalThis.__AG_TEST_HIDE_RANGE__ = async () => {};
 let defaultNativeSave = null;
 
 // ---------- 最小 DOM stub ----------
@@ -566,6 +570,15 @@ function makeCtx() {
             CHAT_CHANGED: 'chat_changed',
             CHAT_LOADED: 'chat_loaded',
             GENERATION_ENDED: 'generation_ended',
+            // 记忆 runtime 订阅的其余事件：真实 ST 1.17.0 都有，stub 也补齐。
+            STREAM_TOKEN_RECEIVED: 'stream_token_received',
+            CHARACTER_MESSAGE_RENDERED: 'character_message_rendered',
+            MESSAGE_DELETED: 'message_deleted',
+            GENERATION_STARTED: 'generation_started',
+            GENERATION_STOPPED: 'generation_stopped',
+            GROUP_WRAPPER_FINISHED: 'group_wrapper_finished',
+            CHAT_COMPLETION_PROMPT_READY: 'chat_completion_prompt_ready',
+            GENERATE_AFTER_COMBINE_PROMPTS: 'generate_after_combine_prompts',
         },
         eventSource: {
             on(event, handler) {
@@ -586,6 +599,12 @@ function makeCtx() {
         },
         getRequestHeaders() { return { 'X-Test': '1' }; },
         saveSettingsDebounced() { saveCount += 1; },
+        chatId: 'chat-test',
+        groupId: null,
+        chatMetadata: undefined,
+        saveMetadata: async () => {},
+        saveChat: async () => {},
+        setExtensionPrompt() {},
         _listeners: listeners,
     };
     // ST 1.17.0 getContext()（st-context.js:135、218）：eventTypes 是正式名，
@@ -600,34 +619,63 @@ let moduleInstance = 0;
 
 async function loadUiModule() {
     moduleInstance += 1;
-    const source = fs.readFileSync(path.join(__dirname, '..', 'ui', 'index.js'), 'utf8');
+    // Normalize line endings before exact-anchor replacements; the repo checkout
+    // is CRLF on Windows while the transform strings use LF.
+    const source = fs.readFileSync(path.join(__dirname, '..', 'ui', 'index.js'), 'utf8')
+        .replace(/\r\n/g, '\n');
     const logicUrl = pathToFileURL(path.join(__dirname, '..', 'ui', 'logic.mjs')).href;
     const panelLogicUrl = pathToFileURL(path.join(__dirname, '..', 'ui', 'memory', 'panel-logic.mjs')).href;
     const statePanelUrl = pathToFileURL(path.join(__dirname, '..', 'ui', 'state-panel.mjs')).href;
     const requestHooksUrl = pathToFileURL(path.join(__dirname, '..', 'ui', 'memory', 'request-hooks.mjs')).href;
     const stateStoreUrl = pathToFileURL(path.join(__dirname, '..', 'ui', 'memory', 'state-store.mjs')).href;
+    const stAdapterUrl = pathToFileURL(path.join(__dirname, '..', 'ui', 'memory', 'st-adapter.mjs')).href;
+    const featureUrl = pathToFileURL(path.join(__dirname, '..', 'ui', 'memory', 'feature.mjs')).href;
+    const profilePanelUrl = pathToFileURL(path.join(__dirname, '..', 'ui', 'profile-panel.mjs')).href;
     const importLine = "import { getContext } from '../../../extensions.js';";
     const logicLine = "import * as L from './logic.mjs';";
     const panelLogicLine = "import * as MP from './memory/panel-logic.mjs';";
     const statePanelLine = "import { createStatePanel } from './state-panel.mjs';";
     const requestHooksLine = "import { createMemoryRequestHooks } from './memory/request-hooks.mjs';";
     const stateStoreLine = "import { readRequestTokenBudget } from './memory/state-store.mjs';";
+    const stAdapterLine = "import { createStAdapter } from './memory/st-adapter.mjs';";
+    const featureLine = "import { createMemoryFeature } from './memory/feature.mjs';";
+    const profilePanelLine = "import { createProfilePanel } from './profile-panel.mjs';";
     const saveLine = "import { saveSettings as nativeSaveSettings } from '../../../../script.js';";
+    const scriptExtraLine = [
+        'import {',
+        '    syncMesToSwipe as nativeSyncMesToSwipe,',
+        '    extension_prompt_types as nativePromptTypes,',
+        '    extension_prompt_roles as nativePromptRoles,',
+        "} from '../../../../script.js';",
+    ].join('\n');
+    const chatsLine = "import { hideChatMessageRange as nativeHideChatMessageRange } from '../../../../scripts/chats.js';";
     assert.equal(source.includes(importLine), true, 'getContext import line changed');
     assert.equal(source.includes(logicLine), true, 'logic import line changed');
     assert.equal(source.includes(panelLogicLine), true, 'panel-logic import line changed');
     assert.equal(source.includes(statePanelLine), true, 'state-panel import line changed');
     assert.equal(source.includes(requestHooksLine), true, 'request-hooks import line changed');
     assert.equal(source.includes(stateStoreLine), true, 'state-store import line changed');
+    assert.equal(source.includes(stAdapterLine), true, 'st-adapter import line changed');
+    assert.equal(source.includes(featureLine), true, 'feature import line changed');
+    assert.equal(source.includes(profilePanelLine), true, 'profile-panel import line changed');
     assert.equal(source.includes(saveLine), true, 'script.js saveSettings import line changed');
+    assert.equal(source.includes(scriptExtraLine), true, 'script.js memory imports changed');
+    assert.equal(source.includes(chatsLine), true, 'chats.js hideChatMessageRange import changed');
     const transformed = source
         .replace(importLine, 'const getContext = () => globalThis.__AG_TEST_GET_CONTEXT__();')
         .replace(saveLine, 'const nativeSaveSettings = globalThis.__AG_TEST_NATIVE_SAVE_SETTINGS__;')
+        .replace(scriptExtraLine, 'const nativeSyncMesToSwipe = globalThis.__AG_TEST_SYNC_MES__;\n'
+            + 'const nativePromptTypes = globalThis.__AG_TEST_PROMPT_TYPES__;\n'
+            + 'const nativePromptRoles = globalThis.__AG_TEST_PROMPT_ROLES__;')
+        .replace(chatsLine, 'const nativeHideChatMessageRange = globalThis.__AG_TEST_HIDE_RANGE__;')
         .replace(logicLine, `import * as L from ${JSON.stringify(logicUrl)};`)
         .replace(panelLogicLine, `import * as MP from ${JSON.stringify(panelLogicUrl)};`)
         .replace(statePanelLine, `import { createStatePanel } from ${JSON.stringify(statePanelUrl)};`)
         .replace(requestHooksLine, `import { createMemoryRequestHooks } from ${JSON.stringify(requestHooksUrl)};`)
         .replace(stateStoreLine, `import { readRequestTokenBudget } from ${JSON.stringify(stateStoreUrl)};`)
+        .replace(stAdapterLine, `import { createStAdapter } from ${JSON.stringify(stAdapterUrl)};`)
+        .replace(featureLine, `import { createMemoryFeature } from ${JSON.stringify(featureUrl)};`)
+        .replace(profilePanelLine, `import { createProfilePanel } from ${JSON.stringify(profilePanelUrl)};`)
         + '\nexport { init, injectAntitrunc, onChatCompletionSettingsReady, evaluateAntitrunc, '
         + 'generateSections, cancelGeneration, applySuggestedMaxTokens, onAntitruncToggleChange, onPresetChanged, '
         + 'readSelectedPreset, resetAntitruncView, antitrunc, state, els, '
@@ -638,7 +686,7 @@ async function loadUiModule() {
         + 'renderContextMeter, estimateContextMeter, onGenerateAfterData, openModelDialog, '
         + 'applyModelSelection, modelDialog, modelDialogLine, modelDialogSourceLine, '
         + 'modelDialogConfirm, modelDialogCancel, renderStatus, doLogout, doConnect, '
-        + 'readContextLimit, switchToCustomSource, refreshStatus, persistSettings, memoryHooks, currentRequestTokenBudget, statePanel, '
+        + 'readContextLimit, switchToCustomSource, refreshStatus, persistSettings, memoryHooks, currentRequestTokenBudget, statePanel, memoryFeature, profilePanel, '
         + 'cleanupCustomKey, stopStatusRefresh, stopConnectPolling, startConnectPolling, openPanel, '
         + 'openPopover, closePopover, positionPopover, refreshPopover, pollConnectOnce, cleanupTimers };\n'
         // data: URL 模块缓存按 URL 缓存；追加实例注释让每次加载都是新模块。
@@ -5781,7 +5829,7 @@ test('memory: the analysis hooks count through /memory/count, then send the very
     assert.deepEqual(memoryCalls.map((call) => call.path), ['/memory/count', '/memory/chat']);
     // 模型取 B3 模型选择写入的 custom_model；数的就是发的。
     assert.deepEqual(memoryCalls[0].body, { model: 'model-a', messages: request.messages });
-    assert.deepEqual(memoryCalls[1].body, memoryCalls[0].body);
+    assert.deepEqual(memoryCalls[1].body, { ...memoryCalls[0].body, task: 'state' });
     assert.equal(planCalls.length, 0);
 
     // 网关还没给出数：如实回答不可用，随后也不发请求。
@@ -5790,7 +5838,7 @@ test('memory: the analysis hooks count through /memory/count, then send the very
         payload: { status: 'unavailable', model: 'model-a', reason: 'count_unsupported' },
     });
     assert.deepEqual(
-        await mod.memoryHooks.countRequestTokens(request),
+        await mod.memoryHooks.countRequestTokens(request, { source: 'gateway' }),
         { status: 'unavailable', reason: 'count_unsupported' },
     );
     assert.equal(memoryCalls.length, 3);
@@ -5919,7 +5967,10 @@ test('memory: a login-invalid count answer clears the gateway Custom URL and ref
         message: '登录已失效或已撤销，请重新连接 Apercus 网关。',
     });
 
-    const count = await mod.memoryHooks.countRequestTokens({ messages: [{ role: 'user', content: '第 1 楼' }] });
+    const count = await mod.memoryHooks.countRequestTokens(
+        { messages: [{ role: 'user', content: '第 1 楼' }] },
+        { source: 'gateway' },
+    );
     assert.deepEqual(count, { status: 'unavailable', reason: 'not_connected' });
     await settle();
 
@@ -5931,7 +5982,10 @@ test('memory: a login-invalid count answer clears the gateway Custom URL and ref
     resetAll();
     ctx.chatCompletionSettings.custom_url = 'https://api.apercus.ai/v1';
     memoryQueue.push({ fail: true, status: 502, code: 'upstream_unavailable', message: '网关暂时不可用，请稍后重试。' });
-    const failed = await mod.memoryHooks.countRequestTokens({ messages: [{ role: 'user', content: '第 1 楼' }] });
+    const failed = await mod.memoryHooks.countRequestTokens(
+        { messages: [{ role: 'user', content: '第 1 楼' }] },
+        { source: 'gateway' },
+    );
     assert.deepEqual(failed, { status: 'unavailable', reason: 'upstream_unavailable' });
     await settle();
     assert.equal(ctx.chatCompletionSettings.custom_url, 'https://api.apercus.ai/v1');
@@ -6030,7 +6084,10 @@ test('memory: saving the summary settings from the panel writes the chat, and th
     await fire('chat_changed');
     assert.equal(budgetInput.value, '50000');
     assert.equal(mod.currentRequestTokenBudget(), 50000);
-    assert.equal(saves, 1);
+    // 切聊天时记忆 runtime 递增新聊天的 memory epoch 并保存；测试里多次加载
+    // 模块实例会多注册几个同源监听，因此只断言至少保存过一次且 epoch 前进。
+    assert.ok(saves >= 2);
+    assert.ok(ctx.chatMetadata.apercus_memory.epoch >= 1);
     delete ctx.chatMetadata;
     delete ctx.saveMetadata;
 });

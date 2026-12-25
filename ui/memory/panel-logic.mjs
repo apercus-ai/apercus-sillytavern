@@ -267,7 +267,6 @@ const RECALL_LABELS = Object.freeze({
     searching: '检索中',
     ready: '已就绪',
     empty: '无结果',
-    timeout: '检索超时',
 });
 
 /**
@@ -288,8 +287,6 @@ export function recallView(recall) {
         detail = consumed ? '已注入，记录保留到本轮结束。' : '下一次用户消息会注入原文。';
     } else if (recall.status === 'empty') {
         detail = '没有可注入的原文。';
-    } else {
-        detail = '检索超时，没有可注入的原文。';
     }
     return { status: recall.status, label: RECALL_LABELS[recall.status], detail, consumed };
 }

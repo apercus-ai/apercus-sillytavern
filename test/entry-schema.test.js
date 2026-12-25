@@ -220,5 +220,13 @@ test('recall schema accepts null and validates persisted fields', () => {
         status: 'empty',
         consumed: true,
     }).reason, 'recall_matches_invalid');
+    assert.deepEqual(S.RECALL_STATUSES, ['searching', 'ready', 'empty']);
+    // The model may select any number of events; the first 3 get sources and
+    // the rest only their summary, so matches keeps all of them in model order.
+    const many = Array.from({ length: 6 }, (_, index) => ({
+        id: `1-${index + 1}`,
+        sources: [{ messageid: index, hash }],
+    }));
+    assert.deepEqual(S.validateRecall({ ...recall, matches: many }), { ok: true });
     assert.equal(S.validateRecall({ ...recall, extra: 1 }).reason, 'recall_key_unknown');
 });

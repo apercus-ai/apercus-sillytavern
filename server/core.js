@@ -45,18 +45,30 @@ const PLAN_PROMPT_MAX = 32768;
 // maxBytes（默认 512KiB）。
 const PLAN_MAX_BYTES = 64 * 1024;
 const APPLY_MODEL_BODY_MAX = 16 * 1024;
-// 记忆后台请求：请求体是 {model, messages}。状态分析一次读最多 30 楼，加名册、
-// 状态块与分析画像；CJK 按 UTF-8 约 3 字节/字符，体上限取 1 MiB。
+// 记忆后台请求：/memory/chat 为 {model, messages, task?, response_format?}，
+// /memory/count 为完整请求视图 {model, messages, tools?, tool_choice?, response_format?}。
+// 内容上限按契约放宽到单条 1,000,000 字符、合计 2,000,000 字符；CJK 按 UTF-8
+// 约 3 字节/字符，体上限取 4 MiB（body 上限先于字段校验）。
 const MEMORY_COUNT_PATH = '/v1/chat/completions/count';
 const MEMORY_TEMPERATURE = 0.2;
-// 输出上限等于记忆模块的输出预留（2048）：预算判断「输入 + 2048 ≤ 请求预算」
-// 据此成立，请求方不能改。
+// 输出上限等于记忆模块的输出预留：state/summary 2048，profile 16384
+// （画像输出预留覆盖 ≤12000 字的新画像文本）；预算判断据此成立，请求方不能改。
 const MEMORY_MAX_TOKENS = 2048;
+const MEMORY_PROFILE_MAX_TOKENS = 16384;
 const MEMORY_MODEL_MAX = 512;
 const MEMORY_MESSAGES_MAX = 64;
-const MEMORY_CONTENT_MAX = 131072;
-const MEMORY_CONTENT_TOTAL_MAX = 262144;
-const MEMORY_MAX_BYTES = 1024 * 1024;
+const MEMORY_CONTENT_MAX = 1000000;
+const MEMORY_CONTENT_TOTAL_MAX = 2000000;
+const MEMORY_MAX_BYTES = 4 * 1024 * 1024;
+const MEMORY_TOOL_CALLS_MAX = 16;
+const MEMORY_TOOL_CALL_ID_MAX = 128;
+const MEMORY_TOOL_CALL_NAME_MAX = 128;
+const MEMORY_TOOL_CALL_ARGUMENTS_MAX = 131072;
+const MEMORY_TOOLS_MAX = 8;
+const MEMORY_TOOL_MAX_CHARS = 32768;
+const MEMORY_TOOL_CHOICE_NAME_MAX = 128;
+const MEMORY_RESPONSE_FORMAT_MAX = 65536;
+const MEMORY_CHAT_TASKS = Object.freeze(['state', 'summary', 'profile']);
 
 const DEFAULT_CONNECT_TIMEOUT_MS = 8000;
 const DEFAULT_MAX_BYTES = 512 * 1024;
@@ -93,7 +105,8 @@ const MESSAGE_NOT_CONNECTED = '尚未完成 Apercus 网关账户绑定。';
 const MESSAGE_LOGIN_INVALID = '登录已失效或已撤销，请重新连接 Apercus 网关。';
 const MESSAGE_INVALID_REQUEST = '请求体仅接受 model 与 prompt 两个非空字符串字段。';
 const MESSAGE_APPLY_MODEL_INVALID = '请求体仅接受 model 非空字符串与 switchSource 布尔值。';
-const MESSAGE_MEMORY_INVALID = '请求体仅接受 model 与 messages 两个字段；messages 每项只含 role 与 content。';
+const MESSAGE_MEMORY_COUNT_INVALID = '请求体仅接受 model、messages、tools、tool_choice、response_format；messages 每项只含 role、content，assistant 可带 tool_calls，tool 可带 tool_call_id。';
+const MESSAGE_MEMORY_CHAT_INVALID = '请求体仅接受 model、messages、task、response_format；messages 每项只含 role 与 content。';
 const MESSAGE_UPSTREAM = '网关暂时不可用，请稍后重试。';
 const MESSAGE_BINDING_INVALIDATED = '绑定凭据失效（key 已重置或登录已撤销），请重新连接网关。';
 const MESSAGE_RATE_LIMITED = '请求过于频繁，请稍后重试。';
@@ -229,7 +242,8 @@ function hostNotAllowed() { return new GatewayError(403, 'host_not_allowed', MES
 function bindingConflict() { return new GatewayError(409, 'not_connected', MESSAGE_BINDING_CONFLICT); }
 function invalidRequest() { return new GatewayError(422, 'invalid_request', MESSAGE_INVALID_REQUEST); }
 function invalidApplyModelRequest() { return new GatewayError(422, 'invalid_request', MESSAGE_APPLY_MODEL_INVALID); }
-function invalidMemoryRequest() { return new GatewayError(422, 'invalid_request', MESSAGE_MEMORY_INVALID); }
+function invalidMemoryCountRequest() { return new GatewayError(422, 'invalid_request', MESSAGE_MEMORY_COUNT_INVALID); }
+function invalidMemoryChatRequest() { return new GatewayError(422, 'invalid_request', MESSAGE_MEMORY_CHAT_INVALID); }
 function notConnected() { return new GatewayError(409, 'not_connected', MESSAGE_NOT_CONNECTED); }
 function loginInvalid() { return new GatewayError(409, 'not_connected', MESSAGE_LOGIN_INVALID); }
 function upstreamUnavailable() { return new GatewayError(502, 'upstream_unavailable', MESSAGE_UPSTREAM); }
@@ -716,41 +730,228 @@ function validateApplyModelBody(payload) {
     return { model, switchSource: payload.switchSource };
 }
 
-// 记忆后台请求严格白名单：恰好 {"model": 非空 string, "messages": [{role, content}]}。
-// role 只收 system / user / assistant；content 必须是非空字符串。未知字段、类型错、
-// 条数或长度超限一律 422。只回传校验过的字段，不把入口对象直接转给上游。
-function validateMemoryBody(payload) {
-    if (!isPlainObject(payload)) throw invalidMemoryRequest();
-    const keys = Object.keys(payload);
-    if (keys.length !== 2 || !keys.includes('model') || !keys.includes('messages')) {
-        throw invalidMemoryRequest();
+// 请求体里 JSON 序列化后的字符数；不可序列化按超限处理（fail-closed）。
+function serializedCharCount(value) {
+    try {
+        const serialized = JSON.stringify(value);
+        return typeof serialized === 'string' ? serialized.length : null;
+    } catch {
+        return null;
     }
+}
+
+function validateMemoryModelField(payload, invalid) {
     const model = payload.model;
     if (typeof model !== 'string' || model.length === 0 || model.length > MEMORY_MODEL_MAX) {
-        throw invalidMemoryRequest();
+        throw invalid();
     }
+    return model;
+}
+
+function hasExactKeys(value, keys) {
+    const own = Object.keys(value);
+    return own.length === keys.length && keys.every((key) => Object.prototype.hasOwnProperty.call(value, key));
+}
+
+// assistant 的 tool_calls：1–16 项，每项恰好 {id, type:'function', function:{name, arguments}}。
+// 只回传重建后的白名单字段；任何多余键、类型错或越界都判非法。
+function validateMemoryToolCalls(raw, invalid) {
+    if (!Array.isArray(raw) || raw.length < 1 || raw.length > MEMORY_TOOL_CALLS_MAX) {
+        throw invalid();
+    }
+    const checked = [];
+    for (const call of raw) {
+        if (!isPlainObject(call) || !hasExactKeys(call, ['id', 'type', 'function'])) throw invalid();
+        if (typeof call.id !== 'string' || call.id.length < 1 || call.id.length > MEMORY_TOOL_CALL_ID_MAX) {
+            throw invalid();
+        }
+        if (call.type !== 'function') throw invalid();
+        const fn = call.function;
+        if (!isPlainObject(fn) || !hasExactKeys(fn, ['name', 'arguments'])) throw invalid();
+        if (typeof fn.name !== 'string' || fn.name.length < 1 || fn.name.length > MEMORY_TOOL_CALL_NAME_MAX) {
+            throw invalid();
+        }
+        if (typeof fn.arguments !== 'string' || fn.arguments.length > MEMORY_TOOL_CALL_ARGUMENTS_MAX) {
+            throw invalid();
+        }
+        checked.push({
+            id: call.id,
+            type: 'function',
+            function: { name: fn.name, arguments: fn.arguments },
+        });
+    }
+    return checked;
+}
+
+// /memory/count 严格白名单：{model, messages, tools?, tool_choice?, response_format?}。
+// messages 每项按角色只收 role / content（assistant 可带 tool_calls，tool 可带
+// tool_call_id）；tools / tool_choice / response_format 按契约校验后原样转发。
+// 只回传校验过的字段，不把入口对象直接转给上游。
+function validateMemoryCountBody(payload) {
+    if (!isPlainObject(payload)) throw invalidMemoryCountRequest();
+    const allowedTop = ['model', 'messages', 'tools', 'tool_choice', 'response_format'];
+    if (!Object.keys(payload).every((key) => allowedTop.includes(key))) throw invalidMemoryCountRequest();
+    const model = validateMemoryModelField(payload, invalidMemoryCountRequest);
     const messages = payload.messages;
-    if (!Array.isArray(messages) || messages.length === 0 || messages.length > MEMORY_MESSAGES_MAX) {
-        throw invalidMemoryRequest();
+    if (!Array.isArray(messages) || messages.length < 1 || messages.length > MEMORY_MESSAGES_MAX) {
+        throw invalidMemoryCountRequest();
+    }
+
+    let total = 0;
+    const checked = [];
+    for (const item of messages) {
+        if (!isPlainObject(item)) throw invalidMemoryCountRequest();
+        const role = item.role;
+        if (role !== 'system' && role !== 'user' && role !== 'assistant' && role !== 'tool') {
+            throw invalidMemoryCountRequest();
+        }
+        const allowedItemKeys = role === 'assistant'
+            ? ['role', 'content', 'tool_calls']
+            : role === 'tool'
+                ? ['role', 'content', 'tool_call_id']
+                : ['role', 'content'];
+        if (!Object.keys(item).every((key) => allowedItemKeys.includes(key))) {
+            throw invalidMemoryCountRequest();
+        }
+
+        const hasContent = Object.prototype.hasOwnProperty.call(item, 'content');
+        let content;
+        if (hasContent) {
+            content = item.content;
+            if (typeof content !== 'string' || content.length > MEMORY_CONTENT_MAX) {
+                throw invalidMemoryCountRequest();
+            }
+        }
+
+        if (role === 'assistant') {
+            const hasToolCalls = Object.prototype.hasOwnProperty.call(item, 'tool_calls');
+            let toolCalls;
+            if (hasToolCalls) {
+                toolCalls = validateMemoryToolCalls(item.tool_calls, invalidMemoryCountRequest);
+            }
+            // 带非空 tool_calls 时 content 可省略或为空串；否则必须是非空字符串。
+            if (!hasToolCalls && (!hasContent || content.length === 0)) {
+                throw invalidMemoryCountRequest();
+            }
+            if (hasContent) total += content.length;
+            const entry = { role };
+            if (hasContent) entry.content = content;
+            if (hasToolCalls) entry.tool_calls = toolCalls;
+            checked.push(entry);
+            continue;
+        }
+
+        if (!hasContent || content.length === 0) throw invalidMemoryCountRequest();
+        total += content.length;
+
+        if (role === 'tool') {
+            if (!Object.prototype.hasOwnProperty.call(item, 'tool_call_id')) {
+                throw invalidMemoryCountRequest();
+            }
+            const toolCallId = item.tool_call_id;
+            if (typeof toolCallId !== 'string'
+                || toolCallId.length < 1
+                || toolCallId.length > MEMORY_TOOL_CALL_ID_MAX) {
+                throw invalidMemoryCountRequest();
+            }
+            checked.push({ role, content, tool_call_id: toolCallId });
+            continue;
+        }
+        checked.push({ role, content });
+    }
+    if (total > MEMORY_CONTENT_TOTAL_MAX) throw invalidMemoryCountRequest();
+
+    const result = { model, messages: checked };
+    if (Object.prototype.hasOwnProperty.call(payload, 'tools')) {
+        const tools = payload.tools;
+        if (!Array.isArray(tools) || tools.length < 1 || tools.length > MEMORY_TOOLS_MAX) {
+            throw invalidMemoryCountRequest();
+        }
+        for (const tool of tools) {
+            if (!isPlainObject(tool)) throw invalidMemoryCountRequest();
+            const length = serializedCharCount(tool);
+            if (length === null || length > MEMORY_TOOL_MAX_CHARS) throw invalidMemoryCountRequest();
+        }
+        result.tools = tools;
+    }
+    if (Object.prototype.hasOwnProperty.call(payload, 'tool_choice')) {
+        if (!Object.prototype.hasOwnProperty.call(payload, 'tools')) throw invalidMemoryCountRequest();
+        const toolChoice = payload.tool_choice;
+        if (typeof toolChoice === 'string') {
+            if (toolChoice !== 'auto' && toolChoice !== 'none' && toolChoice !== 'required') {
+                throw invalidMemoryCountRequest();
+            }
+            result.tool_choice = toolChoice;
+        } else if (isPlainObject(toolChoice) && hasExactKeys(toolChoice, ['type', 'function'])) {
+            const fn = toolChoice.function;
+            if (toolChoice.type !== 'function'
+                || !isPlainObject(fn)
+                || !hasExactKeys(fn, ['name'])
+                || typeof fn.name !== 'string'
+                || fn.name.length < 1
+                || fn.name.length > MEMORY_TOOL_CHOICE_NAME_MAX) {
+                throw invalidMemoryCountRequest();
+            }
+            result.tool_choice = { type: 'function', function: { name: fn.name } };
+        } else {
+            throw invalidMemoryCountRequest();
+        }
+    }
+    if (Object.prototype.hasOwnProperty.call(payload, 'response_format')) {
+        const responseFormat = payload.response_format;
+        if (!isPlainObject(responseFormat)) throw invalidMemoryCountRequest();
+        const length = serializedCharCount(responseFormat);
+        if (length === null || length > MEMORY_RESPONSE_FORMAT_MAX) throw invalidMemoryCountRequest();
+        result.response_format = responseFormat;
+    }
+    return result;
+}
+
+// /memory/chat 严格白名单：{model, messages, task?, response_format?}。
+// messages 每项恰好 {role, content}，role 只收 system / user / assistant；
+// task 默认 state；response_format 只允许 task:'summary'。
+function validateMemoryChatBody(payload) {
+    if (!isPlainObject(payload)) throw invalidMemoryChatRequest();
+    const allowedTop = ['model', 'messages', 'task', 'response_format'];
+    if (!Object.keys(payload).every((key) => allowedTop.includes(key))) throw invalidMemoryChatRequest();
+    const model = validateMemoryModelField(payload, invalidMemoryChatRequest);
+    const messages = payload.messages;
+    if (!Array.isArray(messages) || messages.length < 1 || messages.length > MEMORY_MESSAGES_MAX) {
+        throw invalidMemoryChatRequest();
     }
     let total = 0;
     const checked = [];
     for (const item of messages) {
-        if (!isPlainObject(item)) throw invalidMemoryRequest();
-        const itemKeys = Object.keys(item);
-        if (itemKeys.length !== 2 || !itemKeys.includes('role') || !itemKeys.includes('content')) {
-            throw invalidMemoryRequest();
+        if (!isPlainObject(item) || !hasExactKeys(item, ['role', 'content'])) {
+            throw invalidMemoryChatRequest();
         }
         const { role, content } = item;
-        if (role !== 'system' && role !== 'user' && role !== 'assistant') throw invalidMemoryRequest();
+        if (role !== 'system' && role !== 'user' && role !== 'assistant') {
+            throw invalidMemoryChatRequest();
+        }
         if (typeof content !== 'string' || content.length === 0 || content.length > MEMORY_CONTENT_MAX) {
-            throw invalidMemoryRequest();
+            throw invalidMemoryChatRequest();
         }
         total += content.length;
         checked.push({ role, content });
     }
-    if (total > MEMORY_CONTENT_TOTAL_MAX) throw invalidMemoryRequest();
-    return { model, messages: checked };
+    if (total > MEMORY_CONTENT_TOTAL_MAX) throw invalidMemoryChatRequest();
+
+    let task = 'state';
+    if (Object.prototype.hasOwnProperty.call(payload, 'task')) {
+        if (!MEMORY_CHAT_TASKS.includes(payload.task)) throw invalidMemoryChatRequest();
+        task = payload.task;
+    }
+    const result = { model, messages: checked, task };
+    if (Object.prototype.hasOwnProperty.call(payload, 'response_format')) {
+        if (task !== 'summary') throw invalidMemoryChatRequest();
+        const responseFormat = payload.response_format;
+        if (!isPlainObject(responseFormat)) throw invalidMemoryChatRequest();
+        const length = serializedCharCount(responseFormat);
+        if (length === null || length > MEMORY_RESPONSE_FORMAT_MAX) throw invalidMemoryChatRequest();
+        result.response_format = responseFormat;
+    }
+    return result;
 }
 
 // 以下取值对照网关契约 data-8（docs/api/api.md，v2.07）。rough 不是网关的取值，
@@ -3236,23 +3437,29 @@ function createCore(deps) {
 
     // 记忆后台请求的公共前置，顺序与 /plan 相同：Host、身份、同源、限流（先于读
     // body 与上游调用）、绑定、epoch，最后才读并校验请求体。未连接时不解析请求体。
-    async function memoryAdmission(req, takeToken) {
+    async function memoryAdmission(req, takeToken, validateBody, invalidFactory) {
         assertAllowedHost(req, allowedHosts);
         const directories = planRequireDirectories(req);
         assertSameOrigin(req);
         takeToken(directories.root);
         const binding = await resolveBindingRecordFor(directories);
         const epoch = epochFor(directories.root);
-        const rawBody = await readPlanBody(req, MEMORY_MAX_BYTES, invalidMemoryRequest);
-        return { directories, binding, epoch, body: validateMemoryBody(rawBody) };
+        const rawBody = await readPlanBody(req, MEMORY_MAX_BYTES, invalidFactory);
+        return { directories, binding, epoch, body: validateBody(rawBody) };
     }
 
-    // 预检计数：把将要发送的 {model, messages} 原样交给网关数，只带回输入 token
-    // 数与计数来源，不发送模型请求。上游侧的失败不是路由错误而是「拿不到数」，
-    // 一律 200 + {status:'unavailable'}；只有路由自身的前置错误才走 HTTP 错误码。
+    // 预检计数：把校验后重建的完整请求视图（含 tools / tool_choice / response_format）
+    // 原样交给网关数，只带回输入 token 数与计数来源，不发送模型请求。上游侧的失败
+    // 不是路由错误而是「拿不到数」，一律 200 + {status:'unavailable'}；只有路由自身的
+    // 前置错误才走 HTTP 错误码。
     async function memoryCountHandler(req, res) {
         try {
-            const { directories, binding, epoch, body } = await memoryAdmission(req, takeMemoryCountToken);
+            const { directories, binding, epoch, body } = await memoryAdmission(
+                req,
+                takeMemoryCountToken,
+                validateMemoryCountBody,
+                invalidMemoryCountRequest,
+            );
             const url = `${DATA_ORIGIN}${MEMORY_COUNT_PATH}`;
             const countOptions = { fetchImpl, maxBytes };
             let result;
@@ -3273,15 +3480,22 @@ function createCore(deps) {
     }
 
     // 记忆后台模型请求：固定转发数据面 /v1/chat/completions，采样参数由服务端写死；
-    // 请求体、上游响应体、绑定 key 一律不落日志。
+    // state/summary 的 max_tokens 为 2048，profile 为 16384；response_format 只在
+    // task:'summary' 时转发。请求体、上游响应体、绑定 key 一律不落日志。
     async function memoryChatHandler(req, res) {
         try {
-            const { directories, binding, epoch, body } = await memoryAdmission(req, takeMemoryChatToken);
+            const { directories, binding, epoch, body } = await memoryAdmission(
+                req,
+                takeMemoryChatToken,
+                validateMemoryChatBody,
+                invalidMemoryChatRequest,
+            );
             const payload = {
                 model: body.model,
                 messages: body.messages,
                 temperature: MEMORY_TEMPERATURE,
-                max_tokens: MEMORY_MAX_TOKENS,
+                max_tokens: body.task === 'profile' ? MEMORY_PROFILE_MAX_TOKENS : MEMORY_MAX_TOKENS,
+                ...(body.response_format !== undefined ? { response_format: body.response_format } : {}),
             };
             const chatOptions = { fetchImpl, maxBytes };
             const upstream = await callDataPlane(directories, binding, epoch, (key) => postPlan(

@@ -13,7 +13,7 @@ export const ENTRY_STATUSES = Object.freeze(['ok', 'stale', 'orphan']);
 
 export const SOURCE_ROLES = Object.freeze(['user', 'assistant']);
 
-export const RECALL_STATUSES = Object.freeze(['searching', 'ready', 'empty', 'timeout']);
+export const RECALL_STATUSES = Object.freeze(['searching', 'ready', 'empty']);
 
 export const ENTRY_LIMITS = Object.freeze({
     summaryMaxLength: 200,
@@ -253,7 +253,7 @@ export function validateRecall(recall) {
     }
     if (!isNonNegativeInteger(recall.epoch)) return fail('recall.epoch', 'recall_epoch_invalid');
     if (typeof recall.consumed !== 'boolean') return fail('recall.consumed', 'recall_consumed_invalid');
-    if (!Array.isArray(recall.matches) || recall.matches.length > 3) {
+    if (!Array.isArray(recall.matches)) {
         return fail('recall.matches', 'recall_matches_invalid');
     }
     if (recall.status === 'searching' && (recall.matches.length !== 0 || recall.consumed)) {
@@ -262,7 +262,7 @@ export function validateRecall(recall) {
     if (recall.status === 'ready' && recall.matches.length === 0) {
         return fail('recall.matches', 'recall_matches_invalid');
     }
-    if ((recall.status === 'empty' || recall.status === 'timeout') && recall.matches.length !== 0) {
+    if (recall.status === 'empty' && recall.matches.length !== 0) {
         return fail('recall.matches', 'recall_matches_invalid');
     }
     const matchIds = new Set();

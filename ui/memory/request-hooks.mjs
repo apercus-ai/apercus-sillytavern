@@ -1,15 +1,17 @@
 /**
- * The two network hooks of the analysis runner (`state-analysis.mjs`): count the
- * assembled request, then send it. Both go through the plugin's own fixed routes
- * (`POST /memory/count`, `POST /memory/chat`; plugin-3.4 / plugin-3.5) with the
- * model the caller selects. Nothing here reads SillyTavern or stores anything,
- * and no hook rejects: one that cannot get what it needs answers "unavailable"
- * or "failed", and the runner decides what that means.
+ * Network hooks of the memory modules: count the assembled request through the
+ * memory-1 estimator (`ui/token/estimator.mjs`), then send it. Both go through
+ * the plugin's own fixed routes (`POST /memory/count`, `POST /memory/chat`;
+ * plugin-3.4 / plugin-3.5) with the model the caller selects. Nothing here
+ * reads SillyTavern or stores anything, and no hook rejects: one that cannot
+ * get what it needs answers "unavailable" or "failed", and the runner decides
+ * what that means.
  */
 
+import { createTokenEstimator } from '../token/estimator.mjs';
+
 const ACCURACY_VALUES = ['exact', 'approx', 'rough'];
-// No model or no messages: there is nothing to send, so nothing is sent.
-const NOTHING_TO_SEND = Symbol('nothing-to-send');
+const CHAT_TASKS = ['state', 'summary', 'profile'];
 
 function isPlainObject(value) {
     return value !== null && typeof value === 'object' && !Array.isArray(value);
@@ -41,17 +43,7 @@ export function createMemoryRequestHooks(deps) {
     }
     const onLoginInvalid = typeof deps.onLoginInvalid === 'function' ? deps.onLoginInvalid : () => {};
 
-    // One body for both calls: what was counted is exactly what gets sent.
-    function bodyFor(request) {
-        const model = deps.currentModel();
-        if (typeof model !== 'string' || model.length === 0) return null;
-        if (!isPlainObject(request) || !Array.isArray(request.messages)) return null;
-        return JSON.stringify({ model, messages: request.messages });
-    }
-
-    async function post(path, request) {
-        const body = bodyFor(request);
-        if (body === null) return NOTHING_TO_SEND;
+    async function post(path, body) {
         try {
             // No plugin-set timeout (contract v0.6): Infinity leaves the request
             // without a timer or AbortController, same as /plan.
@@ -61,18 +53,22 @@ export function createMemoryRequestHooks(deps) {
         }
     }
 
-    // {status:'ok', total, accuracy, scope, countedBy, tokenizer, bound?, converted?}
-    // or {status:'unavailable', reason}. Values the server should never send fall
-    // to the conservative side rather than being trusted.
-    async function countRequestTokens(request) {
-        const result = await post('/memory/count', request);
-        if (result === NOTHING_TO_SEND) return { status: 'unavailable', reason: 'request_unavailable' };
+    async function notifyLoginInvalid(result) {
+        try {
+            await onLoginInvalid(result);
+        } catch {
+            // 处置失败不改变本次结果：这次请求仍然是失败的。
+        }
+    }
+
+    // Gateway source for the memory-1 estimator: POST /memory/count with the
+    // final request view, projecting the plugin's answer to the estimator's
+    // accepted shape. Unavailable answers and transport failures become
+    // `{status:'unavailable', reason}` so `auto` can fall back to bytes.
+    async function countGateway(body) {
+        const result = await post('/memory/count', JSON.stringify(body));
         if (!isPlainObject(result) || result.ok !== true) {
-            try {
-                await onLoginInvalid(result);
-            } catch {
-                // 处置失败不改变本次结果：这次请求仍然是失败的。
-            }
+            await notifyLoginInvalid(result);
             return { status: 'unavailable', reason: transportReason(result) };
         }
         if (!isPlainObject(result.json)) {
@@ -93,20 +89,72 @@ export function createMemoryRequestHooks(deps) {
             countedBy: typeof count.countedBy === 'string' ? count.countedBy : 'unknown',
             tokenizer: isPlainObject(count.tokenizer) ? count.tokenizer : {},
         };
-        if (count.bound === 'upper' || count.bound === 'lower') projected.bound = count.bound;
+        if (count.bound === 'upper') projected.bound = 'upper';
         if (count.converted === true) projected.converted = true;
         return projected;
     }
 
-    async function requestAnalysis(request) {
-        const result = await post('/memory/chat', request);
-        if (result === NOTHING_TO_SEND) return { ok: false, kind: 'request_unavailable' };
-        if (!isPlainObject(result) || result.ok !== true) {
-            try {
-                await onLoginInvalid(result);
-            } catch {
-                // 处置失败不改变本次结果：这次请求仍然是失败的。
+    const estimator = createTokenEstimator({ countGateway });
+
+    // The final request view may carry `model` (§5.6): request.model wins over
+    // options.model and currentModel; otherwise options.model, then currentModel.
+    function resolveModel(request, options) {
+        for (const source of [request, options]) {
+            if (isPlainObject(source) && Object.prototype.hasOwnProperty.call(source, 'model')) {
+                const model = source.model;
+                return typeof model === 'string' && model.length > 0 && model.length <= 512 ? model : null;
             }
+        }
+        const model = deps.currentModel();
+        return typeof model === 'string' && model.length > 0 && model.length <= 512 ? model : null;
+    }
+
+    // The memory-1 count interface. A missing model or malformed request answers
+    // `request_unavailable` without sending anything (the runner relies on this).
+    async function countRequestTokens(request, options) {
+        if (!isPlainObject(request) || !Array.isArray(request.messages)) {
+            return { status: 'unavailable', reason: 'request_unavailable' };
+        }
+        const model = resolveModel(request, options);
+        if (model === null) {
+            return { status: 'unavailable', reason: 'request_unavailable' };
+        }
+        const source = isPlainObject(options) && options.source !== undefined ? options.source : 'auto';
+        const result = await estimator.countRequestTokens(request, { model, source });
+        if (result.status === 'ok') return result;
+        if (result.reason === 'request_invalid' || result.reason === 'model_unavailable') {
+            return { status: 'unavailable', reason: 'request_unavailable' };
+        }
+        return { status: 'unavailable', reason: result.reason };
+    }
+
+    // POST /memory/chat with the fixed task and optional response_format.
+    async function requestChat(request, options) {
+        const opts = isPlainObject(options) ? options : {};
+        const task = opts.task === undefined ? 'state' : opts.task;
+        const responseFormat = opts.responseFormat;
+        if (!CHAT_TASKS.includes(task)) {
+            return { ok: false, kind: 'request_unavailable' };
+        }
+        if (responseFormat && (task !== 'summary' || !isPlainObject(responseFormat))) {
+            return { ok: false, kind: 'request_unavailable' };
+        }
+        if (!isPlainObject(request) || !Array.isArray(request.messages)) {
+            return { ok: false, kind: 'request_unavailable' };
+        }
+        const model = resolveModel(request, opts);
+        if (model === null) {
+            return { ok: false, kind: 'request_unavailable' };
+        }
+        const body = {
+            model,
+            messages: request.messages,
+            task,
+            ...(responseFormat ? { response_format: responseFormat } : {}),
+        };
+        const result = await post('/memory/chat', JSON.stringify(body));
+        if (!isPlainObject(result) || result.ok !== true) {
+            await notifyLoginInvalid(result);
             return { ok: false, kind: 'request_failed', reason: transportReason(result) };
         }
         if (!isPlainObject(result.json) || typeof result.json.text !== 'string') {
@@ -115,5 +163,9 @@ export function createMemoryRequestHooks(deps) {
         return { ok: true, text: result.json.text };
     }
 
-    return { countRequestTokens, requestAnalysis };
+    async function requestAnalysis(request) {
+        return requestChat(request, { task: 'state' });
+    }
+
+    return { countRequestTokens, requestChat, requestAnalysis, estimator };
 }

@@ -131,7 +131,6 @@ test('recall view labels every documented status without claiming injection', ()
     assert.equal(consumed.consumed, true);
     assert.ok(consumed.detail.includes('已注入'));
     assert.equal(P.recallView({ status: 'empty' }).label, '无结果');
-    assert.equal(P.recallView({ status: 'timeout' }).label, '检索超时');
     assert.equal(P.recallView({ status: 'bogus' }).status, 'unknown');
 });
 
