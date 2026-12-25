@@ -325,6 +325,11 @@ test('state analysis view says plainly when a run sent nothing, and does not cal
         text: '要分析的内容超过了一次请求的预算，状态分析没运行。可以试试把分析间隔调小。尚未分析。',
         mismatch: '',
     });
+    assert.deepEqual(P.stateAnalysisView({ lastKind: 'request_too_large', progress: { messageid: 39 } }), {
+        level: 'unavailable',
+        text: '这一段的内容超过了记忆后台请求的上限，状态分析没运行。把分析间隔调小就能继续。已分析到第 39 楼。',
+        mismatch: '',
+    });
     // Kinds that are failures or unknown do not use those lines.
     assert.equal(P.stateAnalysisView({ lastKind: 'request_failed' }).level, 'idle');
     assert.equal(P.stateAnalysisView({ lastKind: 'constructor' }).level, 'idle');

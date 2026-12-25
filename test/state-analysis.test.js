@@ -617,6 +617,9 @@ test('admission needs a whole-request count within the budget', async () => {
         [{ status: 'ok', accuracy: 'approx', scope: 'text', total: 10 }, 'count_unavailable', 'unavailable'],
         [{ status: 'ok', accuracy: 'exact', scope: 'message_text', total: 10 }, 'count_unavailable', 'unavailable'],
         [{ status: 'ok', accuracy: 'exact', total: 10 }, 'count_unavailable', 'unavailable'],
+        // The route rejected the rendered request body (over the hard limit):
+        // reported as its own unmet prerequisite, not looped as a failure.
+        [{ status: 'unavailable', reason: 'invalid_request' }, 'request_too_large', 'unavailable'],
         [{ status: 'ok', accuracy: 'exact', scope: 'request', total: 69000 }, 'over_budget', 'failure'],
     ]) {
         const { runner, log } = stuck(count);
@@ -634,6 +637,15 @@ test('admission needs a whole-request count within the budget', async () => {
         assert.equal(result.error, false);
     }
     assert.equal(blind.runner.status().consecutiveFailures, 0);
+    const tooLarge = harness({ count: { status: 'unavailable', reason: 'invalid_request' } });
+    for (let round = 0; round < 4; round += 1) {
+        const result = await tooLarge.runner.run();
+        assert.equal(result.kind, 'request_too_large');
+        assert.equal(result.stop, 'unavailable');
+        assert.equal(result.error, false);
+    }
+    assert.equal(tooLarge.runner.status().consecutiveFailures, 0);
+    assert.equal(tooLarge.log.requests.length, 0);
     // Exactly at the budget (count + 2048 output reserve) is admitted.
     const edge = stuck({ status: 'ok', accuracy: 'exact', scope: 'request', total: 70000 - 2048 });
     assert.equal((await edge.runner.run()).ran, 2);

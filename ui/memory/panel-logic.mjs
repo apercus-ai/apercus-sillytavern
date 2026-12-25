@@ -549,6 +549,7 @@ export function validateStateConfigDraft(draft) {
 const STATE_STOP_TEXT = Object.freeze({
     count_unavailable: '拿不到完整请求的计数，状态分析没运行。',
     over_budget: '要分析的内容超过了一次请求的预算，状态分析没运行。可以试试把分析间隔调小。',
+    request_too_large: '这一段的内容超过了记忆后台请求的上限，状态分析没运行。把分析间隔调小就能继续。',
 });
 // Said after the progress line while the last run that analyzed something was
 // admitted on an approximate count.

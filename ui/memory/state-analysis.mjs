@@ -513,6 +513,12 @@ export function createStateAnalysisRunner(deps) {
         if (!count || count.status !== 'ok' || !ADMITTED_COUNT_ACCURACY.includes(count.accuracy)
             || count.scope !== 'request'
             || !isNonNegativeInteger(count.total)) {
+            // The route rejected the request body itself (over the hard
+            // content/total limit): the same window would fail forever, so it
+            // is reported as its own unmet prerequisite.
+            if (count && count.status === 'unavailable' && count.reason === 'invalid_request') {
+                return { ok: false, kind: 'request_too_large' };
+            }
             return { ok: false, kind: 'count_unavailable' };
         }
         if (count.total + outputReserveTokens > context.requestTokenBudget) {
@@ -642,7 +648,7 @@ export function createStateAnalysisRunner(deps) {
                     result.kind = outcome.reason;
                     break;
                 }
-                if (outcome.kind === 'count_unavailable') {
+                if (outcome.kind === 'count_unavailable' || outcome.kind === 'request_too_large') {
                     // An unmet prerequisite, not a failed analysis: nothing was
                     // sent, so it counts toward no threshold.
                     result.stop = 'unavailable';
