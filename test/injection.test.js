@@ -38,6 +38,20 @@ test('all event sources are injected when they fit the independent caps', () => 
     assert.deepEqual(result.droppedEventIds, []);
 });
 
+test('omitted caps use the defaults: 16 messages and 24000 tokens', () => {
+    const fits = I.planRecallInjection({ events: [event('e1', Array(16).fill(100), 100)] });
+    assert.equal(fits.ok, true);
+    assert.equal(fits.maxInjectMessages, 16);
+    assert.equal(fits.maxInjectTokens, 24000);
+    assert.equal(fits.selected[0].mode, 'sources');
+
+    const tooManyMessages = I.planRecallInjection({ events: [event('e1', Array(17).fill(100), 100)] });
+    assert.equal(tooManyMessages.selected[0].mode, 'summary');
+
+    const tooManyTokens = I.planRecallInjection({ events: [event('e1', [24001], 100)] });
+    assert.equal(tooManyTokens.selected[0].mode, 'summary');
+});
+
 test('event falls back to its summary when sources do not fit', () => {
     const result = I.planRecallInjection({
         events: [event('e1', [2000, 2000], 300)],

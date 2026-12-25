@@ -31,6 +31,14 @@
  *   custom_include_body and merges tool-declaration keys into the request copy's
  *   custom_exclude_body at CHAT_COMPLETION_SETTINGS_READY. No fallback list, no
  *   silent default, and preset edits never trigger a model call.
+ * - Memory panel: summary events are read-only. The character roster, the
+ *   analysis settings and the summary settings are written to the chat's own
+ *   chat_metadata (apercus_memory.characters, apercus_memory.config,
+ *   apercus_state) through saveMetadata. State
+ *   analysis is triggered after a generation and only sends once it has both a
+ *   request budget and a whole-request count (exact or approximate): it counts
+ *   through the plugin /memory/count route, then sends the very same request through
+ *   /memory/chat, with the model selected for the plugin.
  * - All remote strings are assigned with textContent. No HTML string sinks,
  *   no browser storage, and no credentials or raw keys are persisted.
  */
@@ -43,6 +51,9 @@ import { getContext } from '../../../extensions.js';
 import { saveSettings as nativeSaveSettings } from '../../../../script.js';
 import * as L from './logic.mjs';
 import * as MP from './memory/panel-logic.mjs';
+import { createMemoryRequestHooks } from './memory/request-hooks.mjs';
+import { readRequestTokenBudget } from './memory/state-store.mjs';
+import { createStatePanel } from './state-panel.js';
 
 const ROUTE = '/api/plugins/apercus-gateway';
 const STATUS_KEYS = L.STATUS_PROTOCOLS;
@@ -182,6 +193,8 @@ const injectedExcludeBodies = new WeakMap();
 let ctx = null;
 let els = null;
 let memEls = null;
+let statePanel = null;
+let memoryHooks = null;
 let infoDialog = null;
 let infoOpener = null;
 let evaluateSeq = 0;
@@ -618,35 +631,8 @@ function buildMemoryPanel() {
     const entriesNote = h('p', 'ag-note');
     const entriesList = h('div', 'ag-list');
 
-    const configTitle = h('h5', 'ag-section-title', '摘要设置');
-    const configNote = h('p', 'ag-note', '配置存储尚未接通：设置暂不可修改。');
-    const form = h('div', 'ag-form');
-    const draft = MP.defaultConfigDraft();
-    const inputs = {};
-    for (const field of MP.CONFIG_FIELDS) {
-        const row = h('label', 'ag-field');
-        row.append(h('span', 'ag-field-label', field.label));
-        let input;
-        if (field.kind === 'boolean') {
-            input = document.createElement('input');
-            input.type = 'checkbox';
-            input.checked = draft[field.key] === true;
-        } else if (field.kind === 'text') {
-            input = document.createElement('textarea');
-            input.rows = 4;
-            input.value = draft[field.key];
-        } else {
-            input = document.createElement('input');
-            input.type = 'text';
-            input.inputMode = 'decimal';
-            input.value = draft[field.key];
-        }
-        input.disabled = true;
-        input.id = `apercus_memory_${field.key}`;
-        inputs[field.key] = input;
-        row.append(input);
-        form.append(row);
-    }
+    // 长期状态区（状态行、人物名册、分析设置、摘要设置）由 state-panel.js 填充。
+    const stateMount = h('div');
 
     const assistantRow = h('div', 'ag-actions');
     const assistantButton = h('button', 'menu_button ag-btn', '记忆助手');
@@ -656,11 +642,11 @@ function buildMemoryPanel() {
     assistantRow.append(assistantButton, assistantNote);
 
     const boundary = h('p', 'ag-boundary');
-    boundary.textContent = '只读展示当前聊天中的记忆数据；不写 SillyTavern 设置或 secret。';
+    boundary.textContent = '摘要事件只读展示；摘要设置、人物名册与分析设置写入当前聊天的 chat_metadata。不写 SillyTavern 设置或 secret。';
 
     section.append(header, statusLine, recallLine, compressionLine,
         entriesTitle, entriesNote, entriesList,
-        configTitle, configNote, form,
+        stateMount,
         assistantRow, boundary);
 
     memEls = {
@@ -670,11 +656,72 @@ function buildMemoryPanel() {
         compressionLine,
         entriesNote,
         entriesList,
-        inputs,
+        stateMount,
         assistantButton,
         assistantNote,
     };
     return section;
+}
+
+function liveContext() {
+    // Read the live context: a chat switch replaces chat and chat_metadata.
+    const context = typeof getContext === 'function' ? getContext() : ctx;
+    return isPlainObj(context) ? context : null;
+}
+
+function currentRequestTokenBudget() {
+    return readRequestTokenBudget(liveContext()?.chatMetadata);
+}
+
+function buildStatePanel() {
+    if (!memEls) return;
+    // 数 token 与状态分析都走插件自己的两条固定路由；模型取 B3 模型选择写入的
+    // custom_model（与 /plan 同一个来源）。拿不到数或请求失败时钩子如实回答，
+    // 运行器因此不发请求或不算成功。
+    memoryHooks = createMemoryRequestHooks({
+        request,
+        currentModel: currentPlanModel,
+        onLoginInvalid: async (result) => {
+            if (!isLoginInvalidResult(result)) return;
+            // 与 /plan 相同的处置（见 requestPlan）：先强制清空 Custom URL，
+            // 再刷新状态。
+            await clearCustomUrlAfterLoginClear(true);
+            reportLoginInvalid((message) => agToast('warning', message));
+        },
+    });
+    statePanel = createStatePanel({
+        h,
+        clear,
+        toast: agToast,
+        getMetadata: () => {
+            const metadata = liveContext()?.chatMetadata;
+            return isPlainObj(metadata) ? metadata : null;
+        },
+        getChat: () => {
+            const chat = liveContext()?.chat;
+            return Array.isArray(chat) ? chat : [];
+        },
+        getChatKey: () => {
+            const context = liveContext();
+            return context ? `${context.groupId}|${context.chatId}` : '';
+        },
+        getEntries: () => {
+            const memory = readMemory();
+            return isPlainObj(memory) && Array.isArray(memory.entries) ? memory.entries : [];
+        },
+        // 请求预算是摘要配置里的字段，存在当前聊天的 chat_metadata.apercus_memory.config。
+        // 没有或数值不合法时返回空：运行器因此不数也不发，不伪造上限。
+        getRequestTokenBudget: currentRequestTokenBudget,
+        getAnalysisProfile: () => {
+            const profile = liveContext()?.extensionSettings?.apercus_state_profile?.analysisProfile;
+            return isPlainObj(profile) && typeof profile.text === 'string' ? profile.text : '';
+        },
+        save: async () => {
+            await liveContext().saveMetadata();
+        },
+        ...memoryHooks,
+    });
+    memEls.stateMount.append(statePanel.root);
 }
 
 function readMemory() {
@@ -715,8 +762,9 @@ function refreshMemory() {
         : `共 ${view.total} 条${view.invalid > 0 ? ` · 忽略 ${view.invalid} 条无效数据` : ''}`;
 
     memEls.statusLine.textContent = memory
-        ? '记忆数据来自当前聊天（只读）。写操作与配置保存在接通前不可用。'
-        : '记忆功能尚未接通：当前聊天没有记忆数据。';
+        ? '摘要事件来自当前聊天。'
+        : '当前聊天还没有摘要事件。';
+    if (statePanel) statePanel.refresh();
 }
 
 function buildQuickButton() {
@@ -958,11 +1006,21 @@ function attach() {
     built.root.append(buildMemoryPanel());
     settings.append(built.root);
     els = built;
+    buildStatePanel();
 
     const events = (ctx && ctx.eventTypes) || {};
     if (ctx && ctx.eventSource && typeof ctx.eventSource.on === 'function') {
         for (const name of ['CHAT_CHANGED', 'CHAT_LOADED', 'MESSAGE_SENT', 'MESSAGE_RECEIVED', 'GENERATION_ENDED']) {
             if (events[name]) ctx.eventSource.on(events[name], refreshMemory);
+        }
+        // 长期状态：切聊或加载聊天后丢弃在途结果；生成结束后按间隔触发一次分析。
+        for (const name of ['CHAT_CHANGED', 'CHAT_LOADED']) {
+            if (events[name]) ctx.eventSource.on(events[name], () => statePanel && statePanel.chatChanged());
+        }
+        if (events.GENERATION_ENDED) {
+            ctx.eventSource.on(events.GENERATION_ENDED, () => {
+                if (statePanel) void statePanel.afterGeneration();
+            });
         }
     }
     refreshMemory();

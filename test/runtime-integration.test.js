@@ -21,7 +21,7 @@ function readyRecall(id = 'r1', epoch = 1) {
     return Recall.settleSearchResult(searching, {
         requestId: id,
         epoch,
-        matches: [{ id: 'e1' }],
+        matches: [{ id: '1-1', sources: [{ messageid: 0, hash: '0123456789abcdef' }] }],
     }).recall;
 }
 

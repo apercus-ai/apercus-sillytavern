@@ -10,7 +10,6 @@ let Runtime;
 let V;
 let Presence;
 let Guard;
-let Input;
 let Recall;
 
 before(async () => {
@@ -18,7 +17,6 @@ before(async () => {
     V = await import(pathToFileURL(path.join(__dirname, '..', 'ui', 'memory', 'visibility.mjs')).href);
     Presence = await import(pathToFileURL(path.join(__dirname, '..', 'ui', 'memory', 'presence.mjs')).href);
     Guard = await import(pathToFileURL(path.join(__dirname, '..', 'ui', 'memory', 'state-guard.mjs')).href);
-    Input = await import(pathToFileURL(path.join(__dirname, '..', 'ui', 'memory', 'state-input.mjs')).href);
     Recall = await import(pathToFileURL(path.join(__dirname, '..', 'ui', 'memory', 'recall.mjs')).href);
 });
 
@@ -29,13 +27,12 @@ test('presence scanning mounts only present character state, rescans on swipe, c
         mes: '小爱，早上好', extra: {}, send_date: 1,
     });
     const firstAssistant = st.makeAssistantMessage('早上好');
-    firstAssistant.original_avatar = 'alice.png';
     st.chat.push(firstAssistant);
 
     const characters = [
-        { avatar: 'alice.png', name: 'Alice', aliases: ['小爱'] },
-        { avatar: 'bob.png', name: 'Bob', aliases: ['老鲍'] },
-        { avatar: 'carol.png', name: 'Carol' },
+        { id: 'alice00001', name: 'Alice', aliases: ['小爱'], alwaysInject: false },
+        { id: 'bob000001', name: 'Bob', aliases: ['老鲍'], alwaysInject: false },
+        { id: 'carol00001', name: 'Carol', aliases: [], alwaysInject: true },
     ];
     let stateScans = 0;
     const provider = {
@@ -47,16 +44,13 @@ test('presence scanning mounts only present character state, rescans on swipe, c
         getStateBlocks: () => {
             stateScans += 1;
             const visible = V.filterVisibleStoryMessages(st.chat).messages;
-            const found = Presence.findPresentCharacters({
-                messages: visible.map((message) => ({
-                    text: message.mes,
-                    npc: message.original_avatar ?? null,
-                })),
+            const found = Presence.selectStateTargets({
+                messages: visible.map((message) => ({ text: message.mes, name: message.name })),
                 characters,
             });
             assert.equal(found.ok, true);
             const blocks = {};
-            for (const avatar of found.present) blocks[avatar] = `STATE ${avatar}`;
+            for (const id of found.targets) blocks[id] = `STATE ${id}`;
             return blocks;
         },
     };
@@ -70,18 +64,21 @@ test('presence scanning mounts only present character state, rescans on swipe, c
 
     await st.generate({ type: 'normal', userText: '老鲍你好', replyText: '你好' });
     assert.deepEqual(promptsAtReady[0], {
-        'apercus_state_alice.png': 'STATE alice.png',
-        'apercus_state_bob.png': 'STATE bob.png',
+        'apercus_state_alice00001': 'STATE alice00001',
+        'apercus_state_bob000001': 'STATE bob000001',
+        'apercus_state_carol00001': 'STATE carol00001',
     });
     assert.equal(stateScans, 1);
 
-    // Removing Bob's mention and swiping must clear Bob and keep only Alice.
+    // Removing Bob's mention and swiping must clear Bob; the always-inject
+    // character stays mounted every turn.
     st.chat[2].mes = '只是普通聊天';
     await st.generate({ type: 'swipe', replyText: '另一版回复' });
     assert.deepEqual(promptsAtReady[1], {
-        'apercus_state_alice.png': 'STATE alice.png',
+        'apercus_state_alice00001': 'STATE alice00001',
+        'apercus_state_carol00001': 'STATE carol00001',
     });
-    assert.equal(st.extensionPrompts['apercus_state_bob.png'].value, '');
+    assert.equal(st.extensionPrompts['apercus_state_bob000001'].value, '');
     assert.equal(stateScans, 2);
 
     await st.generate({ type: 'quiet' });
@@ -99,21 +96,10 @@ test('state analysis snapshot guard catches edit, delete, rev, epoch and active 
     st.addAssistantMessage('字'.repeat(850));
 
     const visible = V.filterVisibleStoryMessages(st.chat).messages;
-    const analysisMessages = Input.buildStateAnalysisMessages(visible.map((message, index) => ({
-        messageid: index,
-        text: message.mes,
-        role: message.is_user ? 'user' : 'assistant',
-    })));
-    assert.equal(analysisMessages.ok, true);
-    assert.equal(analysisMessages.messages.length, 3);
-    assert.equal(analysisMessages.messages[2].truncated, true);
-    assert.equal(Array.from(analysisMessages.messages[2].text).length, 800);
-
     const rawViews = visible.map((message, index) => ({
         messageid: index,
         text: message.mes,
         role: message.is_user ? 'user' : 'assistant',
-        npc: null,
     }));
     const built = await Guard.buildAnalysisSnapshot(rawViews);
     assert.equal(built.ok, true);
@@ -141,7 +127,6 @@ test('state analysis snapshot guard catches edit, delete, rev, epoch and active 
         messageid: index,
         text: st.chat[index].mes,
         role: st.chat[index].is_user ? 'user' : 'assistant',
-        npc: null,
     })));
     assert.equal(Guard.guardAnalysisWriteback({
         request,
@@ -153,7 +138,6 @@ test('state analysis snapshot guard catches edit, delete, rev, epoch and active 
         messageid: index,
         text: message.mes,
         role: message.is_user ? 'user' : 'assistant',
-        npc: null,
     })));
     assert.equal(Guard.guardAnalysisWriteback({
         request,
@@ -166,7 +150,7 @@ test('recall invalidation after chat switch matches the recalled state', () => {
     const ready = Recall.settleSearchResult(searching, {
         requestId: 'r1',
         epoch: 1,
-        matches: [{ id: 'e1' }],
+        matches: [{ id: '1-1', sources: [{ messageid: 0, hash: '0123456789abcdef' }] }],
     }).recall;
     const invalidated = Recall.invalidateRecall(ready);
     assert.equal(invalidated.status, 'empty');

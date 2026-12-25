@@ -5,8 +5,8 @@
  * valid entries and current token counts before passing events here.
  */
 
-export const DEFAULT_MAX_INJECT_MESSAGES = 8;
-export const DEFAULT_MAX_INJECT_TOKENS = 3000;
+export const DEFAULT_MAX_INJECT_MESSAGES = 16;
+export const DEFAULT_MAX_INJECT_TOKENS = 24000;
 
 function isNonNegativeInteger(value) {
     return Number.isInteger(value) && value >= 0;

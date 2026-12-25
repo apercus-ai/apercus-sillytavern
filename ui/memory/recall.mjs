@@ -5,7 +5,9 @@
  * owns the clock, requestId generation, and actual prompt injection.
  */
 
-export const RECALL_STATUSES = Object.freeze(['searching', 'ready', 'empty', 'timeout']);
+import { validateRecall, RECALL_STATUSES } from './entry-schema.mjs';
+
+export { RECALL_STATUSES };
 
 function isEpoch(value) {
     return Number.isInteger(value) && value >= 0;
@@ -13,15 +15,6 @@ function isEpoch(value) {
 
 function isRequestId(value) {
     return typeof value === 'string' && value.length > 0;
-}
-
-function validMatches(matches) {
-    if (!Array.isArray(matches)) return false;
-    return matches.every((match) => (
-        match !== null && typeof match === 'object' && !Array.isArray(match)
-        && typeof match.id === 'string' && match.id.length > 0
-        && (match.sources === undefined || Array.isArray(match.sources))
-    ));
 }
 
 function cloneWith(recall, patch) {
@@ -74,9 +67,17 @@ export function settleSearchResult(recall, result) {
         return { applied: false, recall };
     }
     if (!isRequestId(result.requestId) || !isEpoch(result.epoch)
-        || !validMatches(result.matches)) {
+        || !Array.isArray(result.matches)) {
         return { applied: false, recall };
     }
+    const checked = validateRecall({
+        status: result.matches.length > 0 ? 'ready' : 'empty',
+        requestId: result.requestId,
+        epoch: result.epoch,
+        matches: result.matches,
+        consumed: false,
+    });
+    if (!checked.ok) return { applied: false, recall };
     if (result.requestId !== recall.requestId || result.epoch !== recall.epoch) {
         return { applied: false, recall };
     }

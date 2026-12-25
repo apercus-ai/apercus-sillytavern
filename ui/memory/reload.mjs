@@ -19,7 +19,6 @@ function validSource(source) {
     if (!isMessageId(source.messageid)) return false;
     if (typeof source.hash !== 'string' || source.hash.length === 0) return false;
     if (typeof source.role !== 'string' || source.role.length === 0) return false;
-    if (source.npc !== undefined && source.npc !== null && typeof source.npc !== 'string') return false;
     return true;
 }
 
@@ -35,18 +34,12 @@ function validMessage(message) {
     if (!isMessageId(message.messageid)) return false;
     if (typeof message.hash !== 'string' || message.hash.length === 0) return false;
     if (typeof message.role !== 'string' || message.role.length === 0) return false;
-    if (message.npc !== undefined && message.npc !== null && typeof message.npc !== 'string') return false;
     return true;
-}
-
-function normalizeNpc(value) {
-    return value === undefined || value === null ? null : value;
 }
 
 function sameIdentity(source, message) {
     return source.hash === message.hash
-        && source.role === message.role
-        && normalizeNpc(source.npc) === normalizeNpc(message.npc);
+        && source.role === message.role;
 }
 
 export function classifyReloadEntry(entry, messages) {

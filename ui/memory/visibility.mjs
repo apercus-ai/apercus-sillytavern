@@ -14,7 +14,6 @@ function isSource(value) {
     if (!isMessageId(value.messageid)) return false;
     if (typeof value.hash !== 'string' || value.hash.length === 0) return false;
     if (typeof value.role !== 'string' || value.role.length === 0) return false;
-    if (value.npc !== undefined && value.npc !== null && typeof value.npc !== 'string') return false;
     return true;
 }
 
@@ -23,19 +22,13 @@ function isMessage(value) {
     if (!isMessageId(value.messageid)) return false;
     if (typeof value.hash !== 'string' || value.hash.length === 0) return false;
     if (typeof value.role !== 'string' || value.role.length === 0) return false;
-    if (value.npc !== undefined && value.npc !== null && typeof value.npc !== 'string') return false;
     if (typeof value.is_system !== 'boolean') return false;
     return true;
 }
 
-function normalizeNpc(value) {
-    return value === undefined || value === null ? null : value;
-}
-
 function sameIdentity(source, message) {
     return source.hash === message.hash
-        && source.role === message.role
-        && normalizeNpc(source.npc) === normalizeNpc(message.npc);
+        && source.role === message.role;
 }
 
 function sameSourceAtPosition(source, message) {
@@ -73,7 +66,7 @@ function validEntry(entry) {
  * returned as `missing`.
  *
  * @param {{id:string,status:string,rev:number,sources:Array<object>}} entry
- * @param {Array<{messageid:number,hash:string,role:string,npc?:string,is_system:boolean}>} messages
+ * @param {Array<{messageid:number,hash:string,role:string,is_system:boolean}>} messages
  */
 export function classifyEntrySources(entry, messages) {
     if (!validEntry(entry)) return { ok: false, reason: 'entry_invalid' };
@@ -99,7 +92,7 @@ export function classifyEntrySources(entry, messages) {
 
     const positionsByIdentity = new Map();
     for (const message of messages) {
-        const key = `${message.hash}\u0000${message.role}\u0000${normalizeNpc(message.npc) ?? ''}`;
+        const key = `${message.hash}\u0000${message.role}`;
         if (!positionsByIdentity.has(key)) positionsByIdentity.set(key, []);
         positionsByIdentity.get(key).push(message.messageid);
     }
@@ -107,7 +100,7 @@ export function classifyEntrySources(entry, messages) {
     const candidateSets = [];
     for (const index of moved) {
         const source = entry.sources[index];
-        const key = `${source.hash}\u0000${source.role}\u0000${normalizeNpc(source.npc) ?? ''}`;
+        const key = `${source.hash}\u0000${source.role}`;
         const positions = positionsByIdentity.get(key);
         if (!positions || positions.length === 0) {
             return { ok: true, kind: 'missing', mapping: null, byId };
@@ -258,11 +251,11 @@ export function applyHideReadback(entry, readback) {
 
 /**
  * Mark an entry stale after an edit/swipe or coordinate ambiguity and clear its
- * plugin-hidden flags. Optional current identities update hash/role/npc in the
+ * plugin-hidden flags. Optional current identities update hash/role in the
  * same source order without changing messageid.
  *
  * @param {object} entry
- * @param {Array<{hash:string,role:string,npc?:string}>} [currentIdentities]
+ * @param {Array<{hash:string,role:string}>} [currentIdentities]
  */
 export function markEntryStale(entry, currentIdentities = null) {
     if (!validEntry(entry)) return { ok: false, reason: 'entry_invalid' };
@@ -273,8 +266,7 @@ export function markEntryStale(entry, currentIdentities = null) {
         for (let index = 0; index < currentIdentities.length; index += 1) {
             const identity = currentIdentities[index];
             if (!identity || typeof identity.hash !== 'string' || identity.hash.length === 0
-                || typeof identity.role !== 'string' || identity.role.length === 0
-                || (identity.npc !== undefined && identity.npc !== null && typeof identity.npc !== 'string')) {
+                || typeof identity.role !== 'string' || identity.role.length === 0) {
                 return { ok: false, reason: `currentIdentity_${index}_invalid` };
             }
         }
@@ -287,7 +279,6 @@ export function markEntryStale(entry, currentIdentities = null) {
             ...(identity ? {
                 hash: identity.hash,
                 role: identity.role,
-                ...(identity.npc === undefined ? {} : { npc: identity.npc }),
             } : {}),
             hiddenByMemory: false,
         };

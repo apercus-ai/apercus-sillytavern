@@ -23,11 +23,11 @@ export const INJECTION_PROMPT_CONFIG = Object.freeze({
 
 const KNOWN_MODES = new Set(['normal', 'swipe', 'continue', 'regenerate', 'quiet', 'impersonate']);
 
-export function statePromptKey(avatar) {
-    if (typeof avatar !== 'string' || avatar.length === 0 || /[\u0000-\u001f]/.test(avatar)) {
+export function statePromptKey(id) {
+    if (typeof id !== 'string' || id.length === 0 || /[\u0000-\u001f]/.test(id)) {
         return null;
     }
-    return `${STATE_PROMPT_PREFIX}${avatar}`;
+    return `${STATE_PROMPT_PREFIX}${id}`;
 }
 
 export function createInjectionState() {
@@ -47,8 +47,8 @@ function isValidState(state) {
     if (!state || typeof state !== 'object' || Array.isArray(state)) return false;
     if (!(state.stateBlocks instanceof Map)) return false;
     if (state.recallBlock !== null && typeof state.recallBlock !== 'string') return false;
-    for (const [avatar, block] of state.stateBlocks) {
-        if (statePromptKey(avatar) === null || typeof block !== 'string') return false;
+    for (const [id, block] of state.stateBlocks) {
+        if (statePromptKey(id) === null || typeof block !== 'string') return false;
     }
     return typeof state.armedRecall === 'boolean'
         && typeof state.awaitingUserMessage === 'boolean'
@@ -72,8 +72,8 @@ function cloneState(state) {
 }
 
 function clearOpsForMounted(state, ops) {
-    for (const avatar of state.stateBlocks.keys()) {
-        const key = statePromptKey(avatar);
+    for (const id of state.stateBlocks.keys()) {
+        const key = statePromptKey(id);
         if (key) ops.push({ action: 'clear', key });
     }
     state.stateBlocks = new Map();
@@ -81,43 +81,43 @@ function clearOpsForMounted(state, ops) {
 
 function normalizeBlocks(blocks) {
     const map = new Map();
-    const put = (avatar, block) => {
-        if (statePromptKey(avatar) === null) return false;
+    const put = (id, block) => {
+        if (statePromptKey(id) === null) return false;
         if (typeof block !== 'string') return false;
         // An empty block means nothing to mount yet (not analysed), not a
         // reason to suppress recall injection or the other characters.
-        if (block.length > 0) map.set(avatar, block);
+        if (block.length > 0) map.set(id, block);
         return true;
     };
     if (blocks instanceof Map) {
-        for (const [avatar, block] of blocks) {
-            if (!put(avatar, block)) return null;
+        for (const [id, block] of blocks) {
+            if (!put(id, block)) return null;
         }
         return map;
     }
     if (!blocks || typeof blocks !== 'object' || Array.isArray(blocks)) return null;
-    for (const [avatar, block] of Object.entries(blocks)) {
-        if (!put(avatar, block)) return null;
+    for (const [id, block] of Object.entries(blocks)) {
+        if (!put(id, block)) return null;
     }
     return map;
 }
 
 /**
- * Reconcile mounted state blocks to the desired avatar->block map.
- * Emits clears for removed avatars and sets for every desired block.
+ * Reconcile mounted state blocks to the desired id->block map.
+ * Emits clears for removed ids and sets for every desired block.
  */
 function reconcileStateBlocks(state, desired, ops) {
-    for (const avatar of [...state.stateBlocks.keys()]) {
-        if (!desired.has(avatar)) {
-            const key = statePromptKey(avatar);
+    for (const id of [...state.stateBlocks.keys()]) {
+        if (!desired.has(id)) {
+            const key = statePromptKey(id);
             if (key) ops.push({ action: 'clear', key });
-            state.stateBlocks.delete(avatar);
+            state.stateBlocks.delete(id);
         }
     }
-    for (const [avatar, block] of desired) {
-        const key = statePromptKey(avatar);
+    for (const [id, block] of desired) {
+        const key = statePromptKey(id);
         ops.push({ action: 'set', key, block });
-        state.stateBlocks.set(avatar, block);
+        state.stateBlocks.set(id, block);
     }
 }
 
@@ -151,8 +151,8 @@ export function beginGeneration(state, input = {}) {
             if (next.recallBlock !== null) {
                 suspendOps.push({ action: 'clear', key: RECALL_PROMPT_KEY });
             }
-            for (const avatar of next.stateBlocks.keys()) {
-                const key = statePromptKey(avatar);
+            for (const id of next.stateBlocks.keys()) {
+                const key = statePromptKey(id);
                 if (key) suspendOps.push({ action: 'clear', key });
             }
             next.suspended = true;
@@ -329,8 +329,8 @@ export function endGeneration(state, input = {}) {
         if (next.recallBlock !== null) {
             ops.push({ action: 'set', key: RECALL_PROMPT_KEY, block: next.recallBlock });
         }
-        for (const [avatar, block] of next.stateBlocks) {
-            const key = statePromptKey(avatar);
+        for (const [id, block] of next.stateBlocks) {
+            const key = statePromptKey(id);
             if (key) ops.push({ action: 'set', key, block });
         }
         next.suspended = false;

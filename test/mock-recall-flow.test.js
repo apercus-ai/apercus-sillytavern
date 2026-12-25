@@ -35,12 +35,12 @@ function makeChatWithHiddenFloors() {
 
 const entries = [
     {
-        id: 'e1', status: 'ok', rev: 1, s: '旧日事件摘要',
-        sources: [{ messageid: 0, hash: 'h0', role: 'assistant', npc: null, hiddenByMemory: true }],
+        id: '1-1', status: 'ok', rev: 1, s: '旧日事件摘要',
+        sources: [{ messageid: 0, hash: '0000000000000000', role: 'assistant', hiddenByMemory: true }],
     },
     {
-        id: 'e2', status: 'ok', rev: 1, s: '邻楼摘要',
-        sources: [{ messageid: 1, hash: 'h1', role: 'assistant', npc: null, hiddenByMemory: true }],
+        id: '1-2', status: 'ok', rev: 1, s: '邻楼摘要',
+        sources: [{ messageid: 1, hash: '0000000000000001', role: 'assistant', hiddenByMemory: true }],
     },
 ];
 
@@ -57,8 +57,8 @@ function createRecallProvider(st, options = {}) {
         recallWrites: [],
         chatResets: 0,
     };
-    const candidates = options.candidates ?? [{ id: 'e1', sources: [{ messageid: 0 }] }];
-    const summaries = options.summaries ?? { e1: '旧日事件摘要' };
+    const candidates = options.candidates ?? [{ id: '1-1', sources: [{ messageid: 0 }] }];
+    const summaries = options.summaries ?? { '1-1': '旧日事件摘要' };
 
     function setRecallLocal(next) {
         recall = next;
@@ -68,7 +68,10 @@ function createRecallProvider(st, options = {}) {
     function makeMatches(resolvedEvents) {
         return resolvedEvents.map((event) => ({
             id: event.eventId,
-            sources: event.messageids.map((messageid) => ({ messageid, hash: `h${messageid}` })),
+            sources: event.messageids.map((messageid) => ({
+                messageid,
+                hash: messageid.toString(16).padStart(16, '0'),
+            })),
         }));
     }
 
@@ -77,7 +80,7 @@ function createRecallProvider(st, options = {}) {
         let events = [];
         if (parsed.ok) {
             const resolved = Resolve.resolveRecallMatches({
-                messageids: parsed.messageids,
+                ids: parsed.ids,
                 candidates,
             });
             if (resolved.ok) events = resolved.events;
@@ -94,7 +97,7 @@ function createRecallProvider(st, options = {}) {
     function runSearchScript(requestId, epoch) {
         let budget = SearchBudget.createSearchBudget();
         const steps = options.steps ?? ['tool', 'final'];
-        const finalText = options.finalText ?? '{"messageids":[0,999]}';
+        const finalText = options.finalText ?? '{"ids":["1-1","9-9"]}';
         for (const step of steps) {
             if (!SearchBudget.canStartSearchRequest(budget)) break;
             const consumed = SearchBudget.consumeSearchRequest(budget);
@@ -305,7 +308,7 @@ test('searching recall injects neutral hint across a round, then injects ready r
     assert.equal(p.log.builds, 0);
     assert.equal(st.extensionPrompts.apercus_recall.value, '');
 
-    const resolved = p.resolvePending('{"messageids":[0,0]}');
+    const resolved = p.resolvePending('{"ids":["1-1"]}');
     assert.equal(resolved.applied, true);
     assert.equal(p.getRecall().status, 'ready');
     assert.equal(p.getRecall().consumed, false);
@@ -337,7 +340,7 @@ test('timeout discards late result, empty output consumes, chat reset drops in-f
     const late = Recall.settleSearchResult(p.getRecall(), {
         requestId: p.getRecall().requestId,
         epoch: p.getRecall().epoch,
-        matches: [{ id: 'e1', sources: [{ messageid: 0, hash: 'h0' }] }],
+        matches: [{ id: '1-1', sources: [{ messageid: 0, hash: '0000000000000000' }] }],
     });
     assert.equal(late.applied, false);
     assert.equal(p.getRecall().status, 'timeout');
@@ -354,7 +357,7 @@ test('timeout discards late result, empty output consumes, chat reset drops in-f
         chunks: ['答三<!--apercus-recall-->'],
     });
     assert.equal(p.getRecall().status, 'searching');
-    const empty = p.resolvePending('{"messageids":[999]}');
+    const empty = p.resolvePending('{"ids":["9-9"]}');
     assert.equal(empty.applied, true);
     assert.equal(p.getRecall().status, 'empty');
     assert.equal(p.getRecall().consumed, true);
@@ -384,7 +387,7 @@ test('ready recall whose events are all dropped becomes empty+consumed without i
     const ready = Recall.settleSearchResult(searching, {
         requestId: 'req-drop',
         epoch: 1,
-        matches: [{ id: 'e1', sources: [{ messageid: 0, hash: 'h0' }] }],
+        matches: [{ id: '1-1', sources: [{ messageid: 0, hash: '0000000000000000' }] }],
     }).recall;
     const p = createRecallProvider(st, {
         recall: ready,

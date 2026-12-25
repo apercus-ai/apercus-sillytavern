@@ -12,10 +12,10 @@ before(async () => {
 });
 
 const config = {
-    contextTokenBudget: 70000,
+    contextTokenBudget: 63000,
     compressionTriggerRatio: 0.95,
-    compressionTargetTokens: 45000,
-    requestTokenBudget: 65536,
+    compressionTargetTokens: 40000,
+    requestTokenBudget: 70000,
 };
 
 function messages(count, tokensEach = 3000) {
@@ -72,17 +72,17 @@ test('triggered round plans whole-floor batches, calls the model per batch and a
 
     assert.equal(result.ok, true);
     assert.equal(result.triggered, true);
-    assert.equal(result.plan.keepCount, 10);
-    assert.equal(result.plan.compressCount, 10);
-    assert.equal(result.availableTokens, 23488);
+    assert.equal(result.plan.keepCount, 8);
+    assert.equal(result.plan.compressCount, 12);
+    assert.equal(result.availableTokens, 27952);
     assert.equal(result.batchesPlanned, 2);
     assert.equal(result.batchesRun, 2);
     assert.equal(result.pausedByFailure, false);
     assert.equal(result.failures.length, 0);
 
     assert.equal(ctx.requests.length, 2);
-    assert.deepEqual(ctx.requests[0].messageids, [0, 1, 2, 3, 4, 5, 6]);
-    assert.deepEqual(ctx.requests[1].messageids, [7, 8, 9]);
+    assert.deepEqual(ctx.requests[0].messageids, [0, 1, 2, 3, 4, 5, 6, 7, 8]);
+    assert.deepEqual(ctx.requests[1].messageids, [9, 10, 11]);
     assert.equal(ctx.applied.length, 2);
 });
 
@@ -94,8 +94,8 @@ test('stale events are ordered before floors and run as their own batch', async 
     assert.equal(result.ok, true);
     assert.equal(result.batchesPlanned, 3);
     assert.deepEqual(ctx.requests[0].messageids, [100]);
-    assert.deepEqual(ctx.requests[1].messageids, [0, 1, 2, 3, 4, 5, 6]);
-    assert.deepEqual(ctx.requests[2].messageids, [7, 8, 9]);
+    assert.deepEqual(ctx.requests[1].messageids, [0, 1, 2, 3, 4, 5, 6, 7, 8]);
+    assert.deepEqual(ctx.requests[2].messageids, [9, 10, 11]);
 });
 
 test('below the trigger no model request is made and every floor is kept', async () => {
@@ -135,7 +135,7 @@ test('invalid output twice records a failure, pauses and stops later batches', a
     assert.equal(ctx.summaryCalls, 2);
     assert.equal(ctx.failures.length, 1);
     assert.equal(ctx.failures[0].kind, 'invalid_output');
-    assert.deepEqual(ctx.failures[0].batch.messageids, [0, 1, 2, 3, 4, 5, 6]);
+    assert.deepEqual(ctx.failures[0].batch.messageids, [0, 1, 2, 3, 4, 5, 6, 7, 8]);
 });
 
 test('hook exceptions are recorded as failures instead of escaping', async () => {

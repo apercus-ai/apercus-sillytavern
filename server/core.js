@@ -12,6 +12,10 @@
 //     全部在门户目标 https://gateway.apercus.ai，Bearer 插件登录凭据，不用于 /v1 数据面。
 //   - GET /catalog/models 与 GET /api/user/balance 旧直连已删除（B3 改走查询面）。
 //   - POST /plan（B2 防截断分节）转发到数据面 /v1/chat/completions（v1.32 冻结面）。
+//   - POST /memory/chat（记忆后台请求）同样转发到数据面 /v1/chat/completions。
+//   - POST /memory/count（预检计数）转发到数据面的 /v1/chat/completions/count
+//     （网关契约 data-8：v2.05 新增，v2.06 / v2.07 修订）。插件只取自己要的字段；
+//     上游侧的任何失败都按「拿不到数」回答，不假装数到了。
 //   - docs/api/api.md connect §0（v1.35 草稿）：/api/connect/* 与 /api/plugin/* 在
 //     门户目标 https://gateway.apercus.ai。
 // 因此规划走数据面常量、连接/查询面走门户常量；全部为编译期常量，
@@ -41,10 +45,27 @@ const PLAN_PROMPT_MAX = 32768;
 // maxBytes（默认 512KiB）。
 const PLAN_MAX_BYTES = 64 * 1024;
 const APPLY_MODEL_BODY_MAX = 16 * 1024;
+// 记忆后台请求：请求体是 {model, messages}。状态分析一次读最多 30 楼，加名册、
+// 状态块与分析画像；CJK 按 UTF-8 约 3 字节/字符，体上限取 1 MiB。
+const MEMORY_COUNT_PATH = '/v1/chat/completions/count';
+const MEMORY_TEMPERATURE = 0.2;
+// 输出上限等于记忆模块的输出预留（2048）：预算判断「输入 + 2048 ≤ 请求预算」
+// 据此成立，请求方不能改。
+const MEMORY_MAX_TOKENS = 2048;
+const MEMORY_MODEL_MAX = 512;
+const MEMORY_MESSAGES_MAX = 64;
+const MEMORY_CONTENT_MAX = 131072;
+const MEMORY_CONTENT_TOTAL_MAX = 262144;
+const MEMORY_MAX_BYTES = 1024 * 1024;
 
+// 记忆后台请求没有交互时限，但服务端仍要有界：长输入加推理模型的余量。
+const DEFAULT_MEMORY_TIMEOUT_MS = 60000;
+const DEFAULT_MEMORY_COUNT_TIMEOUT_MS = 15000;
 const DEFAULT_CONNECT_TIMEOUT_MS = 8000;
 const DEFAULT_MAX_BYTES = 512 * 1024;
 const DEFAULT_PLAN_RATE_LIMIT_PER_MINUTE = 6;
+const DEFAULT_MEMORY_CHAT_RATE_LIMIT_PER_MINUTE = 30;
+const DEFAULT_MEMORY_COUNT_RATE_LIMIT_PER_MINUTE = 30;
 const DEFAULT_APPLY_MODEL_RATE_LIMIT_PER_MINUTE = 10;
 const DEFAULT_QUERY_RATE_LIMIT_PER_MINUTE = 60;
 const DEFAULT_RELEASE_RATE_LIMIT_PER_MINUTE = 30;
@@ -75,9 +96,11 @@ const MESSAGE_NOT_CONNECTED = '尚未完成 Apercus 网关账户绑定。';
 const MESSAGE_LOGIN_INVALID = '登录已失效或已撤销，请重新连接 Apercus 网关。';
 const MESSAGE_INVALID_REQUEST = '请求体仅接受 model 与 prompt 两个非空字符串字段。';
 const MESSAGE_APPLY_MODEL_INVALID = '请求体仅接受 model 非空字符串与 switchSource 布尔值。';
+const MESSAGE_MEMORY_INVALID = '请求体仅接受 model 与 messages 两个字段；messages 每项只含 role 与 content。';
 const MESSAGE_UPSTREAM = '网关暂时不可用，请稍后重试。';
 const MESSAGE_BINDING_INVALIDATED = '绑定凭据失效（key 已重置或登录已撤销），请重新连接网关。';
 const MESSAGE_RATE_LIMITED = '请求过于频繁，请稍后重试。';
+const MESSAGE_TIMEOUT = '网关响应超时，请稍后重试。';
 const MESSAGE_INVALID = '网关返回了无法识别的响应。';
 const MESSAGE_INTERNAL = '网关插件内部错误。';
 const MESSAGE_CUSTOM_WRITE_FAILED = '网关 key 未能写入酒馆 Custom 源，模型接入未应用。';
@@ -210,10 +233,12 @@ function hostNotAllowed() { return new GatewayError(403, 'host_not_allowed', MES
 function bindingConflict() { return new GatewayError(409, 'not_connected', MESSAGE_BINDING_CONFLICT); }
 function invalidRequest() { return new GatewayError(422, 'invalid_request', MESSAGE_INVALID_REQUEST); }
 function invalidApplyModelRequest() { return new GatewayError(422, 'invalid_request', MESSAGE_APPLY_MODEL_INVALID); }
+function invalidMemoryRequest() { return new GatewayError(422, 'invalid_request', MESSAGE_MEMORY_INVALID); }
 function notConnected() { return new GatewayError(409, 'not_connected', MESSAGE_NOT_CONNECTED); }
 function loginInvalid() { return new GatewayError(409, 'not_connected', MESSAGE_LOGIN_INVALID); }
 function upstreamUnavailable() { return new GatewayError(502, 'upstream_unavailable', MESSAGE_UPSTREAM); }
 function bindingInvalidated() { return new GatewayError(502, 'binding_invalidated', MESSAGE_BINDING_INVALIDATED); }
+function upstreamTimeout() { return new GatewayError(504, 'upstream_timeout', MESSAGE_TIMEOUT); }
 function invalidResponse() { return new GatewayError(502, 'upstream_invalid_response', MESSAGE_INVALID); }
 function customSourceWriteFailed() { return new GatewayError(502, 'custom_source_write_failed', MESSAGE_CUSTOM_WRITE_FAILED); }
 function customTargetMismatch() { return new GatewayError(422, 'invalid_request', MESSAGE_CUSTOM_TARGET_NOT_GATEWAY); }
@@ -696,13 +721,130 @@ function validateApplyModelBody(payload) {
     return { model, switchSource: payload.switchSource };
 }
 
+// 记忆后台请求严格白名单：恰好 {"model": 非空 string, "messages": [{role, content}]}。
+// role 只收 system / user / assistant；content 必须是非空字符串。未知字段、类型错、
+// 条数或长度超限一律 422。只回传校验过的字段，不把入口对象直接转给上游。
+function validateMemoryBody(payload) {
+    if (!isPlainObject(payload)) throw invalidMemoryRequest();
+    const keys = Object.keys(payload);
+    if (keys.length !== 2 || !keys.includes('model') || !keys.includes('messages')) {
+        throw invalidMemoryRequest();
+    }
+    const model = payload.model;
+    if (typeof model !== 'string' || model.length === 0 || model.length > MEMORY_MODEL_MAX) {
+        throw invalidMemoryRequest();
+    }
+    const messages = payload.messages;
+    if (!Array.isArray(messages) || messages.length === 0 || messages.length > MEMORY_MESSAGES_MAX) {
+        throw invalidMemoryRequest();
+    }
+    let total = 0;
+    const checked = [];
+    for (const item of messages) {
+        if (!isPlainObject(item)) throw invalidMemoryRequest();
+        const itemKeys = Object.keys(item);
+        if (itemKeys.length !== 2 || !itemKeys.includes('role') || !itemKeys.includes('content')) {
+            throw invalidMemoryRequest();
+        }
+        const { role, content } = item;
+        if (role !== 'system' && role !== 'user' && role !== 'assistant') throw invalidMemoryRequest();
+        if (typeof content !== 'string' || content.length === 0 || content.length > MEMORY_CONTENT_MAX) {
+            throw invalidMemoryRequest();
+        }
+        total += content.length;
+        checked.push({ role, content });
+    }
+    if (total > MEMORY_CONTENT_TOTAL_MAX) throw invalidMemoryRequest();
+    return { model, messages: checked };
+}
+
+// 以下取值对照网关契约 data-8（docs/api/api.md，v2.07）。rough 不是网关的取值，
+// 是插件给「不认识的 accuracy」留的保守落点。
+const COUNT_OBJECT = 'chat.completions.count';
+const COUNT_ACCURACY_VALUES = ['exact', 'approx', 'rough'];
+const COUNT_SCOPE_VALUES = ['request', 'text'];
+// 网关只在 approx 且实测无负偏差（或厂商声明保守上界）时给 upper；exact 恒不附。
+const COUNT_BOUND_VALUE = 'upper';
+const COUNT_INPUT_TOKENS_MAX = 2147483647;
+const COUNT_TOKENIZER_KEYS = ['id', 'family', 'encoding', 'version'];
+// 这三类上游失败在预检计数里不是路由错误，而是「拿不到数」：200 + unavailable。
+const COUNT_SOFT_REASONS = Object.freeze({
+    upstream_timeout: 'count_timeout',
+    upstream_unavailable: 'count_failed',
+    upstream_invalid_response: 'count_invalid_response',
+});
+
+function countUnavailable(model, reason) {
+    return { status: 'unavailable', model, reason };
+}
+
+// 网关的非 200 状态码 → 插件的不可用原因。不读上游错误体，只按状态码归类。
+// 404 是模型不存在或没有可用通道；网关版本早于该端点时未知路由也是 404，
+// 会落进同一类。504 是网关等计数来源超时。
+function countReasonForStatus(status) {
+    if (status === 504) return 'count_timeout';
+    if (status === 400 || status === 404 || status === 413 || status === 422) return 'count_unsupported';
+    if (status === 403) return 'count_forbidden';
+    if (status === 429) return 'count_rate_limited';
+    return 'count_failed';
+}
+
+function clipCountText(value, maxLength) {
+    return typeof value === 'string' ? value.slice(0, maxLength) : '';
+}
+
+// 网关预检计数的返回 → 插件投影。只取白名单字段；不合约的形态按「拿不到数」
+// 处理，不抛错、不回显上游正文。不认识的 accuracy / scope 往保守方向落。
+// model 一律回请求里的那个，不回显上游的字符串。
+function normalizeCountResult(payload, model) {
+    const invalid = () => countUnavailable(model, 'count_invalid_response');
+    if (!isPlainObject(payload) || payload.object !== COUNT_OBJECT) return invalid();
+    const total = payload.input_tokens;
+    if (!Number.isInteger(total) || total < 0 || total > COUNT_INPUT_TOKENS_MAX) return invalid();
+    const source = isPlainObject(payload.tokenizer) ? payload.tokenizer : {};
+    const tokenizer = {};
+    for (const key of COUNT_TOKENIZER_KEYS) {
+        tokenizer[key] = clipCountText(source[key], 128);
+    }
+    const result = {
+        status: 'ok',
+        model,
+        total,
+        accuracy: COUNT_ACCURACY_VALUES.includes(payload.accuracy) ? payload.accuracy : 'rough',
+        scope: COUNT_SCOPE_VALUES.includes(payload.scope) ? payload.scope : 'text',
+        countedBy: typeof payload.counted_by === 'string' && payload.counted_by.length > 0
+            ? payload.counted_by.slice(0, 64)
+            : 'unknown',
+        tokenizer,
+    };
+    if (payload.bound === COUNT_BOUND_VALUE) result.bound = COUNT_BOUND_VALUE;
+    if (payload.converted === true) result.converted = true;
+    return result;
+}
+
 // 单次上游调用：200 → {payload}；其他状态码 → {status}（不读也不回显正文）；
 // 网络错误、运行时或网络层产生的超时、正文超限、坏 JSON → 抛 GatewayError。
 // 不设插件侧超时，fetch 不带 signal：超时表现为 fetch 或读正文时抛出的运行时
 // 错误，与连接失败一并映射 upstream_unavailable。TLS 一律 Node fetch 默认校验。
+// options.timeoutMs 只供记忆后台请求在实现批内沿用既有超时（v0.6 前）；/plan 不传。
 async function postPlanOnce(url, binding, payload, options) {
+    const timeoutMs = options && options.timeoutMs;
+    let controller = null;
+    let timer;
+    let timedOut = false;
+    let timeoutPromise = null;
+    if (timeoutMs !== undefined) {
+        controller = new AbortController();
+        timeoutPromise = new Promise((_, reject) => {
+            timer = setTimeout(() => {
+                timedOut = true;
+                controller.abort();
+                reject(upstreamTimeout());
+            }, timeoutMs);
+        });
+    }
     try {
-        const response = await options.fetchImpl(url, {
+        const requestOptions = {
             method: 'POST',
             redirect: 'error',
             headers: {
@@ -711,7 +853,10 @@ async function postPlanOnce(url, binding, payload, options) {
                 authorization: `Bearer ${binding}`,
             },
             body: JSON.stringify(payload),
-        });
+        };
+        if (controller) requestOptions.signal = controller.signal;
+        const request = Promise.resolve().then(() => options.fetchImpl(url, requestOptions));
+        const response = await (timeoutPromise ? Promise.race([request, timeoutPromise]) : request);
         if (!response) {
             throw upstreamUnavailable();
         }
@@ -720,7 +865,9 @@ async function postPlanOnce(url, binding, payload, options) {
             cancelBodyQuietly(response);
             return { status: response.status };
         }
-        const text = await readBoundedBody(response, options.maxBytes);
+        const text = await (timeoutPromise
+            ? Promise.race([readBoundedBody(response, options.maxBytes), timeoutPromise])
+            : readBoundedBody(response, options.maxBytes));
         let parsed;
         try {
             parsed = JSON.parse(text);
@@ -732,7 +879,12 @@ async function postPlanOnce(url, binding, payload, options) {
         if (error instanceof GatewayError) {
             throw error;
         }
+        if (timedOut) {
+            throw upstreamTimeout();
+        }
         throw upstreamUnavailable();
+    } finally {
+        if (timer) clearTimeout(timer);
     }
 }
 
@@ -752,6 +904,55 @@ async function postPlan(url, binding, payload, options) {
     return outcome.payload;
 }
 
+// 网络错误/超时/上游 5xx 恰好重试一次；4xx 与其他形态不重试，全部按现有固定错误风格映射。
+async function postPlanWithRetry(url, binding, payload, options) {
+    let attempt = 0;
+    while (attempt < 2) {
+        attempt += 1;
+        let error = null;
+        let outcome = null;
+        try {
+            outcome = await postPlanOnce(url, binding, payload, options);
+        } catch (caught) {
+            error = caught;
+        }
+        const retryable = error
+            ? error instanceof GatewayError
+                && (error.code === 'upstream_unavailable' || error.code === 'upstream_timeout')
+            : typeof outcome.status === 'number' && outcome.status >= 500 && outcome.status <= 599;
+        if (retryable && attempt === 1) continue;
+        if (error) throw error;
+        if (typeof outcome.status === 'number') {
+            if (outcome.status === 401) {
+                throw bindingInvalidated();
+            }
+            throw upstreamUnavailable();
+        }
+        return outcome.payload;
+    }
+    throw upstreamUnavailable();
+}
+
+// 预检计数：重试口径与 postPlanWithRetry 相同（网络/超时/5xx 恰好一次），差别在
+// 非 200 不折叠成 502，而是带回状态码 {status}，由调用方归类为不可用原因。
+// 数据面 401 同样抛 binding_invalidated，交给 key 刷新流程。
+async function postCountWithRetry(url, binding, payload, options) {
+    for (let attempt = 1; attempt <= 2; attempt += 1) {
+        try {
+            const outcome = await postPlanOnce(url, binding, payload, options);
+            if (Object.hasOwn(outcome, 'payload')) return outcome;
+            if (outcome.status === 401) throw bindingInvalidated();
+            if (attempt === 1 && outcome.status >= 500 && outcome.status <= 599) continue;
+            return outcome;
+        } catch (error) {
+            const retryable = error instanceof GatewayError
+                && (error.code === 'upstream_unavailable' || error.code === 'upstream_timeout');
+            if (!retryable || attempt === 2) throw error;
+        }
+    }
+    throw upstreamUnavailable();
+}
+
 // 只取 choices[0].message.content；其余字段一概不出口。
 function extractPlanText(payload) {
     if (!isPlainObject(payload) || !Array.isArray(payload.choices) || payload.choices.length === 0) {
@@ -767,11 +968,19 @@ function extractPlanText(payload) {
 function createCore(deps) {
     const readBinding = deps && deps.readBinding;
     const fetchImpl = (deps && deps.fetchImpl) || globalThis.fetch;
+    const memoryTimeoutMs = (deps && deps.memoryTimeoutMs) || DEFAULT_MEMORY_TIMEOUT_MS;
+    const memoryCountTimeoutMs = (deps && deps.memoryCountTimeoutMs) || DEFAULT_MEMORY_COUNT_TIMEOUT_MS;
     const connectTimeoutMs = (deps && deps.connectTimeoutMs) || DEFAULT_CONNECT_TIMEOUT_MS;
     const maxBytes = (deps && deps.maxBytes) || DEFAULT_MAX_BYTES;
     const planRateLimitPerMinute = deps && deps.planRateLimitPerMinute !== undefined
         ? deps.planRateLimitPerMinute
         : DEFAULT_PLAN_RATE_LIMIT_PER_MINUTE;
+    const memoryChatRateLimitPerMinute = deps && deps.memoryChatRateLimitPerMinute !== undefined
+        ? deps.memoryChatRateLimitPerMinute
+        : DEFAULT_MEMORY_CHAT_RATE_LIMIT_PER_MINUTE;
+    const memoryCountRateLimitPerMinute = deps && deps.memoryCountRateLimitPerMinute !== undefined
+        ? deps.memoryCountRateLimitPerMinute
+        : DEFAULT_MEMORY_COUNT_RATE_LIMIT_PER_MINUTE;
     const applyModelRateLimitPerMinute = deps && deps.applyModelRateLimitPerMinute !== undefined
         ? deps.applyModelRateLimitPerMinute
         : DEFAULT_APPLY_MODEL_RATE_LIMIT_PER_MINUTE;
@@ -893,6 +1102,12 @@ function createCore(deps) {
     if (typeof fetchImpl !== 'function') {
         throw new TypeError('createCore requires a fetch implementation');
     }
+    if (!Number.isInteger(memoryTimeoutMs) || memoryTimeoutMs <= 0) {
+        throw new TypeError('memoryTimeoutMs must be a positive integer');
+    }
+    if (!Number.isInteger(memoryCountTimeoutMs) || memoryCountTimeoutMs <= 0) {
+        throw new TypeError('memoryCountTimeoutMs must be a positive integer');
+    }
     if (!Number.isInteger(connectTimeoutMs) || connectTimeoutMs <= 0) {
         throw new TypeError('connectTimeoutMs must be a positive integer');
     }
@@ -901,6 +1116,12 @@ function createCore(deps) {
     }
     if (!Number.isInteger(planRateLimitPerMinute) || planRateLimitPerMinute <= 0) {
         throw new TypeError('planRateLimitPerMinute must be a positive integer');
+    }
+    if (!Number.isInteger(memoryChatRateLimitPerMinute) || memoryChatRateLimitPerMinute <= 0) {
+        throw new TypeError('memoryChatRateLimitPerMinute must be a positive integer');
+    }
+    if (!Number.isInteger(memoryCountRateLimitPerMinute) || memoryCountRateLimitPerMinute <= 0) {
+        throw new TypeError('memoryCountRateLimitPerMinute must be a positive integer');
     }
     if (!Number.isInteger(queryRateLimitPerMinute) || queryRateLimitPerMinute <= 0) {
         throw new TypeError('queryRateLimitPerMinute must be a positive integer');
@@ -918,6 +1139,8 @@ function createCore(deps) {
         throw new TypeError('now must be a function returning epoch milliseconds');
     }
     const takePlanToken = createPlanRateLimiter(planRateLimitPerMinute, now, RATE_WINDOW_MS);
+    const takeMemoryChatToken = createPlanRateLimiter(memoryChatRateLimitPerMinute, now, RATE_WINDOW_MS);
+    const takeMemoryCountToken = createPlanRateLimiter(memoryCountRateLimitPerMinute, now, RATE_WINDOW_MS);
     const takeApplyToken = createPlanRateLimiter(applyModelRateLimitPerMinute, now, RATE_WINDOW_MS);
     const takeQueryToken = createQueryRateLimiter(queryRateLimitPerMinute, now, RATE_WINDOW_MS);
     const takeReleaseToken = createPlanRateLimiter(releaseRateLimitPerMinute, now, RATE_WINDOW_MS);
@@ -2968,11 +3191,7 @@ function createCore(deps) {
 
     // B2 防截断分节规划：固定转发数据面 /v1/chat/completions；请求体、上游响应体、
     // 绑定 key 一律不落日志。未连接时 readBinding 恒空 → 恒 409 not_connected（预期 fail-closed）。
-    //
-    // key 重置自动刷新：数据面 401（invalid_key / key 重置）且记录带 login_credential
-    // 时，经查询面 GET /api/plugin/me/key 取当前 key，信封刷新成功后再发一次上游；
-    // 这一次不再刷新、不再重发。查询面 401（P3 起）属登录失效，与数据面 key 401
-    // 区分：前者刷新也不会成功，最终按固定 502 返回，不把两类混成一个用户提示。
+    // 数据面 401 的 key 刷新见 callDataPlane。
     async function planHandler(req, res) {
         try {
             assertAllowedHost(req, allowedHosts);
@@ -2996,94 +3215,161 @@ function createCore(deps) {
                 fetchImpl,
                 maxBytes,
             };
-            let upstream;
-            try {
-                upstream = await postPlan(
-                    `${DATA_ORIGIN}${PLAN_CHAT_COMPLETIONS_PATH}`,
-                    binding.key,
-                    payload,
-                    planOptions,
-                );
-            } catch (error) {
-                const keyInvalidated = error instanceof GatewayError && error.code === 'binding_invalidated';
-                if (!keyInvalidated
-                    || !refreshKey
-                    || typeof binding.loginCredential !== 'string'
-                    || binding.loginCredential.length === 0) {
-                    throw error;
-                }
-                let refreshed;
-                try {
-                    refreshed = await gatewayClient.fetchMeKey(binding.loginCredential);
-                } catch (refreshError) {
-                    // 查询面 401 = 登录凭据失效，刷新 key 不会成功：清本地登录并
-                    // 返回 409 引导重新连接（与数据面 key 401 的刷新路径区分）。
-                    if (refreshError && refreshError.unauthorized === true) {
-                        // 处置必须与查询面一致：有在途连接时延迟清算，由连接收尾
-                        // 或下一次调用补判（当场清会作废另一标签紧接着落地的
-                        // approved）。
-                        //
-                        // connectStarting 期间也要登记：那条 401 可能是重新授权
-                        // 撤旧凭据的预期结果，不能丢——连接落点不再拒装会话，
-                        // 记录会留在原处由收尾补判（成功换绑时 writeApprovedFor
-                        // 自己删掉它，失败收尾时 settle 兑现它）。
-                        const root = directories.root;
-                        if (epochFor(root) !== planEpoch) throw bindingConflict();
-                        // 复核与清理放在同一把锁里：在途连接可能恰好在这一刻开始
-                        // （/connect 先占 connectStarting 再发上游），锁外判完再进
-                        // invalidateLogin 会把它撞掉。锁内重判 connectStarting/
-                        // connectSession 后，再决定登记延迟失效还是当场清。
-                        const outcome = await withRootLock(root, async () => {
-                            if (epochFor(root) !== planEpoch) return 'conflict';
-                            if (isLogoutInFlight(root)) return 'conflict';
-                            if (connectSessionFor(root) !== null || connectStarting.has(root)) {
-                                deferredInvalidation.set(root, binding.loginCredential);
-                                return 'conflict';
-                            }
-                            // 已在锁内，直接调用无锁体（withRootLock 不可重入）。
-                            return invalidateLoginLocked(directories, binding.loginCredential, planEpoch);
-                        });
-                        if (outcome === 'conflict') throw bindingConflict();
-                        if (outcome === 'read_failed'
-                            && epochFor(root) === planEpoch
-                            && !deferredInvalidation.has(root)) {
-                            // 复读暂时失败：既没清也没记，这条失效会凭空消失，
-                            // 读盘恢复后 /status 又会把已废凭据报成 authorized。
-                            // 登记给下一次收尾重判。期间重绑过就作废（这条 401
-                            // 属于旧绑定），且不得覆盖当前凭据的有效记录。
-                            deferredInvalidation.set(root, binding.loginCredential);
-                        }
-                        throw loginInvalid();
-                    }
-                    throw error;
-                }
-                // S3/F3：查询面取新 key 期间 logout / 登录失效 / 新 approved 可能
-                // 发生；世代变了就不写信封（绝不让慢请求把已退出的登录或上一
-                // 账号的 key 重新激活）。
-                if (epochFor(directories.root) !== planEpoch) throw bindingConflict();
-                let refreshOutcome = { envelope: false, custom: false, conflict: false };
-                try {
-                    refreshOutcome = await refreshBindingLocked(
-                        directories,
-                        refreshed.key,
-                        refreshed.username,
-                        { expectedLoginCredential: binding.loginCredential },
-                        planEpoch,
-                    );
-                } catch {
-                    refreshOutcome = { envelope: false, custom: false, conflict: false };
-                }
-                if (refreshOutcome.conflict) throw bindingConflict();
-                if (!refreshOutcome.envelope) throw error;
-                // Custom 同步失败只是 best-effort：信封已刷新，重发仍用新 key。
-                // 新 key 双写成功：只重发一次；仍失败 → 固定 502（不循环刷新）。
-                upstream = await postPlan(
-                    `${DATA_ORIGIN}${PLAN_CHAT_COMPLETIONS_PATH}`,
-                    refreshed.key,
-                    payload,
-                    planOptions,
-                );
+            const upstream = await callDataPlane(directories, binding, planEpoch, (key) => postPlan(
+                `${DATA_ORIGIN}${PLAN_CHAT_COMPLETIONS_PATH}`,
+                key,
+                payload,
+                planOptions,
+            ));
+            sendJson(res, 200, { text: extractPlanText(upstream) });
+        } catch (error) {
+            sendError(res, error);
+        }
+    }
+
+    // 数据面调用的统一入口（/plan、/memory/chat、/memory/count 共用）：send(key)
+    // 负责真正调用上游，数据面 401 时抛 binding_invalidated。
+    //
+    // key 重置自动刷新：数据面 401（invalid_key / key 重置）且记录带 login_credential
+    // 时，经查询面 GET /api/plugin/me/key 取当前 key，信封刷新成功后再重试
+    // 一次上游。查询面 401（P3 起）属登录失效，与数据面 key 401 区分：前者刷新
+    // 也不会成功，最终按固定 409 返回，不把两类混成一个用户提示。
+    async function callDataPlane(directories, binding, dataEpoch, send) {
+        try {
+            return await send(binding.key);
+        } catch (error) {
+            const keyInvalidated = error instanceof GatewayError && error.code === 'binding_invalidated';
+            if (!keyInvalidated
+                || !refreshKey
+                || typeof binding.loginCredential !== 'string'
+                || binding.loginCredential.length === 0) {
+                throw error;
             }
+            let refreshed;
+            try {
+                refreshed = await gatewayClient.fetchMeKey(binding.loginCredential);
+            } catch (refreshError) {
+                // 查询面 401 = 登录凭据失效，刷新 key 不会成功：清本地登录并
+                // 返回 409 引导重新连接（与数据面 key 401 的刷新路径区分）。
+                if (refreshError && refreshError.unauthorized === true) {
+                    // 处置必须与查询面一致：有在途连接时延迟清算，由连接收尾
+                    // 或下一次调用补判（当场清会作废另一标签紧接着落地的
+                    // approved）。
+                    //
+                    // connectStarting 期间也要登记：那条 401 可能是重新授权
+                    // 撤旧凭据的预期结果，不能丢——连接落点不再拒装会话，
+                    // 记录会留在原处由收尾补判（成功换绑时 writeApprovedFor
+                    // 自己删掉它，失败收尾时 settle 兑现它）。
+                    const root = directories.root;
+                    if (epochFor(root) !== dataEpoch) throw bindingConflict();
+                    // 复核与清理放在同一把锁里：在途连接可能恰好在这一刻开始
+                    // （/connect 先占 connectStarting 再发上游），锁外判完再进
+                    // invalidateLogin 会把它撞掉。锁内重判 connectStarting/
+                    // connectSession 后，再决定登记延迟失效还是当场清。
+                    const outcome = await withRootLock(root, async () => {
+                        if (epochFor(root) !== dataEpoch) return 'conflict';
+                        if (isLogoutInFlight(root)) return 'conflict';
+                        if (connectSessionFor(root) !== null || connectStarting.has(root)) {
+                            deferredInvalidation.set(root, binding.loginCredential);
+                            return 'conflict';
+                        }
+                        // 已在锁内，直接调用无锁体（withRootLock 不可重入）。
+                        return invalidateLoginLocked(directories, binding.loginCredential, dataEpoch);
+                    });
+                    if (outcome === 'conflict') throw bindingConflict();
+                    if (outcome === 'read_failed'
+                        && epochFor(root) === dataEpoch
+                        && !deferredInvalidation.has(root)) {
+                        // 复读暂时失败：既没清也没记，这条失效会凭空消失，
+                        // 读盘恢复后 /status 又会把已废凭据报成 authorized。
+                        // 登记给下一次收尾重判。期间重绑过就作废（这条 401
+                        // 属于旧绑定），且不得覆盖当前凭据的有效记录。
+                        deferredInvalidation.set(root, binding.loginCredential);
+                    }
+                    throw loginInvalid();
+                }
+                throw error;
+            }
+            // S3/F3：查询面取新 key 期间 logout / 登录失效 / 新 approved 可能
+            // 发生；世代变了就不写信封（绝不让慢请求把已退出的登录或上一
+            // 账号的 key 重新激活）。
+            if (epochFor(directories.root) !== dataEpoch) throw bindingConflict();
+            let refreshOutcome = { envelope: false, custom: false, conflict: false };
+            try {
+                refreshOutcome = await refreshBindingLocked(
+                    directories,
+                    refreshed.key,
+                    refreshed.username,
+                    { expectedLoginCredential: binding.loginCredential },
+                    dataEpoch,
+                );
+            } catch {
+                refreshOutcome = { envelope: false, custom: false, conflict: false };
+            }
+            if (refreshOutcome.conflict) throw bindingConflict();
+            if (!refreshOutcome.envelope) throw error;
+            // Custom 同步失败只是 best-effort：信封已刷新，重试仍用新 key。
+            // 新 key 双写成功：只重试一次；仍失败 → 固定 502（不循环刷新）。
+            return await send(refreshed.key);
+        }
+    }
+
+    // 记忆后台请求的公共前置，顺序与 /plan 相同：Host、身份、同源、限流（先于读
+    // body 与上游调用）、绑定、epoch，最后才读并校验请求体。未连接时不解析请求体。
+    async function memoryAdmission(req, takeToken) {
+        assertAllowedHost(req, allowedHosts);
+        const directories = planRequireDirectories(req);
+        assertSameOrigin(req);
+        takeToken(directories.root);
+        const binding = await resolveBindingRecordFor(directories);
+        const epoch = epochFor(directories.root);
+        const rawBody = await readPlanBody(req, MEMORY_MAX_BYTES, invalidMemoryRequest);
+        return { directories, binding, epoch, body: validateMemoryBody(rawBody) };
+    }
+
+    // 预检计数：把将要发送的 {model, messages} 原样交给网关数，只带回输入 token
+    // 数与计数来源，不发送模型请求。上游侧的失败不是路由错误而是「拿不到数」，
+    // 一律 200 + {status:'unavailable'}；只有路由自身的前置错误才走 HTTP 错误码。
+    async function memoryCountHandler(req, res) {
+        try {
+            const { directories, binding, epoch, body } = await memoryAdmission(req, takeMemoryCountToken);
+            const url = `${DATA_ORIGIN}${MEMORY_COUNT_PATH}`;
+            const countOptions = { fetchImpl, timeoutMs: memoryCountTimeoutMs, maxBytes };
+            let result;
+            try {
+                const outcome = await callDataPlane(directories, binding, epoch, (key) => postCountWithRetry(url, key, body, countOptions));
+                result = Object.hasOwn(outcome, 'payload')
+                    ? normalizeCountResult(outcome.payload, body.model)
+                    : countUnavailable(body.model, countReasonForStatus(outcome.status));
+            } catch (error) {
+                const soft = error instanceof GatewayError && Object.hasOwn(COUNT_SOFT_REASONS, error.code);
+                if (!soft) throw error;
+                result = countUnavailable(body.model, COUNT_SOFT_REASONS[error.code]);
+            }
+            sendJson(res, 200, result);
+        } catch (error) {
+            sendError(res, error);
+        }
+    }
+
+    // 记忆后台模型请求：固定转发数据面 /v1/chat/completions，采样参数由服务端写死；
+    // 请求体、上游响应体、绑定 key 一律不落日志。
+    async function memoryChatHandler(req, res) {
+        try {
+            const { directories, binding, epoch, body } = await memoryAdmission(req, takeMemoryChatToken);
+            const payload = {
+                model: body.model,
+                messages: body.messages,
+                temperature: MEMORY_TEMPERATURE,
+                max_tokens: MEMORY_MAX_TOKENS,
+            };
+            const chatOptions = { fetchImpl, timeoutMs: memoryTimeoutMs, maxBytes };
+            const upstream = await callDataPlane(directories, binding, epoch, (key) => postPlanWithRetry(
+                `${DATA_ORIGIN}${PLAN_CHAT_COMPLETIONS_PATH}`,
+                key,
+                payload,
+                chatOptions,
+            ));
             sendJson(res, 200, { text: extractPlanText(upstream) });
         } catch (error) {
             sendError(res, error);
@@ -3145,6 +3431,8 @@ function createCore(deps) {
         modelHealth: modelHealthHandler,
         login: loginHandler,
         plan: planHandler,
+        memoryCount: memoryCountHandler,
+        memoryChat: memoryChatHandler,
         applyModel: applyModelHandler,
         connect: connectHandler,
         connectStatus: connectStatusHandler,
@@ -3164,6 +3452,8 @@ function createCore(deps) {
         router.get('/model-health', handlers.modelHealth);
         router.post('/login', handlers.login);
         router.post('/plan', handlers.plan);
+        router.post('/memory/count', handlers.memoryCount);
+        router.post('/memory/chat', handlers.memoryChat);
         router.post('/apply-model', handlers.applyModel);
         router.post('/connect', handlers.connect);
         router.get('/connect/status', handlers.connectStatus);

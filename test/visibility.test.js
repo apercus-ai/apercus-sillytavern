@@ -16,7 +16,6 @@ function source(messageid, overrides = {}) {
         messageid,
         hash: `h${messageid}`,
         role: 'assistant',
-        npc: 'A.png',
         hiddenByMemory: true,
         ...overrides,
     };
@@ -27,7 +26,6 @@ function message(messageid, overrides = {}) {
         messageid,
         hash: `h${messageid}`,
         role: 'assistant',
-        npc: 'A.png',
         is_system: true,
         ...overrides,
     };
@@ -160,13 +158,13 @@ test('hide readback only sets hiddenByMemory on sources read back as hidden', ()
 test('markEntryStale updates identities, clears hidden flags, and increments rev', () => {
     const result = V.markEntryStale(
         entry('e1', [source(0, { hiddenByMemory: true })], { rev: 2 }),
-        [{ hash: 'new-hash', role: 'assistant', npc: 'B.png' }],
+        [{ hash: 'new-hash', role: 'assistant' }],
     );
     assert.equal(result.ok, true);
     assert.equal(result.entry.status, 'stale');
     assert.equal(result.entry.rev, 3);
     assert.equal(result.entry.sources[0].hash, 'new-hash');
-    assert.equal(result.entry.sources[0].npc, 'B.png');
+    assert.equal(Object.hasOwn(result.entry.sources[0], 'npc'), false);
     assert.equal(result.entry.sources[0].hiddenByMemory, false);
 });
 

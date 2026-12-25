@@ -9,12 +9,12 @@
 export const TOKEN_ROUNDING_UNIT = 512;
 
 export const BUDGET_DEFAULTS = Object.freeze({
-    contextTokenBudget: 70000,
-    requestTokenBudget: 65536,
+    contextTokenBudget: 63000,
+    requestTokenBudget: 70000,
     compressionTriggerRatio: 0.95,
-    compressionTargetTokens: 45000,
-    maxInjectMessages: 8,
-    maxInjectTokens: 3000,
+    compressionTargetTokens: 40000,
+    maxInjectMessages: 16,
+    maxInjectTokens: 24000,
     draftTokens: 512,
     maxCompressionBatches: 5,
 });

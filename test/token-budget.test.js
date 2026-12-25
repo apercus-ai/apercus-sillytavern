@@ -16,7 +16,7 @@ test('roundTo512 rounds to the nearest 512 token unit', () => {
     assert.equal(B.roundTo512(255), 0);
     assert.equal(B.roundTo512(256), 512);
     assert.equal(B.roundTo512(768), 1024);
-    assert.equal(B.roundTo512(66500), 66560);
+    assert.equal(B.roundTo512(59850), 59904);
     assert.equal(B.roundTo512(-1), null);
     assert.equal(B.roundTo512(1.5), null);
 });
@@ -39,25 +39,25 @@ test('estimateNextRequest sums the four documented components', () => {
     });
 });
 
-test('default trigger is 70000 * 0.95 = 66500', () => {
+test('default trigger is 63000 * 0.95 = 59850', () => {
     const base = {
         fixedTokens: 0,
         recallReserve: 0,
         draftTokens: 0,
-        contextTokenBudget: 70000,
+        contextTokenBudget: 63000,
         compressionTriggerRatio: 0.95,
-        compressionTargetTokens: 45000,
+        compressionTargetTokens: 40000,
     };
 
-    const below = B.planCompression({ ...base, messages: [{ messageid: 0, tokens: 66499 }] });
+    const below = B.planCompression({ ...base, messages: [{ messageid: 0, tokens: 59849 }] });
     assert.equal(below.ok, true);
     assert.equal(below.triggered, false);
     assert.equal(below.compressCount, 0);
 
-    const at = B.planCompression({ ...base, messages: [{ messageid: 0, tokens: 66500 }] });
+    const at = B.planCompression({ ...base, messages: [{ messageid: 0, tokens: 59850 }] });
     assert.equal(at.ok, true);
     assert.equal(at.triggered, true);
-    assert.equal(at.trigger, 66500);
+    assert.equal(at.trigger, 59850);
 });
 
 test('whole-floor retention uses 512 rounding and fixed injections', () => {
@@ -70,19 +70,19 @@ test('whole-floor retention uses 512 rounding and fixed injections', () => {
         messages,
         recallReserve: 3000,
         draftTokens: 512,
-        contextTokenBudget: 70000,
+        contextTokenBudget: 63000,
         compressionTriggerRatio: 0.95,
-        compressionTargetTokens: 45000,
+        compressionTargetTokens: 40000,
     });
 
     assert.equal(result.ok, true);
     assert.equal(result.triggered, true);
-    assert.equal(result.historyTarget, 21488);
-    assert.equal(result.keepCount, 7);
-    assert.equal(result.retainedHistoryTokens, 21000);
-    assert.equal(result.compressCount, 13);
-    assert.deepEqual(result.compressMessageIds, [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]);
-    assert.equal(result.roundedTotal, 44544);
+    assert.equal(result.historyTarget, 16488);
+    assert.equal(result.keepCount, 5);
+    assert.equal(result.retainedHistoryTokens, 15000);
+    assert.equal(result.compressCount, 15);
+    assert.deepEqual(result.compressMessageIds, [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14]);
+    assert.equal(result.roundedTotal, 38400);
 });
 
 test('newest floor is always retained even when it alone exceeds the target', () => {
@@ -94,9 +94,9 @@ test('newest floor is always retained even when it alone exceeds the target', ()
         ],
         recallReserve: 3000,
         draftTokens: 512,
-        contextTokenBudget: 70000,
+        contextTokenBudget: 63000,
         compressionTriggerRatio: 0.95,
-        compressionTargetTokens: 45000,
+        compressionTargetTokens: 40000,
     });
 
     assert.equal(result.ok, true);
@@ -119,7 +119,7 @@ test('all visible floors stay when the trigger fires but they fit the target', (
         draftTokens: 0,
         contextTokenBudget: 10000,
         compressionTriggerRatio: 0.95,
-        compressionTargetTokens: 45000,
+        compressionTargetTokens: 40000,
     });
 
     assert.equal(result.ok, true);
@@ -135,9 +135,9 @@ test('fixed injection alone over trigger is reported but still follows boundary 
         messages: [{ messageid: 0, tokens: 100 }],
         recallReserve: 3000,
         draftTokens: 512,
-        contextTokenBudget: 70000,
+        contextTokenBudget: 63000,
         compressionTriggerRatio: 0.95,
-        compressionTargetTokens: 45000,
+        compressionTargetTokens: 40000,
     });
 
     assert.equal(result.ok, true);
@@ -153,14 +153,14 @@ test('below trigger keeps every floor and reports the remaining history target',
         messages: [{ messageid: 0, tokens: 1000 }],
         recallReserve: 0,
         draftTokens: 0,
-        contextTokenBudget: 70000,
+        contextTokenBudget: 63000,
         compressionTriggerRatio: 0.95,
-        compressionTargetTokens: 45000,
+        compressionTargetTokens: 40000,
     });
 
     assert.equal(result.ok, true);
     assert.equal(result.triggered, false);
-    assert.equal(result.historyTarget, 35000);
+    assert.equal(result.historyTarget, 30000);
     assert.equal(result.keepCount, 1);
     assert.equal(result.compressCount, 0);
 });
@@ -170,9 +170,9 @@ test('non-ascending or non-integer message ids fail closed', () => {
         fixedTokens: 1000,
         recallReserve: 0,
         draftTokens: 0,
-        contextTokenBudget: 70000,
+        contextTokenBudget: 63000,
         compressionTriggerRatio: 0.95,
-        compressionTargetTokens: 45000,
+        compressionTargetTokens: 40000,
     };
     assert.equal(B.planCompression({
         ...base,
@@ -195,9 +195,9 @@ test('invalid input fails closed instead of producing a plan', () => {
             messages: [],
             recallReserve: 0,
             draftTokens: 0,
-            contextTokenBudget: 70000,
+            contextTokenBudget: 63000,
             compressionTriggerRatio: 0.95,
-            compressionTargetTokens: 45000,
+            compressionTargetTokens: 40000,
         }),
         { ok: false, reason: 'fixedTokens_invalid' },
     );
@@ -208,9 +208,9 @@ test('invalid input fails closed instead of producing a plan', () => {
             messages: [{ messageid: 0, tokens: -1 }],
             recallReserve: 0,
             draftTokens: 0,
-            contextTokenBudget: 70000,
+            contextTokenBudget: 63000,
             compressionTriggerRatio: 0.95,
-            compressionTargetTokens: 45000,
+            compressionTargetTokens: 40000,
         }),
         { ok: false, reason: 'message_0_invalid' },
     );

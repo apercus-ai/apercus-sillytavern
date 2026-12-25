@@ -16,8 +16,10 @@ const MAX_BODY_BYTES = 64 * 1024;
 const LOGOUT_MAX_BYTES = 16 * 1024;
 // The plugin accepts a /plan body up to 64KiB, then wraps it with model
 // messages/temperature/max_tokens. The forwarded data-plane body is therefore
-// slightly larger than 64KiB; the mock accepts it.
-const MAX_FORWARD_BODY_BYTES = 128 * 1024;
+// slightly larger than 64KiB. Memory background requests (/memory/chat,
+// /memory/count) accept up to 1MiB and are forwarded as-is, so the data-plane
+// limit covers both.
+const MAX_FORWARD_BODY_BYTES = 1024 * 1024 + 64 * 1024;
 const CONNECT_TTL_MS = 15 * 60 * 1000;
 const CREDENTIAL_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 const USERNAME = 'mock-user';
@@ -210,6 +212,23 @@ function createMockGateway(options = {}) {
             return JSON.stringify({
                 sections: ['开场', '推进', '收束'],
                 layers: { 0: 'content', 1: 'structural', 2: 'content' },
+            });
+        }
+        // 状态分析：回一个合法的示例输出（新人物「周伯」带完整字段），让
+        // 「数得到 → 发请求 → 写回」在本地走得通。周伯已在名册里时 new 被忽略，
+        // 只更新他的状态块。
+        if (text.includes('你维护剧情的长期人物状态')) {
+            const range = /本次读取的楼层（第 (\d+) 到第 (\d+) 楼）/.exec(text);
+            return JSON.stringify({
+                roster: [{ op: 'new', name: '周伯', aliases: ['周老头'] }],
+                characters: [{
+                    name: '周伯',
+                    why: '示例原因：mock 网关给出的占位内容',
+                    whyFrom: [range ? Number(range[1]) : 0],
+                    rel: { kind: '初识', facts: '示例事实：mock 网关给出的占位内容。' },
+                    commit: [],
+                    arc: { moments: [] },
+                }],
             });
         }
         return 'MOCK_OK';
@@ -490,7 +509,48 @@ function createMockGateway(options = {}) {
             return error(res, 404, 'not_found', '未知端点');
         }
 
-        // ---- data plane (only for /plan and optional chat smoke) ----
+        // ---- data plane (only for /plan, /memory/* and optional chat smoke) ----
+        // 预检计数：形状按网关契约 data-8（v2.05–v2.07）。只数不发。数字按字符
+        // 粗估，accuracy 却直接回 exact（或按模型名回 approx）——这只是为了让
+        // 「数得到 → 发请求」的流程在本地走得通，不代表真实准确度。
+        if (req.method === 'POST' && pathName === '/v1/chat/completions/count') {
+            const header = req.headers.authorization;
+            if (typeof header !== 'string' || header !== `Bearer ${state.key}`) {
+                return error(res, 401, 'invalid_key', 'key 无效');
+            }
+            let body;
+            try {
+                body = await readBody(req, MAX_FORWARD_BODY_BYTES);
+            } catch {
+                return error(res, 422, 'invalid_request', '请求体无效');
+            }
+            const json = body.json;
+            const model = json && typeof json.model === 'string' ? json.model : 'mock-chat-a';
+            // 模拟网关的两类真实回答：名字带 uncountable 的模型没有登记计数来源
+            // （422 token_count_unsupported）；名字带 approx 的模型走官方估计——
+            // 转换过请求格式，实测有负偏差，所以是 approx 且不带 bound。
+            if (model.includes('uncountable')) {
+                return error(res, 422, 'token_count_unsupported', '该模型不支持预检计数');
+            }
+            const approx = model.includes('approx');
+            const messages = json && Array.isArray(json.messages) ? json.messages : [];
+            const chars = messages.reduce((sum, item) => (
+                sum + (item && typeof item.content === 'string' ? item.content.length : 0)
+            ), 0);
+            return sendJson(res, 200, {
+                object: 'chat.completions.count',
+                model,
+                input_tokens: Math.ceil(chars / 2),
+                accuracy: approx ? 'approx' : 'exact',
+                scope: 'request',
+                counted_by: approx ? 'official_count' : 'hosted_tokenizer',
+                ...(approx ? { converted: true, accuracy_basis: 'measured:2026-12-25:n=5' } : {}),
+                tokenizer: approx
+                    ? { id: 'gemini-mock', family: 'google', encoding: '', version: 'countTokens' }
+                    : { id: 'mock-tokenizer', family: 'mock', encoding: '', version: 'mock@1' },
+            });
+        }
+
         if (req.method === 'POST' && pathName === '/v1/chat/completions') {
             const header = req.headers.authorization;
             if (typeof header !== 'string' || header !== `Bearer ${state.key}`) {

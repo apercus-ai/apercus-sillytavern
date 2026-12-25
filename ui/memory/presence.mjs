@@ -1,9 +1,12 @@
 /**
- * Pure keyword/alias presence matching over currently visible messages.
+ * Pure roster-name presence matching over the floors a request will see.
  *
- * No model calls, no token window, no persistence. Callers pass visible message
- * views and character identity records from the state/profile schema.
+ * A character is present when its formal name or one of its aliases appears in
+ * the scanned messages (speaker line included). Avatars and ST display names
+ * play no part. No model calls, no token window, no persistence.
  */
+
+import { normalizeName, validateRoster } from './roster.mjs';
 
 function isAsciiAlnum(char) {
     if (!char) return false;
@@ -13,50 +16,35 @@ function isAsciiAlnum(char) {
         || (code >= 97 && code <= 122);
 }
 
+// Both arguments are already normalized.
 function containsWithBoundary(haystack, needle) {
     if (!needle) return false;
-    const lowerHaystack = haystack.toLowerCase();
-    const lowerNeedle = needle.toLowerCase();
-    const startsAlnum = isAsciiAlnum(lowerNeedle[0]);
-    const endsAlnum = isAsciiAlnum(lowerNeedle[lowerNeedle.length - 1]);
+    const startsAlnum = isAsciiAlnum(needle[0]);
+    const endsAlnum = isAsciiAlnum(needle[needle.length - 1]);
 
     let from = 0;
-    while (from <= lowerHaystack.length - lowerNeedle.length) {
-        const index = lowerHaystack.indexOf(lowerNeedle, from);
+    while (from <= haystack.length - needle.length) {
+        const index = haystack.indexOf(needle, from);
         if (index < 0) return false;
-        const beforeGood = !startsAlnum || index === 0 || !isAsciiAlnum(lowerHaystack[index - 1]);
-        const after = index + lowerNeedle.length;
-        const afterGood = !endsAlnum || after === lowerHaystack.length || !isAsciiAlnum(lowerHaystack[after]);
+        const beforeGood = !startsAlnum || index === 0 || !isAsciiAlnum(haystack[index - 1]);
+        const after = index + needle.length;
+        const afterGood = !endsAlnum || after === haystack.length || !isAsciiAlnum(haystack[after]);
         if (beforeGood && afterGood) return true;
         from = index + 1;
     }
     return false;
 }
 
-function normalizeTerms(character) {
-    const terms = [];
-    const add = (value) => {
-        if (typeof value !== 'string') return;
-        const trimmed = value.trim();
-        if (trimmed && !terms.includes(trimmed)) terms.push(trimmed);
-    };
-    add(character.name);
-    if (Array.isArray(character.aliases)) {
-        for (const alias of character.aliases) add(alias);
-    }
-    return terms;
-}
-
 /**
- * Return character avatars present in the visible message set.
+ * Return the ids of the roster characters present in the given messages.
  *
- * A character is present when any visible message has its avatar in `npc`, or
- * when its name/alias appears in visible text. Latin matches use ASCII
- * alphanumeric word boundaries; CJK uses substring matching.
+ * Callers pass the floors the request will see, including the user message
+ * that triggered this generation. Latin matches use ASCII alphanumeric word
+ * boundaries; CJK uses substring matching. Message metadata is ignored.
  *
  * @param {{
- *   messages: Array<{text: string, npc?: string}>,
- *   characters: Array<{avatar: string, name: string, aliases?: string[]}>
+ *   messages: Array<{text: string, name?: string}>,
+ *   characters: Array<{id: string, name: string, aliases?: string[], alwaysInject?: boolean}>
  * }} input
  */
 export function findPresentCharacters(input) {
@@ -65,42 +53,38 @@ export function findPresentCharacters(input) {
     if (!Array.isArray(input.characters)) return { ok: false, reason: 'characters_invalid' };
 
     const texts = [];
-    const speakers = new Set();
     for (let index = 0; index < input.messages.length; index += 1) {
         const message = input.messages[index];
-        if (!message || typeof message !== 'object' || typeof message.text !== 'string') {
+        if (!message || typeof message !== 'object' || typeof message.text !== 'string'
+            || (message.name !== undefined && typeof message.name !== 'string')) {
             return { ok: false, reason: `message_${index}_invalid` };
         }
-        if (message.npc !== undefined && message.npc !== null && typeof message.npc !== 'string') {
-            return { ok: false, reason: `message_${index}_invalid` };
-        }
-        texts.push(message.text);
-        if (typeof message.npc === 'string') speakers.add(message.npc);
+        texts.push(normalizeName(`${message.name ?? ''}\n${message.text}`));
     }
-    const combinedText = texts.join('\n');
+    const haystack = texts.join('\n');
+
+    const rosterChecked = validateRoster(input.characters);
+    if (!rosterChecked.ok) return { ok: false, reason: rosterChecked.reason };
 
     const present = [];
-    for (let index = 0; index < input.characters.length; index += 1) {
-        const character = input.characters[index];
-        if (!character || typeof character !== 'object'
-            || typeof character.avatar !== 'string' || character.avatar.length === 0
-            || typeof character.name !== 'string' || character.name.trim().length === 0) {
-            return { ok: false, reason: `character_${index}_invalid` };
-        }
-        if (character.aliases !== undefined && !Array.isArray(character.aliases)) {
-            return { ok: false, reason: `character_${index}_invalid` };
-        }
-        if (character.aliases && !character.aliases.every((alias) => typeof alias === 'string')) {
-            return { ok: false, reason: `character_${index}_invalid` };
-        }
-
-        const terms = normalizeTerms(character);
-        const matched = speakers.has(character.avatar)
-            || terms.some((term) => containsWithBoundary(combinedText, term));
-        if (matched && !present.includes(character.avatar)) {
-            present.push(character.avatar);
-        }
+    for (const character of input.characters) {
+        const terms = [character.name, ...(character.aliases ?? [])].map(normalizeName);
+        if (terms.some((term) => containsWithBoundary(haystack, term))) present.push(character.id);
     }
 
     return { ok: true, present };
+}
+
+/**
+ * Ids whose state blocks are mounted this turn: every present character plus
+ * every character ticked "always inject".
+ */
+export function selectStateTargets(input) {
+    const found = findPresentCharacters(input);
+    if (!found.ok) return found;
+    const present = new Set(found.present);
+    const targets = input.characters
+        .filter((character) => character.alwaysInject === true || present.has(character.id))
+        .map((character) => character.id);
+    return { ok: true, present: found.present, targets };
 }

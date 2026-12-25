@@ -43,6 +43,8 @@ let toastr = null;
 let planCalls = [];
 let planQueue = [];
 let planSignals = [];
+let memoryCalls = [];
+let memoryQueue = [];
 let applyCalls = [];
 let releaseCalls = [];
 let queryFixtures = null;
@@ -497,6 +499,19 @@ async function fetchImpl(url, options) {
         }
         return jsonResponse(200, { text: next.text });
     }
+    if (target === `${ROUTE}/memory/count` || target === `${ROUTE}/memory/chat`) {
+        memoryCalls.push({ path: target.slice(ROUTE.length), body: JSON.parse(options.body) });
+        const next = memoryQueue.shift();
+        if (!next) {
+            return jsonResponse(500, { error: { code: 'no_memory_script', message: '测试未预置 memory 响应' } });
+        }
+        if (next.fail) {
+            return jsonResponse(next.status || 502, {
+                error: { code: next.code || 'upstream_unavailable', message: next.message || '失败' },
+            });
+        }
+        return jsonResponse(200, next.payload);
+    }
     throw new Error(`unexpected fetch: ${target}`);
 }
 
@@ -539,6 +554,12 @@ function makeCtx() {
             GENERATE_AFTER_DATA: 'generate_after_data',
             ONLINE_STATUS_CHANGED: 'online_status_changed',
             SETTINGS_UPDATED: 'settings_updated',
+            // 记忆面板与长期状态面板订阅的事件：登记后测试可以显式触发。
+            MESSAGE_SENT: 'message_sent',
+            MESSAGE_RECEIVED: 'message_received',
+            CHAT_CHANGED: 'chat_changed',
+            CHAT_LOADED: 'chat_loaded',
+            GENERATION_ENDED: 'generation_ended',
         },
         eventSource: {
             on(event, handler) {
@@ -561,6 +582,9 @@ function makeCtx() {
         saveSettingsDebounced() { saveCount += 1; },
         _listeners: listeners,
     };
+    // ST 1.17.0 getContext()（st-context.js:135、218）：eventTypes 是正式名，
+    // event_types 是标了 deprecated 的兼容别名，两个都给。
+    context.eventTypes = context.event_types;
     return context;
 }
 
@@ -573,19 +597,31 @@ async function loadUiModule() {
     const source = fs.readFileSync(path.join(__dirname, '..', 'ui', 'index.js'), 'utf8');
     const logicUrl = pathToFileURL(path.join(__dirname, '..', 'ui', 'logic.mjs')).href;
     const panelLogicUrl = pathToFileURL(path.join(__dirname, '..', 'ui', 'memory', 'panel-logic.mjs')).href;
+    const statePanelUrl = pathToFileURL(path.join(__dirname, '..', 'ui', 'state-panel.js')).href;
+    const requestHooksUrl = pathToFileURL(path.join(__dirname, '..', 'ui', 'memory', 'request-hooks.mjs')).href;
+    const stateStoreUrl = pathToFileURL(path.join(__dirname, '..', 'ui', 'memory', 'state-store.mjs')).href;
     const importLine = "import { getContext } from '../../../extensions.js';";
     const logicLine = "import * as L from './logic.mjs';";
     const panelLogicLine = "import * as MP from './memory/panel-logic.mjs';";
+    const statePanelLine = "import { createStatePanel } from './state-panel.js';";
+    const requestHooksLine = "import { createMemoryRequestHooks } from './memory/request-hooks.mjs';";
+    const stateStoreLine = "import { readRequestTokenBudget } from './memory/state-store.mjs';";
     const saveLine = "import { saveSettings as nativeSaveSettings } from '../../../../script.js';";
     assert.equal(source.includes(importLine), true, 'getContext import line changed');
     assert.equal(source.includes(logicLine), true, 'logic import line changed');
     assert.equal(source.includes(panelLogicLine), true, 'panel-logic import line changed');
+    assert.equal(source.includes(statePanelLine), true, 'state-panel import line changed');
+    assert.equal(source.includes(requestHooksLine), true, 'request-hooks import line changed');
+    assert.equal(source.includes(stateStoreLine), true, 'state-store import line changed');
     assert.equal(source.includes(saveLine), true, 'script.js saveSettings import line changed');
     const transformed = source
         .replace(importLine, 'const getContext = () => globalThis.__AG_TEST_GET_CONTEXT__();')
         .replace(saveLine, 'const nativeSaveSettings = globalThis.__AG_TEST_NATIVE_SAVE_SETTINGS__;')
         .replace(logicLine, `import * as L from ${JSON.stringify(logicUrl)};`)
         .replace(panelLogicLine, `import * as MP from ${JSON.stringify(panelLogicUrl)};`)
+        .replace(statePanelLine, `import { createStatePanel } from ${JSON.stringify(statePanelUrl)};`)
+        .replace(requestHooksLine, `import { createMemoryRequestHooks } from ${JSON.stringify(requestHooksUrl)};`)
+        .replace(stateStoreLine, `import { readRequestTokenBudget } from ${JSON.stringify(stateStoreUrl)};`)
         + '\nexport { init, injectAntitrunc, onChatCompletionSettingsReady, evaluateAntitrunc, '
         + 'generateSections, cancelGeneration, applySuggestedMaxTokens, onAntitruncToggleChange, onPresetChanged, '
         + 'readSelectedPreset, resetAntitruncView, antitrunc, state, els, '
@@ -596,7 +632,7 @@ async function loadUiModule() {
         + 'renderContextMeter, estimateContextMeter, onGenerateAfterData, openModelDialog, '
         + 'applyModelSelection, modelDialog, modelDialogLine, modelDialogSourceLine, '
         + 'modelDialogConfirm, modelDialogCancel, renderStatus, doLogout, doConnect, '
-        + 'readContextLimit, switchToCustomSource, refreshStatus, persistSettings, '
+        + 'readContextLimit, switchToCustomSource, refreshStatus, persistSettings, memoryHooks, currentRequestTokenBudget, '
         + 'cleanupCustomKey, stopStatusRefresh, stopConnectPolling, startConnectPolling, openPanel, '
         + 'openPopover, closePopover, positionPopover, refreshPopover, pollConnectOnce, cleanupTimers };\n'
         // data: URL 模块缓存按 URL 缓存；追加实例注释让每次加载都是新模块。
@@ -639,6 +675,8 @@ function resetAll() {
     planCalls = [];
     planQueue = [];
     planSignals = [];
+    memoryCalls = [];
+    memoryQueue = [];
     applyCalls = [];
     releaseCalls = [];
     queryFixtures = defaultQueryFixtures();
@@ -5702,4 +5740,202 @@ test('a query response is not trusted while the confirmed generation is still un
     await mod.refreshKeys();
     await settle();
     assert.ok(textOf(mod.els.keysList).includes('默认 key'));
+});
+
+test('memory: the analysis hooks count through /memory/count, then send the very same body through /memory/chat', async () => {
+    resetAll();
+    const request = {
+        messages: [
+            { role: 'system', content: '系统提示' },
+            { role: 'user', content: '第 1 楼' },
+        ],
+    };
+    memoryQueue.push(
+        {
+            payload: {
+                status: 'ok',
+                model: 'model-a',
+                total: 18342,
+                accuracy: 'exact',
+                scope: 'request',
+                countedBy: 'official_count',
+                tokenizer: { id: 't', family: 'f', version: 'v' },
+            },
+        },
+        { payload: { text: '{"blocks":{}}' } },
+    );
+
+    const count = await mod.memoryHooks.countRequestTokens(request);
+    assert.equal(count.status, 'ok');
+    assert.equal(count.total, 18342);
+    const analysis = await mod.memoryHooks.requestAnalysis(request);
+    assert.deepEqual(analysis, { ok: true, text: '{"blocks":{}}' });
+
+    assert.deepEqual(memoryCalls.map((call) => call.path), ['/memory/count', '/memory/chat']);
+    // 模型取 B3 模型选择写入的 custom_model；数的就是发的。
+    assert.deepEqual(memoryCalls[0].body, { model: 'model-a', messages: request.messages });
+    assert.deepEqual(memoryCalls[1].body, memoryCalls[0].body);
+    assert.equal(planCalls.length, 0);
+
+    // 网关还没给出数：如实回答不可用，随后也不发请求。
+    memoryQueue.length = 0;
+    memoryQueue.push({
+        payload: { status: 'unavailable', model: 'model-a', reason: 'count_unsupported' },
+    });
+    assert.deepEqual(
+        await mod.memoryHooks.countRequestTokens(request),
+        { status: 'unavailable', reason: 'count_unsupported' },
+    );
+    assert.equal(memoryCalls.length, 3);
+
+    // 没选模型：两条路由都不发请求。
+    resetAll();
+    delete ctx.chatCompletionSettings.custom_model;
+    assert.deepEqual(
+        await mod.memoryHooks.countRequestTokens(request),
+        { status: 'unavailable', reason: 'request_unavailable' },
+    );
+    assert.deepEqual(
+        await mod.memoryHooks.requestAnalysis(request),
+        { ok: false, kind: 'request_unavailable' },
+    );
+    assert.equal(memoryCalls.length, 0);
+});
+
+test('memory: a login-invalid analysis answer clears the gateway Custom URL and refreshes status', async () => {
+    resetAll();
+    ctx.chatCompletionSettings.chat_completion_source = 'custom';
+    ctx.chatCompletionSettings.custom_url = 'https://api.apercus.ai/v1';
+    ctx.chatCompletionSettings.custom_model = 'model-a';
+    await mod.refreshStatus();
+    await settle();
+    queryFixtures.status = {
+        ...statusPayload(),
+        state: 'invalid',
+        reason: 'login_invalidated',
+        local_cleared: false,
+        custom_cleared: false,
+    };
+    delete queryFixtures.status.username;
+    memoryQueue.push({
+        fail: true,
+        status: 409,
+        code: 'not_connected',
+        message: '登录已失效或已撤销，请重新连接 Apercus 网关。',
+    });
+
+    const analysis = await mod.memoryHooks.requestAnalysis({ messages: [{ role: 'user', content: '第 1 楼' }] });
+    assert.equal(analysis.ok, false);
+    await settle();
+
+    assert.equal(mod.state.status.value.state, 'invalid');
+    assert.equal(ctx.chatCompletionSettings.custom_url, '');
+    assert.ok(lastToast('warning').message.includes('登录已失效'), '登录失效必须如实提示');
+
+    // 普通失败（不是登录失效）不清用户的 Custom 设置。
+    resetAll();
+    ctx.chatCompletionSettings.custom_url = 'https://api.apercus.ai/v1';
+    memoryQueue.push({ fail: true, status: 502, code: 'upstream_unavailable', message: '网关暂时不可用，请稍后重试。' });
+    const failed = await mod.memoryHooks.requestAnalysis({ messages: [{ role: 'user', content: '第 1 楼' }] });
+    assert.equal(failed.ok, false);
+    await settle();
+    assert.equal(ctx.chatCompletionSettings.custom_url, 'https://api.apercus.ai/v1');
+});
+
+test('memory: the analysis budget is the requestTokenBudget of the chat\'s summary config, or nothing', () => {
+    resetAll();
+    // 没有摘要配置：没有预算，不伪造默认值。
+    assert.equal(mod.currentRequestTokenBudget(), undefined);
+
+    const config = {
+        schema: 1, rev: 1, enabled: false, prompt: '请把剧情压成事件摘要。',
+        contextTokenBudget: 63000, requestTokenBudget: 70000, compressionTriggerRatio: 0.95,
+        compressionTargetTokens: 40000, maxInjectMessages: 16, maxInjectTokens: 24000,
+    };
+    ctx.chatMetadata = { apercus_memory: { config } };
+    assert.equal(mod.currentRequestTokenBudget(), 70000);
+
+    // 配置整体坏了也算没有。
+    ctx.chatMetadata = { apercus_memory: { config: { schema: 1, rev: 1, requestTokenBudget: 70000 } } };
+    assert.equal(mod.currentRequestTokenBudget(), undefined);
+    delete ctx.chatMetadata;
+});
+
+function findById(node, id) {
+    if (!node) return null;
+    if (node.id === id) return node;
+    for (const child of node.children || []) {
+        const found = findById(child, id);
+        if (found) return found;
+    }
+    return null;
+}
+
+function findButton(root, text) {
+    if (!root) return null;
+    if (root.tagName === 'BUTTON' && root.textContent === text) return root;
+    for (const child of root.children || []) {
+        const found = findButton(child, text);
+        if (found) return found;
+    }
+    return null;
+}
+
+function emit(node, type) {
+    for (const handler of node.listeners[type] || []) handler({ target: node, type });
+}
+
+// 酒馆事件：像 SillyTavern 那样触发插件登记的处理函数。
+async function fire(event) {
+    for (const handler of ctx._listeners[event] || []) handler();
+    await settle();
+}
+
+test('memory: saving the summary settings from the panel writes the chat, and the analysis budget follows', async () => {
+    resetAll();
+    ctx.chatMetadata = {};
+    ctx.chatId = 'chat-1';
+    let saves = 0;
+    ctx.saveMetadata = async () => { saves += 1; };
+    // A message arrives: the memory panel shows the current chat.
+    await fire('message_received');
+
+    const budgetInput = findById(mod.els.root, 'apercus_memory_requestTokenBudget');
+    const promptInput = findById(mod.els.root, 'apercus_memory_prompt');
+    const saveButton = findButton(mod.els.root, '保存摘要设置');
+    assert.ok(budgetInput && promptInput && saveButton, '摘要设置表单没有渲染出来');
+    // 没有配置时是默认值和默认提示词；此时还没有预算。
+    assert.equal(budgetInput.value, '70000');
+    assert.ok(promptInput.value.length > 100);
+    assert.equal(mod.currentRequestTokenBudget(), undefined);
+
+    budgetInput.value = '65000';
+    emit(budgetInput, 'input');
+    // 又来一条消息：没保存的修改不会被冲掉。
+    await fire('message_received');
+    assert.equal(budgetInput.value, '65000');
+    assert.equal(mod.currentRequestTokenBudget(), undefined);
+
+    saveButton.click();
+    await settle();
+    const stored = ctx.chatMetadata.apercus_memory.config;
+    assert.equal(stored.schema, 1);
+    assert.equal(stored.rev, 1);
+    assert.equal(stored.requestTokenBudget, 65000);
+    assert.equal(stored.prompt, promptInput.value);
+    assert.equal(saves, 1);
+    // 这一步才是重点：状态分析从此拿得到预算。
+    assert.equal(mod.currentRequestTokenBudget(), 65000);
+
+    // 换聊天：未保存的修改丢弃，显示新聊天的设置，预算也跟着换。
+    budgetInput.value = '99000';
+    emit(budgetInput, 'input');
+    ctx.chatMetadata = { apercus_memory: { config: { ...stored, rev: 4, requestTokenBudget: 50000 } } };
+    ctx.chatId = 'chat-2';
+    await fire('chat_changed');
+    assert.equal(budgetInput.value, '50000');
+    assert.equal(mod.currentRequestTokenBudget(), 50000);
+    assert.equal(saves, 1);
+    delete ctx.chatMetadata;
+    delete ctx.saveMetadata;
 });
