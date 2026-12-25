@@ -1,6 +1,6 @@
 'use strict';
 
-// ui/state-panel.js 的界面层测试：用极简 DOM 桩（test/helpers/dom-stub.js）
+// ui/state-panel.mjs 的界面层测试：用极简 DOM 桩（test/helpers/dom-stub.js）
 // 驱动真实模块，模型调用与保存都是注入的假钩子。不代表 SillyTavern 实机验收。
 
 const { before, test } = require('node:test');
@@ -15,7 +15,7 @@ let MP;
 before(async () => {
     install();
     const load = (file) => import(pathToFileURL(path.join(__dirname, '..', 'ui', file)).href);
-    [SP, MP] = await Promise.all([load('state-panel.js'), load('memory/panel-logic.mjs')]);
+    [SP, MP] = await Promise.all([load('state-panel.mjs'), load('memory/panel-logic.mjs')]);
 });
 
 const STATE = 'apercus_state';

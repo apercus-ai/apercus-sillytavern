@@ -1,7 +1,7 @@
 'use strict';
 
 // 极简 DOM 桩：纯对象元素，不含任何布局或选择器逻辑。只够驱动「用
-// createElement/append/classList/事件」的界面模块（如 ui/state-panel.js）。
+// createElement/append/classList/事件」的界面模块（如 ui/state-panel.mjs）。
 // 与 test/ui.index.integration.test.js 里的那份语义一致；那边留在原处不动。
 
 function makeClassList(el) {

@@ -603,13 +603,13 @@ async function loadUiModule() {
     const source = fs.readFileSync(path.join(__dirname, '..', 'ui', 'index.js'), 'utf8');
     const logicUrl = pathToFileURL(path.join(__dirname, '..', 'ui', 'logic.mjs')).href;
     const panelLogicUrl = pathToFileURL(path.join(__dirname, '..', 'ui', 'memory', 'panel-logic.mjs')).href;
-    const statePanelUrl = pathToFileURL(path.join(__dirname, '..', 'ui', 'state-panel.js')).href;
+    const statePanelUrl = pathToFileURL(path.join(__dirname, '..', 'ui', 'state-panel.mjs')).href;
     const requestHooksUrl = pathToFileURL(path.join(__dirname, '..', 'ui', 'memory', 'request-hooks.mjs')).href;
     const stateStoreUrl = pathToFileURL(path.join(__dirname, '..', 'ui', 'memory', 'state-store.mjs')).href;
     const importLine = "import { getContext } from '../../../extensions.js';";
     const logicLine = "import * as L from './logic.mjs';";
     const panelLogicLine = "import * as MP from './memory/panel-logic.mjs';";
-    const statePanelLine = "import { createStatePanel } from './state-panel.js';";
+    const statePanelLine = "import { createStatePanel } from './state-panel.mjs';";
     const requestHooksLine = "import { createMemoryRequestHooks } from './memory/request-hooks.mjs';";
     const stateStoreLine = "import { readRequestTokenBudget } from './memory/state-store.mjs';";
     const saveLine = "import { saveSettings as nativeSaveSettings } from '../../../../script.js';";

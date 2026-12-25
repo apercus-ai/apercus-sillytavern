@@ -53,7 +53,7 @@ import * as L from './logic.mjs';
 import * as MP from './memory/panel-logic.mjs';
 import { createMemoryRequestHooks } from './memory/request-hooks.mjs';
 import { readRequestTokenBudget } from './memory/state-store.mjs';
-import { createStatePanel } from './state-panel.js';
+import { createStatePanel } from './state-panel.mjs';
 
 const ROUTE = '/api/plugins/apercus-gateway';
 const STATUS_KEYS = L.STATUS_PROTOCOLS;
@@ -631,7 +631,7 @@ function buildMemoryPanel() {
     const entriesNote = h('p', 'ag-note');
     const entriesList = h('div', 'ag-list');
 
-    // 长期状态区（状态行、人物名册、分析设置、摘要设置）由 state-panel.js 填充。
+    // 长期状态区（状态行、人物名册、分析设置、摘要设置）由 state-panel.mjs 填充。
     const stateMount = h('div');
 
     const assistantRow = h('div', 'ag-actions');
