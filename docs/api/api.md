@@ -1,6 +1,6 @@
 # 插件 API 接口规格
 
-> v0.5。登记 13 条插件内部路由。memory-* 是 #4 三篇设计稿的接口摘要，均为设计稿、未实现，具体字段待拍板。模型表现的正式路由契约见 plugin-2.5。变更记录：[api-changelog.md](api-changelog.md)。
+> v0.6。登记 15 条插件内部路由：13 条沿用 v0.5 的登记（`/login` 仍为固定 501 的保留骨架），`/memory/count`、`/memory/chat` 为记忆后台请求（2026-12-26 登记，契约先行，实现随实现批合入）。memory-* 是 #4 三篇设计稿的接口摘要，均为设计稿、未实现；V1/V3/V5 字段已按当前设计稿收口，仍未实现为 HTTP 路由。模型表现的正式路由契约见 plugin-2.5。变更记录：[api-changelog.md](api-changelog.md)。
 > 实现依赖与核对基准见 [api-changelog.md](api-changelog.md)。
 > 本文只写插件内部契约；网关侧端点、字段、错误码与权限不在本仓库重新定义，以 Gateway 仓库 `docs/api/api.md` 为准。
 
@@ -15,11 +15,11 @@
 | 身份 | 只取 ST 注入的 `req.user.directories`；不读请求中的 user id，不回落默认用户 |
 | 凭据 | 服务端只写 `apercus_gateway` 与 `api_key_custom`；写失败不标记已授权 |
 | 上游目标 | 只有编译期常量：网关 `https://gateway.apercus.ai`、数据面 `https://api.apercus.ai`；禁止请求方覆盖，不跟随重定向 |
-| 上游响应体 | 成功响应默认上限 512 KiB；网关面超限按 502 `upstream_unavailable`，`/plan` 超限按 502 `upstream_invalid_response`；超限正文不解析、不回显。非 2xx 先快照状态码，读错误体失败只当拿不到 code；账户摘要按 plugin-2.4 的白名单决定透传 403/503 或折叠 502 |
+| 上游响应体 | 成功响应默认上限 512 KiB；网关面超限按 502 `upstream_unavailable`，`/plan`、`/memory/chat` 超限按 502 `upstream_invalid_response`，`/memory/count` 超限按 200 `unavailable` + `count_invalid_response`；超限正文不解析、不回显。非 2xx 先快照状态码，读错误体失败只当拿不到 code；账户摘要按 plugin-2.4 的白名单决定透传 403/503 或折叠 502 |
 | 网关字段 | 查询面会投影或透传网关字段。本文只描述插件自己的投影与校验：字段名、类型、插件写死的取值和格式上限；字段的业务语义、合法取值与业务错误码以 Gateway 契约为准，不在本仓库定义 |
 | 浏览器 | 不写 `localStorage`/`sessionStorage`；不保存或回显原始 key、登录凭据、`Authorization`、Cookie |
 | 状态分层 | 「已授权」不等于「已连接」；`connected` 恒 `false`，酒馆连接态由 UI 读取 ST |
-| 世代 | API 字段 `auth_generation` 是持久化账号代际，非空字符串、≤64、不含控制字符；重绑时更新，普通写入原样保留，老记录缺失时由服务端惰性回填。服务端内存中的绑定状态 epoch 不对外暴露。`binding_changed` 只由查询面返回，具体触发见 general-2 与 plugin-2.4；写面（`/connect`、`/apply-model`、`/plan`）的同类冲突返回 409 `not_connected`，见各端点。重绑会同时更新二者；`binding_changed` 不保证 `auth_generation` 未变，客户端不得假设其未变 |
+| 世代 | API 字段 `auth_generation` 是持久化账号代际，非空字符串、≤64、不含控制字符；重绑时更新，普通写入原样保留，老记录缺失时由服务端惰性回填。服务端内存中的绑定状态 epoch 不对外暴露。`binding_changed` 只由查询面返回，具体触发见 general-2 与 plugin-2.4；写面（`/connect`、`/apply-model`、`/plan`、`/memory/chat`、`/memory/count`）的同类冲突返回 409 `not_connected`，见各端点。重绑会同时更新二者；`binding_changed` 不保证 `auth_generation` 未变，客户端不得假设其未变 |
 
 ## general-2. 鉴权与访问控制
 
@@ -42,10 +42,11 @@
 | `POST /connect` | `finally` 结算延迟失效，可能清理已撤销凭据的信封 |
 | `GET /connect/status` | 入口与 `finally` 各结算一次延迟失效。批准后写 `apercus_gateway`：换账号或换 key 时先删旧绑定在 Custom 源里的插件自有 key，没清干净就不覆盖信封；写库失败保留取件重试；logout 在飞或内部 epoch 变化时丢弃取件并返回 `invalid`；已取到但未落盘的 approved 凭据被丢弃时尽力撤销，撤销失败不改变本次响应 |
 | `POST /apply-model` | Custom URL 指向网关时写 `api_key_custom` 与信封 `custom_keys`（settings 不可读时按无法判定放行）；超过 8 个时淘汰最旧的 key 并删除其 Custom 条目，清不掉就拒绝写入 |
+| `POST /memory/chat`、`POST /memory/count` | 数据面 401 时刷新信封：副作用与 `POST /plan` 完全相同（见下一行） |
 | `POST /plan` | 数据面 401 时刷新信封（同样受 8 把 key 上限约束）并尽力同步 Custom；Custom URL 已不指向网关时不写 Custom，保留待同步标记（settings 不可读时放行）；刷新时撞到查询面 401 且连接在途或发起中，只登记延迟失效，不当场清理；logout 在飞时不登记、不清理（清理归 logout 收尾），直接按 409 `not_connected` 回答 |
 | `POST /logout` | 清理插件自有凭据；撤销信封中的登录凭据及已取到但未落盘的 approved 凭据（去重）。仅当至少有一条凭据、全部撤销成功（网关 204，或 401 表示已撤销）且信封读取成功时 `remote_revoked:true`；没有可撤销凭据、任一撤销失败或信封读取失败为 `false`，不阻止本地清理 |
 | `POST /release-custom-key` | 清理插件自有 Custom key |
-| 查询面 401 | `/keys`、`/models`、`/balance`、`/account-summary`、`/model-health`：logout 在飞或内部 epoch 已变时返回 409 `binding_changed`，不登记、不清理；epoch 未变且无在途操作时，仅当复读到的信封凭据等于本次 401 的凭据才清理 `apercus_gateway` 与插件自有 `api_key_custom`；对不上时不清理、不登记，`/keys`、`/models`、`/model-health`、`/balance` 回 409 `not_connected`（固定失效文案），`/account-summary` 回 409 `binding_changed`；连接在途、发起中或复读失败时只登记延迟失效。`/plan` 刷新 key 的 401 副作用相同，但冲突按该端点说明返回 409 `not_connected` |
+| 查询面 401 | `/keys`、`/models`、`/balance`、`/account-summary`、`/model-health`：logout 在飞或内部 epoch 已变时返回 409 `binding_changed`，不登记、不清理；epoch 未变且无在途操作时，仅当复读到的信封凭据等于本次 401 的凭据才清理 `apercus_gateway` 与插件自有 `api_key_custom`；对不上时不清理、不登记，`/keys`、`/models`、`/model-health`、`/balance` 回 409 `not_connected`（固定失效文案），`/account-summary` 回 409 `binding_changed`；连接在途、发起中或复读失败时只登记延迟失效。`/plan`、`/memory/chat`、`/memory/count` 刷新 key 的 401 副作用相同，但冲突按该端点说明返回 409 `not_connected` |
 
 ## general-3. 错误信封与状态码
 
@@ -59,21 +60,21 @@
 | 403 | `forbidden` | 用户目录缺失或非法 |
 | 403 | `host_not_allowed` | Host 不在允许清单 |
 | 403 | `origin_forbidden` | 跨源写请求、跨站查询，或 `/connect/status` 不满足专用同源 |
-| 409 | `not_connected` | 无绑定、登录失效或连接冲突；登录失效的 `message` 固定为「登录已失效或已撤销，请重新连接 Apercus 网关。」，409 客户端按该文本识别登录失效并按失效清理。该文本不保证服务端已完成绑定清理：`/plan` 的凭据不匹配、复读失败等未确认分支，以及 `/keys`、`/models`、`/model-health`、`/balance` 的 401 凭据不匹配分支也会返回它；最终以 `GET /status` 的 `state` / `reason` 为准。`GET /status` 200 的 invalid 响应也使用该 message，但终态/暂态只看 `reason` |
-| 409 | `binding_changed` | 服务端绑定状态 epoch 变化，或服务端无法确认绑定仍属本请求；仅查询面 `/keys`、`/models`、`/balance`、`/account-summary`、`/model-health` 返回，含其 401 遇 logout 在飞、连接在途或复读失败；`/account-summary` 回填后仍无可用代际时也返回。写面 `/connect`、`/apply-model`、`/plan` 的同类冲突返回 409 `not_connected` |
+| 409 | `not_connected` | 无绑定、登录失效或连接冲突；登录失效的 `message` 固定为「登录已失效或已撤销，请重新连接 Apercus 网关。」，409 客户端按该文本识别登录失效并按失效清理。该文本不保证服务端已完成绑定清理：`/plan`、`/memory/chat`、`/memory/count` 的凭据不匹配、复读失败等未确认分支，以及 `/keys`、`/models`、`/model-health`、`/balance` 的 401 凭据不匹配分支也会返回它；最终以 `GET /status` 的 `state` / `reason` 为准。`GET /status` 200 的 invalid 响应也使用该 message，但终态/暂态只看 `reason` |
+| 409 | `binding_changed` | 服务端绑定状态 epoch 变化，或服务端无法确认绑定仍属本请求；仅查询面 `/keys`、`/models`、`/balance`、`/account-summary`、`/model-health` 返回，含其 401 遇 logout 在飞、连接在途或复读失败；`/account-summary` 回填后仍无可用代际时也返回。写面 `/connect`、`/apply-model`、`/plan`、`/memory/chat`、`/memory/count` 的同类冲突返回 409 `not_connected` |
 | 409 | `logout_in_flight` | 退出登录进行中；仅 `/account-summary` |
 | 422 | `invalid_request` | 请求体字段或体积不合法；或 `/apply-model` 写入前发现 ST Custom URL 不等于 `https://api.apercus.ai/v1`。读取 settings.json 时优先取 `oai_settings.custom_url`，`oai_settings` 缺失或为 null/基本类型时回退顶层 `custom_url`；`oai_settings` 为数组时按对象处理（通常取不到字符串 `custom_url`，按空串处理）；可解析且顶层为对象或数组时，该源缺失或非字符串按空串处理；顶层为 null/基本类型、文件缺失或 JSON 损坏时返回 `null`，按无法判定放行 |
 | 429 | `rate_limited` | 按用户的固定窗口限流；查询面另按登录凭据分桶 |
 | 501 | `pass_binding_unavailable` | 仅 `POST /login` 的保留骨架：登录/凭据交付未开放。`GET /status` 200 响应里的同名 `code` 只表示未连接，不代表 `/connect` 未开放 |
 | 502 | `upstream_unavailable` | 上游调用失败 |
-| 502 | `binding_invalidated` | 数据面 401 且刷新无法恢复；仅 `/plan` |
+| 502 | `binding_invalidated` | 数据面 401 且刷新无法恢复；仅 `/plan`、`/memory/chat`、`/memory/count` |
 | 502 | `upstream_invalid_response` | 上游响应不合约，整包拒绝 |
 | 502 | `custom_source_write_failed` | Custom 源 key 明确未写入 |
 | 502 | `custom_source_write_partial` | Custom 源 key 已写或写入结果不确定 |
 | 502 | `logout_local_clear_failed` | 退出时本地凭据清理失败 |
 | 500 | `internal_error` | 未归类内部错误 |
 
-> 上游/网关错误由插件折叠为 502，不展开网关错误码。账户摘要仅透传 `(403, quota_relation_invalid)` 与 `(503, quota_unavailable)` 两对状态/错误码，message 用插件固定文案；其余 403/503 折叠为 502 `upstream_unavailable`，不转发上游正文。
+> 上游/网关错误由插件折叠为 502，不展开网关错误码；插件不产生 504（`/memory/count` 的上游 504 按 200 `unavailable` + `count_timeout` 回答，见 plugin-3.4）。账户摘要仅透传 `(403, quota_relation_invalid)` 与 `(503, quota_unavailable)` 两对状态/错误码，message 用插件固定文案；其余 403/503 折叠为 502 `upstream_unavailable`，不转发上游正文。
 
 ## plugin-0. 端点总表
 
@@ -92,6 +93,8 @@
 | POST `/apply-model` | ST 用户＋严格同源＋已授权 | 写 Custom 源 key |
 | POST `/release-custom-key` | ST 用户＋严格同源 | 清理插件自有 Custom key |
 | POST `/plan` | ST 用户＋严格同源＋已授权 | 防截断分节规划转发 |
+| POST `/memory/count` | ST 用户＋严格同源＋已授权 | 记忆后台请求的预检计数（只数、不发；契约先行，实现随实现批合入） |
+| POST `/memory/chat` | ST 用户＋严格同源＋已授权 | 记忆后台模型请求转发（契约先行，实现随实现批合入） |
 
 ## plugin-1. 状态与连接
 
@@ -282,6 +285,41 @@
 
 错误：401 / 403 / 409 / 422 / 429 / 502。
 
+### plugin-3.4 POST `/memory/count`
+
+实现状态：契约先行，未实现（登记时实现尚未合入主线）；随实现批合入。
+
+请求：`{model:string, messages:array}`，恰好这两个字段。`model` 为非空字符串、≤512。`messages` 为 1–64 项的数组，每项恰好 `{role, content}`：`role` ∈ `system` / `user` / `assistant`，`content` 为非空字符串、≤131072；全部 `content` 合计 ≤262144 字符。体上限 1 MiB。
+
+用途：记忆模块的后台请求（当前为长期状态分析）发送前，先数「这次请求一共多少输入 token」。本路由不发送模型请求。
+
+成功 200，两种结果：
+
+- 数到了：`{status:"ok", model, total, accuracy, scope, countedBy, tokenizer:{id, family, encoding, version}, bound?, converted?}`。`total` 为非负整数（上限 2147483647）；`accuracy` ∈ `exact` / `approx` / `rough`（上游给了不认识的值按 `rough`；`rough` 是插件的保守落点，不是网关取值）；`scope` ∈ `request` / `text`（不认识按 `text`）；`countedBy` 为 ≤64 的字符串；`tokenizer` 四个字段各为 ≤128 的字符串，缺省为空串；`bound` 只会是 `"upper"`，`converted` 为布尔，都只在上游给出且合法时出现。这些是插件自己的投影：取自网关预检计数的返回并做白名单校验；字段的业务含义与合法取值以 Gateway 契约为准（`POST /v1/chat/completions/count`，v2.05 新增、v2.06 与 v2.07 修订）。上游还可能返回 `accuracy_basis`，插件不投影。
+- 没数到：`{status:"unavailable", model, reason}`。`reason` 是插件的固定码，按上游状态码归类，不读上游错误体：`count_unsupported`（400 / 404 / 413 / 422：该模型没有登记计数来源、请求形状不支持计数、模型不存在或没有可用通道）、`count_forbidden`（403）、`count_rate_limited`（429）、`count_timeout`（上游回 504，即网关的计数来源超时；插件自己不设超时）、`count_failed`（网络错误、运行时或网络层的超时或连接失败、上游 5xx 或其他未归类的状态；不重试）、`count_invalid_response`（上游 200 但不是 `chat.completions.count`、缺 `input_tokens`、字段不合法或响应超限）。客户端把任一 `unavailable` 当作「拿不到数」，不派发对应的后台请求。
+
+上游：数据面 `https://api.apercus.ai` 上的 `POST /v1/chat/completions/count`，编译期常量。鉴权与 `/plan` 相同，用绑定里的 key；请求体 `{model, messages}` 原样转发（服务端给对话请求加的 `temperature` / `max_tokens` 不影响输入 token 数，所以数的输入和发的输入一致）。与 `/plan` 一样，插件（界面与服务端两侧）不设超时，也不自动重试，一次调用只发一次（数据面 401 后刷新一次 key 再重发一次除外）。网关对该端点自身的限流以 Gateway 契约为准（登记时为每用户每分钟 30 次，`token_count.rpm` 可调，与本路由 plugin-4 的上限相同）；网关版本早于该端点时，未知路由也按 404 回答，会落进 `count_unsupported`。数据面 401 的刷新流程与 `/plan` 相同（含刷新时的全部写副作用与 409 分支）；刷新无法进行、刷新失败或重发仍 401 → 502 `binding_invalidated`。重发不再刷新、不再重发。刷新路径上内部 epoch 已变 → 409，不写信封。
+
+请求体、上游响应体、key 一律不落盘、不回显、不落日志。
+
+错误：401 / 403 / 409 / 422 / 429 / 502。
+
+### plugin-3.5 POST `/memory/chat`
+
+实现状态：契约先行，未实现（登记时实现尚未合入主线）；随实现批合入。
+
+请求：与 `/memory/count` 相同的 `{model, messages}`，校验规则与体上限相同。
+
+用途：记忆模块的后台模型请求（当前为长期状态分析）。服务端向上游发 `{model, messages, temperature:0.2, max_tokens:2048}`；`temperature` 与 `max_tokens` 是服务端固定值，请求方不能改。`max_tokens` 等于记忆模块的输出预留（2048），预算判断 `输入 token 数 + 2048 ≤ 请求预算` 据此成立。
+
+成功 200：`{text}`，只取第一候选的消息正文。
+
+上游：数据面 `POST /v1/chat/completions`，与 `/plan` 同一个固定目标、同一把 key，失败处理也相同（plugin-3.3）：插件（界面与服务端两侧）不设超时（运行时自带的默认上限不在本契约内），也不自动重试，一次调用只发一次（数据面 401 后刷新一次 key 再重发一次除外）。运行时或网络层的超时、连接失败、上游 5xx 与其他非 200 状态一律 502 `upstream_unavailable`；200 但正文超限、不可解析或缺少 `choices[0].message.content` → 502 `upstream_invalid_response`。刷新无法进行、刷新失败或重发仍 401 → 502 `binding_invalidated`；重发不再刷新、不再重发。刷新时的写副作用与 409 分支与 `/plan` 相同。
+
+请求体、上游响应体、key 一律不落盘、不回显、不落日志。
+
+错误：401 / 403 / 409 / 422 / 429 / 502。
+
 ## plugin-4. 限流
 
 按 `req.user.directories.root` 固定 60 秒窗口；查询面同时按登录凭据分桶，任一桶达上限即 429。
@@ -290,6 +328,8 @@
 |---|---|
 | `/keys`、`/models`、`/balance`、`/account-summary`、`/model-health` | 五条合计 60 次/分（共用一个限流器） |
 | `/plan` | 6 次/分 |
+| `/memory/count` | 30 次/分（独立限流器） |
+| `/memory/chat` | 30 次/分（独立限流器） |
 | `/apply-model` | 10 次/分 |
 | `/release-custom-key` | 30 次/分 |
 | 其余 | 无专用限流 |
@@ -298,7 +338,7 @@
 
 memory-1 到 memory-4 摘自 #4 引入的三篇设计稿（`docs/memory-retrieval.md`、`docs/long-term-state.md`、`docs/memory-assistant.md`）。均为设计稿、未实现，不得暴露为 HTTP 路由；这里列接口摘要与边界，完整 schema、权限与确认要求以设计稿为准。
 
-设计稿里具体的数据结构、字段与工具定义标为「待拍板」，由同伴做最终决策；拍板前本节的字段清单可能变化，不得据此实现。
+设计稿里仍标为「待拍板」的小节尚未定稿；V1/V3/V5 已收口的字段清单以当前设计稿为准，但不得据此暴露 HTTP 路由。
 
 ## memory-1. Token 估算接口（设计稿，未实现；待拍板）
 
@@ -309,55 +349,52 @@ memory-1 到 memory-4 摘自 #4 引入的三篇设计稿（`docs/memory-retrieva
 
 `messages` 至少含 `messageid`、`text`、`is_system`、`extra[symbols]`；记忆模块不自行实现第二套分词。
 
-## memory-2. 记忆检索工具（设计稿，未实现；待拍板）
+实现状态（2026-12-26）：表中两个函数仍是设计稿。状态分析需要的「完整请求计数」（`exact` 或 `approx`）改经 `POST /memory/count`（plugin-3.4）取得，不经过这两个函数；数到的请求随后经 `POST /memory/chat`（plugin-3.5）发送。两条路由契约先行，实现随实现批合入。
+
+## memory-2. 记忆检索工具（设计稿，未实现；V1/V5 字段已收口）
 
 | 工具 | 类型 | 参数 | 返回 |
 |---|---|---|---|
-| `read_summaries` | 读 | 全部可选、模型自选：`people?`、`places?`、`tags?`、`kind?`、`min_importance?`、`role?`、`q?`、`messageid_from?`、`messageid_to?`、`order?` | 返回与超限信封见 `memory-retrieval.md` §4.3；不分页 |
-| `read_entities` | 读 | 全部可选：`type?`、`q?` | 返回与超限信封见 `memory-retrieval.md` §4.3；一次返回全部有效实体 |
-| `read_hidden_floors` | 读 | `floors:number[]`（0 起 messageid，1–8 个）、`radius?`（0–2，默认 0） | 返回与条数/字符/预算超限信封见 `memory-retrieval.md` §4.3 |
+| `read_summaries` | 读 | 全部可选、模型自选：`entities?`、`q?`（关键词数组，1–8 个）、`q_mode?`（`any` / `all`，默认 `any`）、`messageid_from?`、`messageid_to?`、`order?` | `{items:[{id,s,entities}],total}`；超限信封见 `memory-retrieval.md` §4.3；不分页 |
 
-三个工具只基于有效 Entry：`status:'ok'`、所有来源 `hiddenByMemory:true`、当前隐藏且 `messageid/hash/role/npc` 匹配。工具不做语义排序。
+`read_summaries` 只基于有效 Entry：`status:'ok'`、所有来源 `hiddenByMemory:true`、当前隐藏且 `messageid/hash/role` 匹配。工具不做语义排序。按实体筛选时先把名字经人物名册展开为该角色的全部叫法，再匹配内联 `entities`；名册见 memory-4。
 
-搜索模式与依赖模型读取的 `read_hidden_floors` 还有一道启用门槛：必须先取得本次所用模型经网关目录契约提供的上下文窗口数值；现行 `/models` 投影没有该值，字段名与形状由网关仓库定义。来源未就绪时保持不可用，不派单、不用固定常数或 `contextTokenBudget` 替代；召回按 `empty + consumed:true` 收口，助手稳定显示不可用。该门槛只约束搜索模式与依赖模型读取的隐藏原文；摘要批次和状态分析在窗口可用时按窗口收紧预算，窗口不可用时按各自配置执行，不因此停用。其余门槛（Gateway 按用途放行检索/工具权益、仅走 chat completions、目标面须支持 `tool_choice:'required'`）见 `memory-retrieval.md` §4.2。
+搜索模式的启用门槛：必须先取得插件设置的 `requestTokenBudget`，并取得 `memory-retrieval.md` §5.5 要求的精确请求计数。该上限是用户可调的插件请求预算，不是模型真实窗口，也不要求 Gateway 新增模型窗口字段。`requestTokenBudget` 或精确计数来源不可用时保持不可用，不派单、不用固定常数或 `contextTokenBudget` 替代；召回按 `empty + consumed:true` 收口，助手稳定显示不可用。其余门槛（Gateway 按用途放行检索/工具权益、仅走 chat completions、目标面须支持 `tool_choice:'required'`）见 `memory-retrieval.md` §4.2。
 
-`Entry` 是一条事件摘要：`id`、`batchId`、`sources[{messageid,hash,role,npc?,hiddenByMemory}]`、`rev`、`s`、`kind`（`state_change|promise|reveal|habit|experience`）、`importance`（`core|major|normal`）、`when`（剧情内时间标签）、`t/e`、`entities[{name,type,aliases?,note?}]`（`type` 为 `person|place|item|other`）、`p/l`（由 `entities` 投影）、`ext?`、`status:ok|stale|orphan`。实体索引由有效 Entry 折叠得出，不单独存储。`read_summaries` 返回投影，完整 Entry 由 `memory_get` 返回。
+`Entry` 是一条事件摘要：`id`、`batchId`、`sources[{messageid,hash,role,hiddenByMemory}]`、`rev`、`s`、`entities[{name,type,aliases?}]`（`type` 为 `character|object|other`）、`status:ok|stale|orphan`。实体与摘要内联存储，不单独维护实体表；`read_summaries` 只返回 `{id,s,entities}`，完整 Entry 由 `memory_get` 返回。最终搜索输出为 `{"ids":["1-1","1-2"]}`，数量不设上限，只能包含本次工具结果中出现过的摘要 id。注入时按模型顺序取前 3 个事件注入原文，其余事件只注入摘要 `s`；实际注入量受召回预算约束（`memory-retrieval.md` §4.5）。
 
-## memory-3. 记忆助手工具（设计稿，未实现；待拍板）
+## memory-3. 记忆助手工具（设计稿，未实现；工具与写协议已收口）
 
-助手只走网关 Agent/MCP，不进入酒馆聊天上下文，也不调用 ST `generateRaw`。下表只列工具与确认级别；权限、确认矩阵与撤销以 `memory-assistant.md` 为准，写语义（`id/batchId/rev`、解除隐藏、失配重绑）见 `memory-retrieval.md` §3.3 与 §6。
+助手只走网关 Agent/MCP，不进入酒馆聊天上下文，也不调用 ST `generateRaw`。下表只列工具；权限、确认与撤销以 `memory-assistant.md` 为准，所有写工具都要用户先在对话里明确同意，写语义（`id/batchId/rev`、解除隐藏、失配重绑）见 `memory-retrieval.md` §3.3 与 §6。
 
 | 工具 | 类型 | 说明 |
 |---|---|---|
-| `memory_list` / `memory_search` / `memory_get` | 读 | 列表、检索（含 `stale/orphan`）、完整 Entry |
-| `memory_patch` | 写（确认） | 改 `s`、`kind` / `importance` / `when`、`t` / `e`、`entities`、`ext`，带 `expected_rev`；系统字段只读，`p/l` 由 `entities` 投影 |
-| `memory_delete` / `memory_restore` | 写（二次确认） | 删除事件并写来源墓碑 / 精确移除墓碑 |
-| `memory_resummarize` | 写（二次确认） | 单事件或区间重摘；批量先 `dry_run` 返回 `snapshot_token` |
-| `memory_rebuild_all` | 写（二次确认） | `dry_run` 预览后重建有效条目，带 `snapshot_token` |
-| `summary_config_get` | 读 | 返回配置、schema 与 rev |
-| `summary_config_patch` | 写（确认） | 改开关、prompt、阈值与预算；带 `expected_rev`；prompt 的 dry_run 不写配置，返回 `snapshot_token`；正式调用带回 token 与 `expected_rev`，两者分别校验预览快照与当前修订 |
-| `state_get` / `state_validate` | 读 | 状态与渲染文本 / 只校验不写 |
-| `state_patch` | 写（确认） | 按 schema 改核心字段、commit/rule 条目与 ext，带 `expected_rev` |
-| `state_analyze` | 写（确认） | 触发一次分析，只改核心字段 |
-| `profile_get` | 读 | 完整 PROFILE 对象（含 `entries`、`locked`、`updatedAt`）与 `PROFILE_SCHEMA` |
-| `profile_patch` | 写（确认） | 改 `text`/`guidance`/条目，带 `expected_updatedAt`；直接改 `text` 同时写 `guidance` 并锁定 |
-| `profile_resume_auto` / `profile_reset` | 写（确认） | 恢复自动维护 / 重置画像；带 `expected_updatedAt` |
-| `chat_context` / `read_entities` / `read_hidden_floors` / `docs_search` | 读 | 助手上下文、实体索引、隐藏原文、文档检索 |
-| `plugin_config` | 读 / 写（确认） | 只接受 `STATE_CONFIG_SCHEMA` 属性名；写入带 `expected_rev`；摘要配置走 `summary_config_*` |
+| `memory_search` / `memory_get` | 读 | 与召回搜索同一套检索逻辑，关键词（可多词，`q` 数组加 `q_mode`）从摘要里匹配，命中摘要直接带回对应原文（含手动隐藏的来源）；不带条件即列表；可按状态、实体、关键词与楼号筛选，含 `stale/orphan`，`scope` 另列墓碑与失败；按 `id` 读完整 Entry。按实体筛选时先经人物名册展开该角色的全部叫法 |
+| `memory_patch` | 写 | 两种用法，分开调用：改 `s`、`entities`，带 `expected_rev`；系统字段只读。或带 `characters` 字段编辑人物名册（`{op:'new', name, aliases?}` / `{op:'alias', name, alias}` / `{op:'merge', from, into}`，与 LLM 报的名册改动同一套，见 `memory-retrieval.md` §6）；名册没有修订号，这一用法不带 `expected_rev`；改正式名与勾「始终注入」只在面板里做 |
+| `memory_resummarize` | 写 | 按 `batchId` 重做一个压缩区间；请求形式与首次压缩相同，只换成该区间的楼层 |
+| `config_get` / `config_patch` | 读 / 写 | `scope` 选 `summary`（摘要配置）或 `state`（`StateConfig`，含 `analysisInterval`）；只接受该 scope schema 的属性名，写入带 `expected_rev` |
+| `state_get` | 读 | 按角色名（正式名或别称）读状态与渲染文本；省略角色名返回全部角色 |
+| `state_patch` | 写 | 按 schema 改 `why`、`whyFrom`、`rel`、`commit` 条目、`arc.moments` 与 ext，带 `expected_rev` |
+| `state_analyze` | 写 | 立即分析没分析过的楼层，每次 N 楼一个请求、连着跑到读完（N 即 `analysisInterval`，单位是条消息，1–30），请求形式与自动分析相同；写回分析字段与名册改动，不动 `ext` |
+| `profile_get` | 读 | 入参 `scope: summary|analysis`，返回对应画像的 `text/locked/updatedAt` |
+| `profile_patch` | 写 | 入参 `scope`、`text`、`expected_updatedAt`；按用户要求改对应画像的 `text` |
+| `chat_context` / `docs_search` | 读 | 当前聊天可见楼、文档检索 |
 
-确认前不写数据、不调用模型。
+用户同意前不写数据、不调用模型。
 
-## memory-4. 长期状态与画像（设计稿，未实现；待拍板）
+## memory-4. 长期状态与画像（设计稿，未实现；V3 字段已收口）
 
 | 数据 | 说明 |
 |---|---|
-| `chat_metadata.apercus_memory` | `schema`、`config`、`entries`、`recall`、`epoch`、`nextBatchId`、`excluded`、`lastCompression`、`failures` 等；完整结构见 `memory-retrieval.md` §2 |
-| `chat_metadata.apercus_state` | `schema`、`epoch`、`blocks`、`cursors`、`scheduler`、`recentDiffs`、`previous`、`history`、`config` |
-| `StateBlock` | `rev/why/whyFrom/rel/commit/rule/arc/ext` |
-| `StateConfig` | `rev/enabled/everyNReplies/maxCommit/maxRule/maxInjectChars/analysisWindow/presenceWindowTokens` |
-| `extension_settings.apercus_state_profile` | `schema/text/guidance/entries/locked/shallowCount/updatedAt` |
+| `chat_metadata.apercus_memory` | `schema`、`config`、`entries`、`characters`（人物名册 `{id,name,aliases,alwaysInject}`）、`recall`、`epoch`、`nextBatchId`、`excluded`、`lastCompression`、`failures` 等；完整结构见 `memory-retrieval.md` §2 |
+| `chat_metadata.apercus_state` | `schema`、`epoch`、`blocks`（按名册角色 `id`）、`recentDiffs`、`previous`、`history`、`config`、`progress`（`{messageid, hash}`） |
+| `StateBlock` | `rev/why/whyFrom/rel/commit/arc/ext`（别称在人物名册，不在状态块） |
+| `StateConfig` | `rev/enabled/maxCommit/analysisInterval` |
+| `extension_settings.apercus_state_profile` | `schema` + `summaryProfile` / `analysisProfile`（各 `text/locked/updatedAt`）；前者只注入摘要生成，后者只注入状态分析 |
 
-写协议：接受旧快照的助手写入带 `expected_rev` 或 `expected_updatedAt`；`state_analyze` 基于当前状态执行，不带快照。`memory_resummarize` 批量重摘先 `dry_run` 返回 `snapshot_token`，正式执行重新核对 rev 与来源 hash；`summary_config_patch` 的 `dry_run` 同样返回 `snapshot_token`，与 `expected_rev` 分别校验预览快照和当前修订，任一不符整次拒绝。完整 schema 见 `long-term-state.md`。
+写协议：接受旧快照的助手写入带 `expected_rev` 或 `expected_updatedAt`；`state_analyze` 基于当前状态执行，不带快照。`memory_resummarize` 不带快照，执行前重新核对压缩区间全部来源的坐标与 hash。确认走对话里的 IDE 逻辑：用户明确同意后助手才调用写工具，插件不另设确认面板，也不设 `dry_run` / `snapshot_token`。完整 schema 见 `long-term-state.md`。
+
+实现状态（2026-12-26）：未实现，随实现批合入。合入后上表里有三处由记忆面板在界面层直接读写（经 SillyTavern 的 `saveMetadata`，不经 HTTP 路由）：`apercus_memory.characters`（人物名册）、`apercus_memory.config`（摘要配置：聊天没有配置时表单预填文档默认值与 `memory-retrieval.md` §3 的默认摘要提示词，首次保存 `rev` 为 1）、`apercus_state.config`（分析设置）。后两处的写入带它所依据的 `rev`，对不上就不写，并重新载入现存设置。状态分析的写回（`blocks`、`progress`、`history`）同样随实现批合入。助手工具、画像存取、摘要请求与 Entry 写回仍未实现。
 
 ## plugin-5. 变更纪律
 
