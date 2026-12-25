@@ -1,6 +1,6 @@
 # 插件 API 接口规格
 
-> v0.6。登记 15 条插件内部路由：13 条沿用 v0.5 的登记（`/login` 仍为固定 501 的保留骨架），`/memory/count`、`/memory/chat` 为记忆后台请求（2026-12-26 登记，契约先行，实现随实现批合入）。memory-* 是 #4 三篇设计稿的接口摘要，均未实现；memory-1 四个估算函数已定稿，V1/V3/V5 字段已按当前设计稿收口，仍未实现为 HTTP 路由。模型表现的正式路由契约见 plugin-2.5。变更记录：[api-changelog.md](api-changelog.md)。
+> v0.6。登记 15 条插件内部路由：13 条沿用 v0.5 的登记（`/login` 仍为固定 501 的保留骨架），`/memory/count`、`/memory/chat` 为记忆后台请求（2026-12-26 登记，已随实现批落地，契约条款未变）。memory-* 是 #4 三篇设计稿的接口摘要；memory-1 四个估算函数与 memory-4 的面板/后台流程已随实现批落地（隔离测试通过，未实机验收），memory-2 / memory-3 的助手工具仍未实现。模型表现的正式路由契约见 plugin-2.5。变更记录：[api-changelog.md](api-changelog.md)。
 > 实现依赖与核对基准见 [api-changelog.md](api-changelog.md)。
 > 本文只写插件内部契约；网关侧端点、字段、错误码与权限不在本仓库重新定义，以 Gateway 仓库 `docs/api/api.md` 为准。
 
@@ -93,8 +93,8 @@
 | POST `/apply-model` | ST 用户＋严格同源＋已授权 | 写 Custom 源 key |
 | POST `/release-custom-key` | ST 用户＋严格同源 | 清理插件自有 Custom key |
 | POST `/plan` | ST 用户＋严格同源＋已授权 | 防截断分节规划转发 |
-| POST `/memory/count` | ST 用户＋严格同源＋已授权 | 记忆后台请求的预检计数（只数、不发；接受完整请求视图含 `tools` / `response_format`；契约先行，实现随实现批合入） |
-| POST `/memory/chat` | ST 用户＋严格同源＋已授权 | 记忆后台模型请求转发（`task`: `state` / `summary` / `profile`；契约先行，实现随实现批合入） |
+| POST `/memory/count` | ST 用户＋严格同源＋已授权 | 记忆后台请求的预检计数（只数、不发；接受完整请求视图含 `tools` / `response_format`；已实现，未实机验收） |
+| POST `/memory/chat` | ST 用户＋严格同源＋已授权 | 记忆后台模型请求转发（`task`: `state` / `summary` / `profile`；已实现，未实机验收） |
 
 ## plugin-1. 状态与连接
 
@@ -287,7 +287,7 @@
 
 ### plugin-3.4 POST `/memory/count`
 
-实现状态：契约先行，未实现（登记时实现尚未合入主线）；随实现批合入。
+实现状态：已实现（`server/core.js`，随实现批落地；隔离测试通过，未实机验收，不代表生产可用）。
 
 请求：`{model, messages, tools?, tool_choice?, response_format?}` 的 JSON 对象，只接受这些字段。`model` 为非空字符串、≤512。`messages` 为 1–64 项的数组，每项只接受 `role`、`content`，`assistant` 可另带 `tool_calls`，`tool` 可另带 `tool_call_id`：
 
@@ -313,7 +313,7 @@
 
 ### plugin-3.5 POST `/memory/chat`
 
-实现状态：契约先行，未实现（登记时实现尚未合入主线）；随实现批合入。
+实现状态：已实现（`server/core.js`，随实现批落地；隔离测试通过，未实机验收，不代表生产可用）。
 
 请求：`{model, messages, task?, response_format?}` 的 JSON 对象，只接受这些字段。`model` 为非空字符串、≤512。`messages` 为 1–64 项的数组，每项恰好 `{role, content}`：`role` ∈ `system` / `user` / `assistant`，`content` 为非空字符串、≤1,000,000 字符，全部 `content` 合计 ≤2,000,000 字符。`task` ∈ `state` / `summary` / `profile`，省略时按 `state`；`response_format` 只允许在 `task:"summary"` 时出现，为 JSON 对象、序列化后 ≤65,536 字符。体上限 4 MiB。
 
@@ -345,9 +345,9 @@
 
 ## memory-0. 说明
 
-memory-1 到 memory-4 摘自 #4 引入的三篇设计稿（`docs/memory-retrieval.md`、`docs/long-term-state.md`、`docs/memory-assistant.md`）。均未实现，不得暴露为 HTTP 路由；这里列接口摘要与边界，完整 schema、权限与确认要求以设计稿为准。memory-1 已定稿（四个估算函数）；V1/V3/V5 字段清单以当前设计稿为准，但不得据此暴露 HTTP 路由。
+memory-1 到 memory-4 摘自 #4 引入的三篇设计稿（`docs/memory-retrieval.md`、`docs/long-term-state.md`、`docs/memory-assistant.md`）。均为设计稿摘要；memory-1 与 memory-4 的面板/后台流程已随实现批落地（隔离测试通过，未实机验收），memory-2 / memory-3 的助手工具仍未实现，不得暴露为 HTTP 路由。这里列接口摘要与边界，完整 schema、权限与确认要求以设计稿为准。
 
-## memory-1. Token 估算接口（契约先行，未实现；随实现批合入）
+## memory-1. Token 估算接口（已实现；未实机验收）
 
 | 接口 | 输入 | 输出 |
 |---|---|---|
@@ -358,7 +358,7 @@ memory-1 到 memory-4 摘自 #4 引入的三篇设计稿（`docs/memory-retrieva
 
 四个函数是记忆模块唯一计数接口（阈值判断、选批、注入截断、后台请求准入与面板预览都只经它们），不另写第二套分词或估算；完整返回值与语义见 `memory-retrieval.md` §5.6。`messages` 至少含 `messageid`、`text`、`is_system`、`extra[Symbol.for('ignore')]`。`source` 为 `auto` / `gateway` / `bytes`：`gateway` 经 `POST /memory/count`（plugin-3.4）取得；`bytes` 按文本 UTF-8 字节数 ÷ 3.35 向上取整，`tokenizer` 固定为 `{id:'bytes-3.35', family:'bytes', encoding:'utf-8', version:'1'}`，`countedBy:'bytes'`，只标 `rough`；`auto` 先试 `gateway`，不可用或范围不满足时退回 `bytes` 的 `rough` 结果。`request` 是最终请求视图 `{model, messages, tools?, tool_choice?, response_format?}`，经 `/memory/count` 计数。当前 Gateway 预检计数只提供 `scope:'request'`，所以 `message_text` / `visible_story` 的 `gateway` 来源返回 `{status:'unavailable', model, reason:'scope_unavailable'}`，`auto` 退回 `bytes`。`status:'unavailable'` 是正常失败结果，不抛异常、不返回 0；调用方不得继续做预算准入。
 
-实现状态（2026-12-26）：契约先行，未实现；四个函数随实现批实现（`ui/token/estimator.mjs`）。`/memory/count`（plugin-3.4）与 `/memory/chat`（plugin-3.5）同批合入；状态分析、摘要、搜索、画像与面板都经这四个函数计数。
+实现状态（2026-12-26）：已随实现批落地（`ui/token/estimator.mjs`、`ui/memory/request-hooks.mjs`；隔离测试通过，未实机验收）。`/memory/count`（plugin-3.4）与 `/memory/chat`（plugin-3.5）同批合入；状态分析、摘要、搜索、画像与面板都经这四个函数计数。
 
 ## memory-2. 记忆检索工具（设计稿，未实现；V1/V5 字段已收口）
 
@@ -393,7 +393,7 @@ memory-1 到 memory-4 摘自 #4 引入的三篇设计稿（`docs/memory-retrieva
 
 用户同意前不写数据、不调用模型。
 
-## memory-4. 长期状态与画像（设计稿，未实现；V3 字段已收口）
+## memory-4. 长期状态与画像（面板与后台流程已实现，未实机验收；助手工具未实现；V3 字段已收口）
 
 | 数据 | 说明 |
 |---|---|
@@ -407,7 +407,7 @@ memory-1 到 memory-4 摘自 #4 引入的三篇设计稿（`docs/memory-retrieva
 
 写协议：接受旧快照的助手写入带 `expected_rev` 或 `expected_updatedAt`；`state_analyze` 基于当前状态执行，不带快照。`memory_resummarize` 不带快照，执行前重新核对压缩区间全部来源的坐标与 hash。确认走对话里的 IDE 逻辑：用户明确同意后助手才调用写工具，插件不另设确认面板，也不设 `dry_run` / `snapshot_token`。完整 schema 见 `long-term-state.md`。
 
-实现状态（2026-12-26）：未实现，随实现批合入。合入后上表里有三处由记忆面板在界面层直接读写（经 SillyTavern 的 `saveMetadata`，不经 HTTP 路由）：`apercus_memory.characters`（人物名册）、`apercus_memory.config`（摘要配置：聊天没有配置时表单预填文档默认值与 `memory-retrieval.md` §3 的默认摘要提示词，首次保存 `rev` 为 1）、`apercus_state.config`（分析设置）。后两处的写入带它所依据的 `rev`，对不上就不写，并重新载入现存设置。状态分析的写回（`blocks`、`progress`、`history`）同样随实现批合入。画像存取与学习、摘要请求与 Entry 写回、召回搜索执行随实现批接入；助手工具依赖网关 Agent/MCP 契约，未落地前保持不可用。
+实现状态（2026-12-26）：已随实现批落地面板与后台流程（`state-panel.mjs`、`profile-panel.mjs`、`ui/memory/feature.mjs`、`compression-flow.mjs`、`recall-search.mjs` 等；隔离测试通过，未实机验收）。上表里有三处由记忆面板在界面层直接读写（经 SillyTavern 的 `saveMetadata`，不经 HTTP 路由）：`apercus_memory.characters`（人物名册）、`apercus_memory.config`（摘要配置：聊天没有配置时表单预填文档默认值与 `memory-retrieval.md` §3 的默认摘要提示词，首次保存 `rev` 为 1）、`apercus_state.config`（分析设置）。后两处的写入带它所依据的 `rev`，对不上就不写，并重新载入现存设置。状态分析的写回（`blocks`、`progress`、`history`）、画像存取与学习、摘要请求与 Entry 写回、召回搜索执行已接入；助手工具依赖网关 Agent/MCP 契约，未落地前保持不可用。
 
 ## plugin-5. 变更纪律
 
