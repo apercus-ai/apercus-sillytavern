@@ -75,10 +75,12 @@ function isSingleName(value, minLength, maxLength) {
         && !MULTI_NAME_SEPARATOR_RE.test(trimmed);
 }
 
-function validateAliasList(aliases, path) {
+// Stored aliases may be formal names moved by a merge, so they keep the
+// formal-name length cap; aliases an LLM reports stay at aliasMaxLength.
+function validateAliasList(aliases, path, maxLength) {
     if (!Array.isArray(aliases)) return fail(path, 'roster_alias_invalid');
     for (const alias of aliases) {
-        if (!isSingleName(alias, ROSTER_LIMITS.aliasMinLength, ROSTER_LIMITS.aliasMaxLength)) {
+        if (!isSingleName(alias, ROSTER_LIMITS.aliasMinLength, maxLength)) {
             return fail(path, 'roster_alias_invalid');
         }
     }
@@ -110,7 +112,7 @@ export function validateRosterCharacter(character) {
         return fail('character.name', 'roster_name_invalid');
     }
     if (character.aliases !== undefined) {
-        const aliases = validateAliasList(character.aliases, 'character.aliases');
+        const aliases = validateAliasList(character.aliases, 'character.aliases', ROSTER_LIMITS.nameMaxLength);
         if (!aliases.ok) return aliases;
         const seen = new Set([normalizeName(character.name)]);
         for (const alias of character.aliases) {
@@ -167,7 +169,7 @@ function validateRosterOp(op) {
             : fail('alias', 'roster_alias_invalid');
     }
     if (op.aliases === undefined) return { ok: true };
-    const aliases = validateAliasList(op.aliases, 'aliases');
+    const aliases = validateAliasList(op.aliases, 'aliases', ROSTER_LIMITS.aliasMaxLength);
     if (!aliases.ok) return aliases;
     const seen = new Set([normalizeName(op.name)]);
     for (const alias of op.aliases) {

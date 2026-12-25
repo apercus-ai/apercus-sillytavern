@@ -37,6 +37,9 @@ test('normalizeName folds width, drops zero-width characters, trims and lowercas
 test('validateRosterCharacter applies the name and alias rules', () => {
     assert.deepEqual(R.validateRosterCharacter(grey), { ok: true });
     assert.deepEqual(R.validateRosterCharacter({ id: 'grey00001', name: '灰袍人' }), { ok: true });
+    // Stored aliases may be formal names moved by a merge, so they follow the
+    // formal-name length cap (1–32), not the 8-character LLM alias cap.
+    assert.deepEqual(R.validateRosterCharacter({ id: 'grey00001', name: '灰袍人', aliases: ['一二三四五六七八九'] }), { ok: true });
     const bad = [
         [{ id: 'A1', name: '灰袍人' }, 'roster_id_invalid'],
         [{ id: '', name: '灰袍人' }, 'roster_id_invalid'],
@@ -44,7 +47,7 @@ test('validateRosterCharacter applies the name and alias rules', () => {
         [{ id: 'grey00001', name: '名'.repeat(33) }, 'roster_name_invalid'],
         [{ id: 'grey00001', name: '灰袍人、周伯' }, 'roster_name_invalid'],
         [{ id: 'grey00001', name: '灰袍人', aliases: '灰袍人' }, 'roster_alias_invalid'],
-        [{ id: 'grey00001', name: '灰袍人', aliases: ['一二三四五六七八九'] }, 'roster_alias_invalid'],
+        [{ id: 'grey00001', name: '灰袍人', aliases: ['名'.repeat(33)] }, 'roster_alias_invalid'],
         [{ id: 'grey00001', name: '灰袍人', aliases: ['灰袍人（神秘人）'] }, 'roster_alias_invalid'],
         [{ id: 'grey00001', name: '灰袍人', aliases: ['灰袍', '灰袍'] }, 'roster_alias_duplicate'],
         [{ id: 'grey00001', name: '灰袍人', aliases: ['灰袍人'] }, 'roster_alias_duplicate'],
@@ -90,6 +93,7 @@ test('validateRosterOps accepts the three ops and rejects everything else', () =
         [[{ op: 'merge', from: '灰袍人' }], 'roster_op_invalid'],
         [[{ op: 'new', name: '林远山、林师父' }], 'roster_name_invalid'],
         [[{ op: 'alias', name: '林远山', alias: '一二三四五六七八九' }], 'roster_alias_invalid'],
+        [[{ op: 'new', name: '林远山', aliases: ['一二三四五六七八九'] }], 'roster_alias_invalid'],
         [[{ op: 'new', name: '林远山', aliases: ['林远山'] }], 'roster_alias_duplicate'],
         [[{ op: 'new', name: '林远山', aliases: ['林师父', '林师父'] }], 'roster_alias_duplicate'],
     ];
@@ -124,6 +128,20 @@ test('applyRosterOps creates, aliases and merges', () => {
     }]);
     assert.deepEqual(merged.merged, [{ fromId: 'grey00001', intoId: 'zhou00001', fromName: '灰袍人' }]);
     assert.deepEqual(merged.applied, [{ op: 'merge', from: '灰袍人', into: '周伯' }]);
+});
+
+test('a merged formal name longer than the alias cap stays a valid stored alias', () => {
+    const longName = '灰袍人的正式名字真的很长';
+    assert.equal(longName.length, 12);
+    const long = { id: 'long00001', name: longName, aliases: [], alwaysInject: false };
+    const merged = R.applyRosterOps([long, zhou], [
+        { op: 'merge', from: longName, into: '周伯' },
+    ], { generateId: idGen() });
+    assert.equal(merged.ok, true);
+    assert.deepEqual(merged.characters, [{
+        id: 'zhou00001', name: '周伯', aliases: ['周老头', longName], alwaysInject: true,
+    }]);
+    assert.deepEqual(R.validateRoster(merged.characters), { ok: true });
 });
 
 test('findRosterCharacter resolves formal names and aliases after normalization', () => {

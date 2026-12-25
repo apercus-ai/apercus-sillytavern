@@ -262,6 +262,16 @@ test('roster draft renames, edits aliases and toggles always-inject in place', (
     assert.deepEqual(P.validateRosterDraft([{ ...original[0], aliases: '周老头、' }, original[1]], original), {
         ok: false, errors: [{ row: 0, field: 'aliases', reason: 'roster_alias_invalid' }],
     });
+    // The panel edits stored aliases, which follow the formal-name cap (32).
+    const longAlias = '灰袍人的正式名字真的很长';
+    assert.equal(P.validateRosterDraft([
+        { id: 'zhou00001', name: '周伯', aliases: `周老头、${longAlias}`, alwaysInject: true },
+        original[1],
+    ], original).ok, true);
+    assert.deepEqual(P.validateRosterDraft([
+        { id: 'zhou00001', name: '周伯', aliases: '名'.repeat(33), alwaysInject: true },
+        original[1],
+    ], original), { ok: false, errors: [{ row: 0, field: 'aliases', reason: 'roster_alias_invalid' }] });
 });
 
 test('state config draft validates the interval and the commit cap through the shared validator', () => {
@@ -348,7 +358,7 @@ test('state analysis view keeps the progress mismatch on its own line next to an
 test('roster error text names the rows to fix in plain words', () => {
     assert.equal(P.rosterErrorText([]), '名册没有改动，未保存。');
     assert.equal(P.rosterErrorText([{ row: 1, field: 'aliases', reason: 'roster_alias_invalid' }]),
-        '第 2 行：别称每条 1–8 字，多个用顿号分开，不能留空，未保存。');
+        '第 2 行：别称每条 1–32 字，多个用顿号分开，不能留空，未保存。');
     assert.equal(P.rosterErrorText([
         { row: 0, field: 'name', reason: 'roster_name_invalid' },
         { row: 1, field: 'name', reason: 'roster_name_conflict' },

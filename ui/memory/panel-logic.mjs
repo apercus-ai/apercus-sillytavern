@@ -593,7 +593,7 @@ export function stateAnalysisView(input) {
 const ROSTER_ERROR_TEXT = Object.freeze({
     roster_id_invalid: '这一行和原来的人物对不上',
     roster_name_invalid: `正式名只能填 ${ROSTER_LIMITS.nameMinLength}–${ROSTER_LIMITS.nameMaxLength} 字的一个名字`,
-    roster_alias_invalid: `别称每条 ${ROSTER_LIMITS.aliasMinLength}–${ROSTER_LIMITS.aliasMaxLength} 字，多个用顿号分开，不能留空`,
+    roster_alias_invalid: `别称每条 ${ROSTER_LIMITS.aliasMinLength}–${ROSTER_LIMITS.nameMaxLength} 字，多个用顿号分开，不能留空`,
     roster_alias_duplicate: '别称和正式名或另一条别称重复了',
     roster_name_conflict: '正式名或别称和别的人物重复了',
 });
