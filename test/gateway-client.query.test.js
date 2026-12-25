@@ -12,6 +12,7 @@ const ME_URL = 'https://gateway.apercus.ai/api/plugin/me';
 const KEYS_URL = 'https://gateway.apercus.ai/api/plugin/me/keys';
 const MODELS_URL = 'https://gateway.apercus.ai/api/plugin/me/models';
 const BALANCE_URL = 'https://gateway.apercus.ai/api/plugin/me/balance';
+const MODEL_HEALTH_URL = 'https://gateway.apercus.ai/api/plugin/me/model-health';
 
 const VALID_BALANCE = {
     permanent_balance: '1.000000',
@@ -73,6 +74,9 @@ async function assertRejectsFixed(promise, code) {
         }
         if (code === 'plugin_balance_fetch_failed') {
             assert.equal(error.message, '网关余额查询失败：网关不可用或响应无效。');
+        }
+        if (code === 'plugin_model_health_fetch_failed') {
+            assert.equal(error.message, '网关模型表现查询失败：网关不可用或响应无效。');
         }
         return true;
     });
@@ -174,6 +178,158 @@ test('fetchModels projects data[].id to name and keeps optional catalog fields',
     }
 });
 
+test('fetchModelHealth projects the six required keys and drops extra gateway fields', async () => {
+    const payload = {
+        items: [
+            {
+                name: 'model-a',
+                success_rate: '0.98',
+                sample_count: 420,
+                ttft_ms_p50: 850,
+                tps_p50: 42.5,
+                last_observed_at: '2026-12-15T10:30:00Z',
+                protocol_faces: ['chat'],
+                status: 'healthy',
+                success_buckets: [{ success_rate: '1.00', sample_count: 1 }],
+                reason: 'ignored',
+                window_seconds: 86400,
+            },
+            {
+                name: 'model-b',
+                success_rate: null,
+                sample_count: 0,
+                ttft_ms_p50: null,
+                tps_p50: null,
+                last_observed_at: null,
+                status: 'unknown',
+            },
+        ],
+    };
+    const fetchImpl = makeFetch(jsonResponse(payload));
+    const client = makeClient(fetchImpl);
+    const result = await client.fetchModelHealth('cred_abc');
+    assert.deepEqual(result, {
+        items: [
+            {
+                name: 'model-a',
+                success_rate: '0.98',
+                sample_count: 420,
+                ttft_ms_p50: 850,
+                tps_p50: 42.5,
+                last_observed_at: '2026-12-15T10:30:00Z',
+            },
+            {
+                name: 'model-b',
+                success_rate: null,
+                sample_count: 0,
+                ttft_ms_p50: null,
+                tps_p50: null,
+                last_observed_at: null,
+            },
+        ],
+    });
+    assert.equal(fetchImpl.calls[0].url, MODEL_HEALTH_URL);
+    assert.equal(fetchImpl.calls[0].options.method, 'GET');
+    assert.equal(JSON.stringify(result).includes('success_buckets'), false);
+    assert.equal(JSON.stringify(result).includes('ignored'), false);
+
+    const baseItem = {
+        name: 'model-a',
+        success_rate: '1.00',
+        sample_count: 1,
+        ttft_ms_p50: 0,
+        tps_p50: 0,
+        last_observed_at: '2026-12-15T10:30:00Z',
+    };
+    const bad = [
+        {},
+        { items: 'nope' },
+        { items: [null] },
+        { items: new Array(501).fill(baseItem) },
+        ...['name', 'success_rate', 'sample_count', 'ttft_ms_p50', 'tps_p50', 'last_observed_at'].map((key) => {
+            const item = { ...baseItem };
+            delete item[key];
+            return { items: [item] };
+        }),
+        { items: [{ ...baseItem, name: '' }] },
+        { items: [{ ...baseItem, name: 'x'.repeat(513) }] },
+        { items: [{ ...baseItem, name: 'bad\nname' }] },
+        { items: [{ ...baseItem, name: 'bad\u0085name' }] },
+        { items: [{ ...baseItem, success_rate: '1.0' }] },
+        { items: [{ ...baseItem, success_rate: '0.5' }] },
+        { items: [{ ...baseItem, success_rate: 0.98 }] },
+        { items: [{ ...baseItem, sample_count: -1 }] },
+        { items: [{ ...baseItem, sample_count: 1.5 }] },
+        { items: [{ ...baseItem, sample_count: Number.MAX_SAFE_INTEGER + 1 }] },
+        { items: [{ ...baseItem, sample_count: '1' }] },
+        { items: [{ ...baseItem, ttft_ms_p50: -1 }] },
+        { items: [{ ...baseItem, ttft_ms_p50: 185.5 }] },
+        { items: [{ ...baseItem, ttft_ms_p50: Number.MAX_SAFE_INTEGER + 1 }] },
+        { items: [{ ...baseItem, ttft_ms_p50: '850' }] },
+        { items: [{ ...baseItem, tps_p50: -1 }] },
+        { items: [{ ...baseItem, tps_p50: '1' }] },
+        { items: [{ ...baseItem, last_observed_at: 'not-a-date' }] },
+        { items: [{ ...baseItem, last_observed_at: '' }] },
+        { items: [{ ...baseItem, last_observed_at: 'x'.repeat(65) }] },
+    ];
+    for (const payloadBad of bad) {
+        await assert.rejects(
+            makeClient(makeFetch(jsonResponse(payloadBad))).fetchModelHealth('cred_abc'),
+            (error) => {
+                assert.equal(error.code, 'plugin_model_health_fetch_failed');
+                assert.equal(error.message, '网关模型表现查询失败：网关不可用或响应无效。');
+                assert.equal(error.invalidShape, true);
+                return true;
+            },
+        );
+    }
+    // 条数上限的边界：恰好 500 条通过（501 条在上面的 bad 里已覆盖拒绝）。
+    const atLimit = await makeClient(makeFetch(jsonResponse({ items: new Array(500).fill(baseItem) })))
+        .fetchModelHealth('cred_abc');
+    assert.equal(atLimit.items.length, 500);
+});
+
+test('query response bodies allow exactly 512 KiB and reject one byte over', async () => {
+    const padJson = (payload, size) => {
+        const json = JSON.stringify(payload);
+        return json + ' '.repeat(size - json.length);
+    };
+    const exact = padJson({ items: [] }, 524288);
+    assert.equal(Buffer.byteLength(exact, 'utf8'), 524288);
+    const ok = await makeClient(makeFetch({
+        status: 200,
+        body: streamOf(exact),
+    })).fetchModelHealth('cred_abc');
+    assert.deepEqual(ok, { items: [] });
+
+    let cancelled = false;
+    const overBytes = Buffer.from(padJson({ items: [] }, 524289), 'utf8');
+    const body = {
+        getReader() {
+            let sent = false;
+            return {
+                read: async () => {
+                    if (sent) return { done: true };
+                    sent = true;
+                    return { done: false, value: new Uint8Array(overBytes) };
+                },
+                cancel: async () => { cancelled = true; },
+            };
+        },
+    };
+    await assert.rejects(
+        makeClient(makeFetch({ status: 200, body })).fetchModelHealth('cred_abc'),
+        (error) => {
+            assert.equal(error.code, 'plugin_model_health_fetch_failed');
+            assert.equal(error.message, '网关模型表现查询失败：网关不可用或响应无效。');
+            // 超限是有界读取失败，不是上游形态不符，路由层按 upstream_unavailable 折叠。
+            assert.equal(error.invalidShape, false);
+            return true;
+        },
+    );
+    assert.equal(cancelled, true, '超 512 KiB 一字节也应取消正文流');
+});
+
 test('fetchBalance requires H/K to be strings but does not reject invalid values (S9 degradation)', async () => {
     const fetchImpl = makeFetch(jsonResponse(VALID_BALANCE));
     const client = makeClient(fetchImpl);
@@ -222,7 +378,7 @@ test('fetchBalance requires H/K to be strings but does not reject invalid values
 });
 
 test('query 401 raises unauthorized (login invalid), other statuses stay unchecked', async () => {
-    for (const method of ['fetchMe', 'fetchKeys', 'fetchModels', 'fetchBalance']) {
+    for (const method of ['fetchMe', 'fetchKeys', 'fetchModels', 'fetchBalance', 'fetchModelHealth']) {
         const client = makeClient(makeFetch({ status: 401, body: streamOf('{"error":"leak"}') }));
         await assert.rejects(client[method]('cred_abc'), (error) => {
             assert.equal(error.unauthorized, true);
@@ -230,7 +386,7 @@ test('query 401 raises unauthorized (login invalid), other statuses stay uncheck
             return true;
         });
     }
-    for (const method of ['fetchMe', 'fetchKeys', 'fetchModels', 'fetchBalance']) {
+    for (const method of ['fetchMe', 'fetchKeys', 'fetchModels', 'fetchBalance', 'fetchModelHealth']) {
         for (const status of [403, 429, 500, 503]) {
             const client = makeClient(makeFetch({ status, body: streamOf('{"error":"leak"}') }));
             await assert.rejects(client[method]('cred_abc'), (error) => {
@@ -240,19 +396,21 @@ test('query 401 raises unauthorized (login invalid), other statuses stay uncheck
             });
         }
     }
-    for (const method of ['fetchMe', 'fetchKeys', 'fetchModels', 'fetchBalance']) {
+    for (const method of ['fetchMe', 'fetchKeys', 'fetchModels', 'fetchBalance', 'fetchModelHealth']) {
         await assertRejectsFixed(makeClient(makeFetch(jsonResponse({})))[method](''), method === 'fetchMe'
             ? 'plugin_me_fetch_failed'
             : method === 'fetchKeys'
                 ? 'plugin_keys_fetch_failed'
                 : method === 'fetchModels'
                     ? 'plugin_models_fetch_failed'
-                    : 'plugin_balance_fetch_failed');
+                    : method === 'fetchBalance'
+                        ? 'plugin_balance_fetch_failed'
+                        : 'plugin_model_health_fetch_failed');
     }
 });
 
 test('bad JSON and oversized bodies fail closed without reading the whole body', async () => {
-    for (const method of ['fetchMe', 'fetchKeys', 'fetchModels', 'fetchBalance']) {
+    for (const method of ['fetchMe', 'fetchKeys', 'fetchModels', 'fetchBalance', 'fetchModelHealth']) {
         const client = makeClient(makeFetch({ status: 200, body: streamOf('{bad') }));
         await assert.rejects(client[method]('cred_abc'), (error) => {
             assert.equal(error.invalidShape, true);
@@ -271,12 +429,18 @@ test('bad JSON and oversized bodies fail closed without reading the whole body',
         },
     };
     const client = makeClient(makeFetch({ status: 200, body }));
-    await assertRejectsFixed(client.fetchKeys('cred_abc'), 'plugin_keys_fetch_failed');
-    assert.equal(cancelled, true);
+    for (const [method, code] of [
+        ['fetchKeys', 'plugin_keys_fetch_failed'],
+        ['fetchModelHealth', 'plugin_model_health_fetch_failed'],
+    ]) {
+        cancelled = false;
+        await assertRejectsFixed(client[method]('cred_abc'), code);
+        assert.equal(cancelled, true, `${method} 应取消超限正文流`);
+    }
 });
 
 test('network failures and timeouts are fixed errors and never retried', async () => {
-    for (const method of ['fetchMe', 'fetchKeys', 'fetchModels', 'fetchBalance']) {
+    for (const method of ['fetchMe', 'fetchKeys', 'fetchModels', 'fetchBalance', 'fetchModelHealth']) {
         const fetchImpl = makeFetch(async () => { throw new TypeError('fetch failed'); });
         const client = makeClient(fetchImpl);
         await assert.rejects(client[method]('cred_abc'), (error) => {
@@ -311,6 +475,14 @@ test('the query client never logs URLs, bodies, or credential values', async () 
             if (url === KEYS_URL) return jsonResponse({ keys: [{ id: 'd', name: 'n', masked: 'm', status: 'enabled' }] });
             if (url === MODELS_URL) return jsonResponse({ object: 'list', data: [{ id: 'm', protocol_faces: ['chat'] }] });
             if (url === BALANCE_URL) return jsonResponse(VALID_BALANCE);
+            if (url === MODEL_HEALTH_URL) {
+                return jsonResponse({
+                    items: [{
+                        name: 'm', success_rate: null, sample_count: 0,
+                        ttft_ms_p50: null, tps_p50: null, last_observed_at: null,
+                    }],
+                });
+            }
             return { status: 500 };
         });
         const client = makeClient(fetchImpl);
@@ -318,12 +490,14 @@ test('the query client never logs URLs, bodies, or credential values', async () 
         await client.fetchKeys('cred_abc');
         await client.fetchModels('cred_abc');
         await client.fetchBalance('cred_abc');
+        await client.fetchModelHealth('cred_abc');
 
         const failing = makeClient(makeFetch({ status: 500, body: streamOf('leak') }));
         await assert.rejects(failing.fetchMe('cred_abc'));
         await assert.rejects(failing.fetchKeys('cred_abc'));
         await assert.rejects(failing.fetchModels('cred_abc'));
         await assert.rejects(failing.fetchBalance('cred_abc'));
+        await assert.rejects(failing.fetchModelHealth('cred_abc'));
         assert.equal(recorded.length, 0);
     } finally {
         for (const method of methods) {

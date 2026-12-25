@@ -13,9 +13,10 @@
 | 网关连接（v3） | 已授权（本地实机） | 2026-12-06 本地 1.19.1 实例完成通行证登录、门户批准、凭据领取与模型接入；ST API 连接检查为“有效的”。C1 冻结与生产门控不受影响 |
 | Key 列表 / 退出登录 | 查询面已打通 | `GET /keys` 实测返回 1 把脱敏 key；`POST /logout` 幂等（未在本地实机触发退出） |
 | 模型选择 | 已接入（本地实机） | `GET /models` 实测 9 个模型；确认后写 `custom_url`/`custom_model`，`deepseek-v4.1-flash` 已接入 Custom 源（切源需确认） |
+| 模型表现 | 已实现（隔离 SillyTavern 1.19.1 + mock 冒烟；真实网关验收阻塞） | `GET /model-health` 按网关 v1.94 契约接入；其运行时实现仍待 APE-146 实现批挂载。严格校验并只投影六个模型表现字段，选项显示成功率，折叠区展示样本数/P50/最近观测；只随模型刷新或手动刷新取数，不做周期轮询 |
 | 余额 / 阈值 | 查询面已打通 | `GET /balance` 按 v1.63+ `weekly_quota*` 字段与 v1.65+ 的 `wallet_source=pass` / `wallet_stale` 语义解析；`wallet_stale=true` 时该面只提供生效周额度档位（`weekly_quota`，与门户 `effective_benefits.weekly_quota` 同源）与门户账单入口，H/K 正常展示，不推算剩余、不显示 0；该明细仅在账户摘要不可用时作为降级展示 |
 | 账户摘要 | 已实现（本地联调） | `GET /account-summary` 读网关 v1.79 十三键（微度整数，六位小数展示），金额与门户同源；403/503 各自降级文案，失败不显示 0。面板为折叠区：收起只显示 `total_remaining`（当前剩余），展开显示付费余额/欠额/套餐/到期/门户入口，总剩余不在明细中重复；摘要可用时旧钱包明细整组隐藏。**跨账号防护**：摘要按「绑定代际」配对，代际三路（响应 / `/status` / 发起时）全等才渲染，同名账号重绑后旧余额不会挂在新绑定下；代际随绑定落盘，重启不失效 |
-| 防截断分节（B2） | 已实现（stub） | 规划调用经插件服务端 `/plan`（Bearer 当前 key）；未授权时 409，默认关闭。生成时预设摘要与条目内容会发送到 `api.apercus.ai`（脱敏非穷尽，不是安全控制） |
+| 防截断分节（B2） | 已实现（stub） | 规划调用经插件服务端 `/plan`（Bearer 当前 key）；未授权时 409，默认关闭。一次调用同时出节名单与分层；预设设置与条目内容**原样**发送到 `api.apercus.ai`（不脱敏，预设里不要放凭据）；`/plan` 不设超时、不自动重试 |
 | 上下文计量 | 已实现（stub） | 发送时/面板打开时估算；上限按 ST 聊天补全设置（1.17.0 口径） |
 | Key 保存 / 凭据交付 | 已交付（本地实机） | 仅经网关连接交付；本地实例已写入 `apercus_gateway` 信封，Custom 源使用当前 key；不提供手填 key、共享 key 或任何替代入口 |
 | 原生协议适配 | blocked | 本版没有已核实、已落地的原生适配器；选择模型不代表可连接 |
@@ -23,9 +24,11 @@
 
 不要把 `GET /status` 的 200 理解为登录成功：`connected` 恒为 `false`，三个协议面均为 `false`。「已授权」与「已连接」分层——已连接只在酒馆报告连接成功后显示。
 
+输入栏左侧的 Apercus 快捷按钮打开右下角悬浮窗：可直接选择模型（仍需确认弹窗）并查看当前剩余额度；「完整面板」仍进入扩展设置里的完整面板。
+
 ### 插件路由（挂载在 `/api/plugins/apercus-gateway`）
 
-`GET /status`、`POST /connect`、`GET /connect/status`、`POST /logout`、`GET /keys`、`GET /models`、`GET /balance`、`GET /account-summary`、`POST /plan`、`POST /apply-model`、`POST /release-custom-key`、`POST /login`（骨架，501）。
+`GET /status`、`POST /connect`、`GET /connect/status`、`POST /logout`、`GET /keys`、`GET /models`、`GET /model-health`、`GET /balance`、`GET /account-summary`、`POST /plan`、`POST /apply-model`、`POST /release-custom-key`、`POST /login`（骨架，501）。
 
 > 规格草案 §2 计「7 新＋1 改」；实现偏离：另增 `POST /apply-model`（模型接入确认）与 `POST /release-custom-key`（运行时清理插件写入的 Custom 凭据）；`GET /connect/status` 的 pending 响应附加 `write_retry:{attempt,max}`（写入重试态）；`GET /status` 附加 `connect_pending`（独立于 state 表示仍有存活连接请求，用于已授权后重新发起的连接在刷新后恢复轮询）与 invalid 状态的 `local_cleared` / `custom_cleared`（登录失效时信封与 Custom 源的清理结果，UI 据此清空或保留 Custom 设置）；查询面对象响应附 `auth_generation`（服务端读取时所用绑定的代际，空值不外发；UI 与本标签 `/status` 确认值不一致即丢弃，防多标签换号后串号展示）；v3 设计已无 `POST /login`，本仓仍保留骨架 501（待删）。以上待 C1 契约评审回写。
 
@@ -83,15 +86,17 @@ enableServerPlugins: true
 服务端插件只访问两类编译期常量目标（两个 host），不接受请求方传入的 URL、Origin 或目标覆盖：
 
 - 数据面 host `https://api.apercus.ai`：`/v1/chat/completions`（防截断规划转发，Bearer 当前 key）
-- 网关 host `https://gateway.apercus.ai`：`/api/connect/*`（连接授权：发起 / 轮询）、`/api/plugin/*`（查询面：`/me`、`/me/keys`、`/me/key`、`/me/models`、`/me/balance`、`/me/account-summary`、`/me/usage`、`/logout`）。当前插件消费 `/me/keys`、`/me/key`、`/me/models`、`/me/balance`、`/me/account-summary`、`/logout`；`/me` 与 `/me/usage` 未消费（usage 字段清单待 C1 冻结后接入）。
+- 网关 host `https://gateway.apercus.ai`：`/api/connect/*`（连接授权：发起 / 轮询）、`/api/plugin/*`（查询面：`/me`、`/me/keys`、`/me/key`、`/me/models`、`/me/model-health`、`/me/balance`、`/me/account-summary`、`/me/usage`、`/logout`）。当前插件消费 `/me/keys`、`/me/key`、`/me/models`、`/me/model-health`、`/me/balance`、`/me/account-summary`、`/logout`；`/me` 与 `/me/usage` 未消费（usage 字段清单待 C1 冻结后接入）。
 
 目录、余额与规划请求只使用当前 SillyTavern 用户的服务器端连接，不回落到默认用户；未连接时返回 `409 not_connected`。浏览器不保存原始 key、不读取共享 key、不显示 `Authorization`；服务端只把连接契约取得的 key 与登录凭据写入两个专用 secret 命名空间（见下）。
 
-**防截断的披露与互斥**：
+**防截断的披露与工具声明剥离**：
 
-- 生成节名单会把预设内容发送到 `api.apercus.ai`：调用一发送摘要（截断 ≤16000 字符），调用二再发送全部条目（含已关闭）的名称与内容（预算 ≤16000 字符）。脱敏只覆盖常见密钥形态（字段名过滤 + `sk-` / `Bearer` / `key=` 等值模式），**不是安全控制**，不保证清除全部敏感内容。
-- 防截断开关打开时，编辑预设可能触发自动重分层调用（消耗额度）；两次调用共用一个模型选择。
-- 与 S喵 等社区防截断注入脚本**互斥使用**（同类注入会互相覆盖/冲突）。
+- 生成节名单与分层会把预设设置与条目（含已关闭）的名称与内容**原样**发送到 `api.apercus.ai`：不脱敏、不剔除字段，**预设内容里不要放凭据**。放不下的条目不进清单，设置段超过 8000 字符会截断；提示词整段不超过 32768 字符，且 JSON 转义后不超过 60KiB。
+- 出题只有一次 `/plan` 调用（同时出节名单与分层），只在用户点「生成 / 重新生成」时发生；编辑预设**不会**自动重分层或调用模型，只在条目新增、删除、排序或结构层条目内容变化时提示重新生成。
+- `/plan` 不设超时、不自动重试：上游超时、连接失败、5xx 或回复格式不对都直接报错，由用户手动重试（key 失效时刷新后重发是插件既有行为）。生成期间「生成节名单」按钮变成「取消生成」（开始生成后 0.5 秒内的点击不当作取消，防双击）：取消只中断界面这边的等待，面板回到之前的样子，已经发出的那次调用不会被撤回。
+- 开着其他脚本（如酒馆助手）的函数工具时，插件会把 `tools` / `tool_choice` / `response_format` / `json_schema` / `functions` / `function_call` 并入本次请求副本的 `custom_exclude_body`，由酒馆在发出前删掉：该条回复里脚本的函数调用不可用；设计上不影响分节，实机验证待完成。只改本次请求，不写回酒馆设置。
+- 自己写的 `custom_exclude_body` 必须是每行一个「- 字段名」的块式清单；是别的写法（flow 数组、缩进项、块标量、键值对等）时插件不注入并提示。
 - **B2 依赖 WebCrypto 安全上下文**（`https` 或 `localhost`）：局域网明文 `http://192.168.x.x` 直连时 `crypto.subtle` 不可用，B2 功能整体禁用（面板不渲染），属部署前置而非缺陷。
 - `custom_include_body` 为空串时视为"无用户字段"并写入插件两键（首次注入的必要条件，与规格草案字面"空串不写入"的偏离已登记）；非法 JSON 不写入；用户同名键优先。
 
@@ -116,7 +121,7 @@ Pass 是未来唯一的身份权威。网关连接契约（v1.35 草稿）采用
 - **多用户隔离**：仅在 ST `enableUserAccounts: true` 下成立；反向代理认证只产生单一 principal，不能替代 ST 用户边界。
 - **DNS rebinding / 宿主防护**：ST 默认单用户无认证边界且 `hostWhitelist` 默认关闭——「可信本机」不含本机浏览器中的不可信网页；须开启 `hostWhitelist` 并列出实际 host，或置于有认证的反向代理之后。插件自身另有一层 **Host 允许清单**：默认只接受 loopback 字面量（`localhost`/`127.0.0.1`/`::1`），非 loopback 部署须经 `APERCUS_ALLOWED_HOSTS`（逗号分隔精确 host）显式放行。DNS rebinding 一旦绕过同源闸，后果不止“读状态”：可用你的 key 发起模型调用消耗额度并读取输出、经 `/apply-model` 把原始 key 写入 ST 全局 Custom 凭据、再由 ST 自身的 Custom 生成把该 key 发往任意预设 URL，还可强制退出登录。务必按上述前置部署。
 - **HTTPS 反代**：插件的写路由做精确同源校验；反向代理终止 TLS 时须设置 `X-Forwarded-Proto: https` 并透传原始 `Host`，否则写路由会 403（fail-closed）。
-- **规划请求上限**：`/plan` 请求体上限 64KiB（为容纳 ≤16000 字符 CJK 预设摘要；规格草案的 16KiB 与该摘要上限自相矛盾，按 64KiB 实施并登记）。
+- **规划请求上限**：`/plan` 请求体上限 64KiB；提示词 ≤32768 字符，且 JSON 转义后 ≤60KiB（界面侧按转义后字节留余量，避免到服务端才被 422）。
 - 多用户部署需同时满足上方多用户隔离条件，并满足 DNS rebinding 防护之一。
 - **Custom 源凭据提醒**：接入模型后网关 key 会写入当前用户的 `api_key_custom`（ST Custom 源读取的按用户凭据，非全局共享）。若随后切换到 `custom_url` 指向非网关地址的预设/配置，ST 会把该 key 发往该地址（`bind_preset_to_connection` 默认开启）——请勿将网关 key 与第三方端点混用；插件在预设切换与生成前**尽力**清理自己写入的条目，但 ST 自身的 Connect/Test 状态检查、手动编辑 URL、清理失败窗口不在自动清理覆盖内（清理失败即意味着 key 可能已外送）。退出登录/登录失效时只清除自己写入的条目；清理后若 Custom 源 URL 仍指向网关，UI 会清空 Custom URL/模型（不猜旧地址，用户重新选择模型），避免 ST 删除活动条目后重新激活的用户自有 key 继续发往网关；登录失效按服务端 `custom_cleared`：Custom 清理未确认时强制清空 Custom URL，Custom 已清且用户 URL 为第三方地址时保留用户配置（清空落盘未确认时会显式提示）。接入切换窗口内，原先的第三方 Custom key 也可能被短暂发往网关；预设 `custom_include_headers`/`custom_include_body` 中的第三方凭据在切换到网关源时也可能随请求发出，接入前请自行清理。
 - **Key 列表**：v1 恒一把 key，列表只读展示（名称/脱敏标识/状态）；多 key 选用交互待 C1 冻结后补。
@@ -155,6 +160,8 @@ npm run check
 `tools/mock-gateway/` 提供 v1.35 连接/查询/数据面的最小本地假网关，用于在**独立 SillyTavern 测试实例**里跑通真实 HTTP 链路（连接 → 授权页 → 批准 → 轮询领取 → key/模型/额度 → 模型接入 → B2 `/plan` → 退出登录）。使用方式见该目录 README。
 
 边界：mock 不是网关实现、不接收真实 key、不得用于生产或真实联调；`patch-test-instance.mjs` 只改部署副本并强制 loopback，仓库内固定 host 常量不变；测完用 `--restore` 恢复。补丁脚本写前会校验目标是插件部署目录（按 `package.json` name / `manifest.json` display_name 的 apercus 标识判定，误指 ST 根目录或别的扩展都会拒绝，不会覆盖宿主文件）、拒绝仍持有 `apercus_gateway` 真实信封的部署（扫 `<ST>/data` 下**每个** handle，`--data` 只追加不缩窄；`secrets.json` 读不了也拒绝，避免把读不到的活凭据指向 loopback）、并把原文件备份为 `*.mock-patch-backup`，`--restore` 优先写回原件。清单记录每个文件的来源（`created` / `backed-up`）；清单丢失或损坏而文件已不含生产常量时拒绝再次打补丁（否则会把 mock 内容当原件备份），恢复前要求每个文件都有有效条目且备份确为普通文件。mock 测试通过不等于真实网关验收。
+
+模型表现的隔离冒烟于 2026-12-16 在本地 SillyTavern 1.19.1 + loopback mock 完成：网页授权后同时取得模型目录与三条模型表现，选项显示成功率，折叠区展示样本数、P50、null 降级及 UTC 最近观测；展开/收起与刷新正常，手动健康刷新只新增一次 `/model-health`，不请求 `/models`。在浏览器请求层注入一次健康请求网络错误后，旧成功率会移除，原有目录与协议面标注保留，恢复请求后数据重新出现。正常退出来自 mock 测试账号，显示“已退出登录”，健康区隐藏，模型下拉恢复为“登录后可用”。该冒烟不是网关故障注入或真实网关验收；本地/服务端代际清理的自动化 fixture 覆盖与多标签真账号验收分开。另核对 Gateway main `c01e4463`：该插件健康端点仍在 APE-146 的 `contractDebt` 中，运行时尚未挂载。2026-12-16 匿名探测新路径为 404 `not_found`，既有 `/models` 为 401 `unauthorized`。真实网关和真实换绑验收因此暂时阻塞，需待网关实现交付后，在批准的验收环境复测并量取网关原始 `/api/plugin/me/model-health` 响应体大小。
 
 ## 版本与安全
 

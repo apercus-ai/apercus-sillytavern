@@ -1,10 +1,10 @@
 'use strict';
 
 // POST /plan（B2 防截断分节）的行为锁定：身份、同源写闸、绑定、严格请求体、
-// 固定上游目标与重试语义。helper 与 server-core.test.js 同款（假 req/res、
+// 固定上游目标与不重试语义。helper 与 server-core.test.js 同款（假 req/res、
 // makeFetch 录制型假 fetch），保持两文件独立、无共享运行时。
 
-const test = require('node:test');
+const { test } = require('node:test');
 const assert = require('node:assert/strict');
 
 const { createCore } = require('../server/core.js');
@@ -81,10 +81,34 @@ function buildCore(overrides) {
         readBinding: options.readBinding || (async () => BINDING),
         fetchImpl: options.fetchImpl
             || makeFetch({ status: 200, body: streamOf(completionBody('["开场","推进"]')) }),
-        planTimeoutMs: options.planTimeoutMs,
         maxBytes: options.maxBytes,
         planRateLimitPerMinute: options.planRateLimitPerMinute,
         now: options.now,
+    });
+}
+
+// 刷新路径用：readBinding 带 login_credential，refreshKey 成功后换成新 key，
+// 查询面 fetchMeKey 返回新 key。只用于“401 刷新后重发一次”的用例。
+function buildRefreshCore(fetchImpl) {
+    let currentKey = BINDING;
+    return createCore({
+        readBinding: async () => ({ key: currentKey, loginCredential: 'cred-1' }),
+        fetchImpl,
+        gatewayClient: {
+            startConnect: async () => {},
+            pollConnect: async () => {},
+            logout: async () => {},
+            fetchKeys: async () => {},
+            fetchMeKey: async () => ({ key: 'agw_refreshed', username: 'alice' }),
+            fetchModels: async () => {},
+            fetchBalance: async () => {},
+        },
+        refreshKey: async (directories, key) => {
+            currentKey = key;
+            return true;
+        },
+        maxBytes: 1024 * 1024,
+        planRateLimitPerMinute: 1000,
     });
 }
 
@@ -219,7 +243,7 @@ test('plan: success path posts the fixed shape to the fixed data-plane URL and r
     assert.equal(sent.url, PLAN_URL);
     assert.equal(sent.options.method, 'POST');
     assert.equal(sent.options.redirect, 'error');
-    assert.ok(sent.options.signal);
+    assert.equal(sent.options.signal, undefined);
     assert.deepEqual(sent.options.headers, {
         accept: 'application/json',
         'content-type': 'application/json',
@@ -255,28 +279,13 @@ test('plan: model/prompt length bounds are 422; exact bounds pass', async () => 
     assert.equal(maxPrompt.statusCode, 200);
 });
 
-test('plan: upstream 5xx retries exactly once', async () => {
+test('plan: upstream 5xx is sent exactly once and maps to upstream_unavailable', async () => {
     const fetchImpl = makeFetch({ status: 500, body: streamOf('boom') });
     const core = buildCore({ fetchImpl });
     const result = await call(core.handlers.plan, planReq());
     assert.equal(result.statusCode, 502);
     assert.equal(result.json().error.code, 'upstream_unavailable');
-    assert.equal(fetchImpl.calls.length, 2);
-});
-
-test('plan: 5xx then success recovers on the retry', async () => {
-    let attempt = 0;
-    const fetchImpl = makeFetch(() => {
-        attempt += 1;
-        return attempt === 1
-            ? { status: 503, body: streamOf('x') }
-            : { status: 200, body: streamOf(completionBody('OK')) };
-    });
-    const core = buildCore({ fetchImpl });
-    const result = await call(core.handlers.plan, planReq());
-    assert.equal(result.statusCode, 200);
-    assert.deepEqual(result.json(), { text: 'OK' });
-    assert.equal(fetchImpl.calls.length, 2);
+    assert.equal(fetchImpl.calls.length, 1);
 });
 
 test('plan: 4xx does not retry and maps to the fixed upstream error without echoing status or body', async () => {
@@ -292,7 +301,7 @@ test('plan: 4xx does not retry and maps to the fixed upstream error without echo
     assertNoStore(result);
 });
 
-test('plan: network errors retry exactly once', async () => {
+test('plan: network errors are sent exactly once', async () => {
     const fetchImpl = makeFetch(async () => {
         throw new TypeError('fetch failed');
     });
@@ -300,20 +309,56 @@ test('plan: network errors retry exactly once', async () => {
     const result = await call(core.handlers.plan, planReq());
     assert.equal(result.statusCode, 502);
     assert.equal(result.json().error.code, 'upstream_unavailable');
-    assert.equal(fetchImpl.calls.length, 2);
+    assert.equal(fetchImpl.calls.length, 1);
 });
 
-test('plan: timeout retries once then maps to 504', async () => {
-    const fetchImpl = makeFetch((url, options) => new Promise((resolve, reject) => {
-        options.signal.addEventListener('abort', () => {
-            reject(Object.assign(new Error('aborted'), { name: 'AbortError' }));
+test('plan: a hanging upstream is never aborted by a plugin timer and fetch gets no signal', async (t) => {
+    // 不用 mock timers（选项对象形式要 Node 20.11+，本仓声明 Node >= 20）：直接盯着
+    // 全局计时器——/plan 这条路径上一个都不该设，没有计时器就没有会中止它的东西。
+    const armed = [];
+    const realSetTimeout = globalThis.setTimeout;
+    const realSetInterval = globalThis.setInterval;
+    globalThis.setTimeout = function (handler, ms, ...args) {
+        armed.push(ms);
+        return realSetTimeout.call(this, handler, ms, ...args);
+    };
+    globalThis.setInterval = function (handler, ms, ...args) {
+        armed.push(ms);
+        return realSetInterval.call(this, handler, ms, ...args);
+    };
+    t.after(() => {
+        globalThis.setTimeout = realSetTimeout;
+        globalThis.setInterval = realSetInterval;
+    });
+    let fetchInit = null;
+    const fetchImpl = (url, options) => {
+        fetchInit = options;
+        return new Promise(() => {});
+    };
+    const core = buildCore({ fetchImpl });
+    let settled = null;
+    const pending = call(core.handlers.plan, planReq()).then((value) => { settled = value; });
+    for (let index = 0; index < 5; index += 1) await new Promise((resolve) => setImmediate(resolve));
+    assert.notEqual(fetchInit, null);
+    assert.deepEqual(armed, []);
+    assert.equal(settled, null);
+    // 没有 signal（也就没有可被计时器 abort 的东西）。
+    assert.equal(fetchInit.signal, undefined);
+    assert.equal(Object.hasOwn(fetchInit, 'signal'), false);
+    void pending;
+});
+
+test('plan: runtime timeout errors map to 502 upstream_unavailable without a retry', async () => {
+    for (const name of ['TimeoutError', 'AbortError']) {
+        const fetchImpl = makeFetch(async () => {
+            throw Object.assign(new Error('timed out'), { name });
         });
-    }));
-    const core = buildCore({ fetchImpl, planTimeoutMs: 25 });
-    const result = await call(core.handlers.plan, planReq());
-    assert.equal(result.statusCode, 504);
-    assert.equal(result.json().error.code, 'upstream_timeout');
-    assert.equal(fetchImpl.calls.length, 2);
+        const core = buildCore({ fetchImpl });
+        const result = await call(core.handlers.plan, planReq());
+        assert.equal(result.statusCode, 502, name);
+        assert.equal(result.json().error.code, 'upstream_unavailable', name);
+        assert.equal(fetchImpl.calls.length, 1, name);
+    }
 });
 
 test('plan: 200 with malformed body or shape fails closed without retry', async () => {
@@ -330,6 +375,17 @@ test('plan: 200 with malformed body or shape fails closed without retry', async 
     assert.equal(resultShape.statusCode, 502);
     assert.equal(resultShape.json().error.code, 'upstream_invalid_response');
     assert.equal(badShape.calls.length, 1);
+});
+
+test('plan: 200 with a body over maxBytes fails closed as upstream_invalid_response without retry', async () => {
+    // 上限设成 1KiB，上游回一段超限的合法 JSON：读正文时拒绝，只发一次请求。
+    const tooBig = makeFetch({ status: 200, body: streamOf(completionBody('x'.repeat(4096)), 64) });
+    const core = buildCore({ fetchImpl: tooBig, maxBytes: 1024 });
+    const result = await call(core.handlers.plan, planReq());
+    assert.equal(result.statusCode, 502);
+    assert.equal(result.json().error.code, 'upstream_invalid_response');
+    assert.equal(tooBig.calls.length, 1);
+    assertNoStore(result);
 });
 
 test('plan: per-request directories pick the binding; other users stay not_connected', async () => {
@@ -446,6 +502,35 @@ test('plan: upstream 401 becomes binding_invalidated without retry or body leaka
     assert.equal(result.body.includes('401'), false);
 });
 
+test('plan: the resend after a 401 refresh is not retried on 5xx', async () => {
+    let calls = 0;
+    const fetchImpl = makeFetch(async () => {
+        calls += 1;
+        if (calls === 1) return { status: 401, body: streamOf('') };
+        return { status: 503, body: streamOf('boom') };
+    });
+    const core = buildRefreshCore(fetchImpl);
+    const result = await call(core.handlers.plan, planReq());
+    assert.equal(result.statusCode, 502);
+    assert.equal(result.json().error.code, 'upstream_unavailable');
+    assert.equal(fetchImpl.calls.length, 2);
+    assert.equal(fetchImpl.calls[1].options.headers.authorization, 'Bearer agw_refreshed');
+});
+
+test('plan: the resend after a 401 refresh is not retried on network errors', async () => {
+    let calls = 0;
+    const fetchImpl = makeFetch(async () => {
+        calls += 1;
+        if (calls === 1) return { status: 401, body: streamOf('') };
+        throw new TypeError('fetch failed');
+    });
+    const core = buildRefreshCore(fetchImpl);
+    const result = await call(core.handlers.plan, planReq());
+    assert.equal(result.statusCode, 502);
+    assert.equal(result.json().error.code, 'upstream_unavailable');
+    assert.equal(fetchImpl.calls.length, 2);
+});
+
 // ===== 体积闸（评审 F）：Content-Length / 已解析对象 / 字符串 body =====
 
 test('plan: Content-Length over PLAN_MAX_BYTES is 422 before reading body or upstream', async () => {
@@ -477,10 +562,10 @@ test('plan: parsed object and string body over PLAN_MAX_BYTES are 422 before ups
     assert.equal(fetchImpl.calls.length, 0);
 });
 
-test('plan: 16000-char CJK summary fits inside the 64KiB body budget (S7)', async () => {
+test('plan: 16000-char CJK prompt fits inside the 64KiB body budget (S7)', async () => {
     const fetchImpl = makeFetch(() => ({ status: 200, body: streamOf(completionBody('X')) }));
     const core = buildCore({ fetchImpl });
-    const summary = '节'.repeat(16000); // 48KB UTF-8，加固定提示词仍 < 64KiB。
+    const summary = '节'.repeat(16000); // 48KB UTF-8，加提示词外壳仍 < 64KiB。
     const fits = await call(core.handlers.plan, planReq({
         body: { model: MODEL, prompt: summary },
     }));

@@ -165,6 +165,87 @@ test('model choices: chat face selectable only when authorized, no defaults inve
     assert.equal(classifyModelChoices({ items: 'nope' }).ok, false);
 });
 
+test('modelHealthView formats success rates, nullable metrics and UTC observation time', async () => {
+    const { modelHealthView } = await loadLogic();
+    const base = {
+        name: 'model-a',
+        success_rate: '0.98',
+        sample_count: 42,
+        ttft_ms_p50: 850,
+        tps_p50: 42.5,
+        last_observed_at: '2026-12-15T00:05:00+08:00',
+    };
+    for (const [successRate, display] of [
+        ['0.98', '98%'],
+        ['0.90', '90%'],
+        ['1.00', '100%'],
+        ['0.00', '0%'],
+        [null, '未知'],
+    ]) {
+        const view = modelHealthView({ items: [{ ...base, success_rate: successRate, ignored: 'drop' }] });
+        assert.equal(view.ok, true);
+        assert.deepEqual(view.value.items[0], {
+            name: 'model-a',
+            successRate: display,
+            sampleCount: '42',
+            ttftMsP50: '850',
+            tpsP50: '42.5',
+            lastObservedAt: '12-14 16:05',
+        });
+        assert.equal(Object.hasOwn(view.value.items[0], 'ignored'), false);
+        assert.equal(Object.isFrozen(view.value.items), true);
+        assert.equal(Object.isFrozen(view.value.items[0]), true);
+    }
+
+    const nullable = modelHealthView({
+        items: [{ ...base, success_rate: null, sample_count: 0, ttft_ms_p50: null, tps_p50: null, last_observed_at: null }],
+    });
+    assert.equal(nullable.ok, true);
+    assert.deepEqual(nullable.value.items[0], {
+        name: 'model-a',
+        successRate: '未知',
+        sampleCount: '0',
+        ttftMsP50: '—',
+        tpsP50: '—',
+        lastObservedAt: '—',
+    });
+
+    for (const key of Object.keys(base)) {
+        const incomplete = { ...base };
+        delete incomplete[key];
+        assert.equal(modelHealthView({ items: [incomplete] }).ok, false, key);
+    }
+    for (const payload of [
+        null,
+        {},
+        { items: 'nope' },
+        { items: [null] },
+        { items: [{ ...base, name: '' }] },
+        { items: [{ ...base, name: 'bad\nname' }] },
+        { items: [{ ...base, name: 'bad\u0085name' }] },
+        { items: [{ ...base, name: 'x'.repeat(513) }] },
+        { items: [{ ...base, success_rate: '0.9' }] },
+        { items: [{ ...base, success_rate: '1.01' }] },
+        { items: [{ ...base, success_rate: 0.98 }] },
+        { items: [{ ...base, sample_count: -1 }] },
+        { items: [{ ...base, sample_count: 1.5 }] },
+        { items: [{ ...base, sample_count: Number.MAX_SAFE_INTEGER + 1 }] },
+        { items: [{ ...base, ttft_ms_p50: -1 }] },
+        { items: [{ ...base, ttft_ms_p50: 185.5 }] },
+        { items: [{ ...base, ttft_ms_p50: Number.MAX_SAFE_INTEGER + 1 }] },
+        { items: [{ ...base, ttft_ms_p50: '850' }] },
+        { items: [{ ...base, ttft_ms_p50: Number.POSITIVE_INFINITY }] },
+        { items: [{ ...base, tps_p50: -1 }] },
+        { items: [{ ...base, tps_p50: Number.POSITIVE_INFINITY }] },
+        { items: [{ ...base, tps_p50: '42.5' }] },
+        { items: [{ ...base, last_observed_at: '' }] },
+        { items: [{ ...base, last_observed_at: 'not-a-date' }] },
+        { items: Array.from({ length: 501 }, () => ({ ...base })) },
+    ]) {
+        assert.equal(modelHealthView(payload).ok, false);
+    }
+});
+
 test('promptBudgetFromSettings matches ST 1.17 context - max_tokens (U2)', async () => {
     const { promptBudgetFromSettings } = await loadLogic();
     assert.equal(promptBudgetFromSettings({ openai_max_context: 131072, openai_max_tokens: 4096 }), 126976);

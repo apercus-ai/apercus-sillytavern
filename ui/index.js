@@ -10,8 +10,8 @@
  *
  * Current boundary:
  * - Reads: /api/plugins/apercus-gateway status, connect/status, keys, models,
- *   balance. Keys/models/balance are query-surface passthroughs (the login
- *   credential stays server-side).
+ *   model-health and balance. Query-surface passthroughs keep the login
+ *   credential server-side.
  * - B1 v3 connect: POST /connect returns only {status, authorize_url}; the
  *   browser opens the whitelisted gateway authorize page and polls
  *   GET /connect/status every 5s. Authorized is not connected; the tavern
@@ -25,10 +25,12 @@
  *   fallback). B2 planning reuses the same custom_model.
  * - B3 metering: balance rows plus H/K (display-only) and an estimated context
  *   meter (used / limit) colored against H. Estimation never blocks generation.
- * - B2 anti-truncation (default off): a manual two-call flow (section list, then
- *   numbered structural layers) uses the plugin /plan route; injection writes only
- *   the two request-scoped apercus_antitrunc keys into custom_include_body at
- *   CHAT_COMPLETION_SETTINGS_READY. No fallback list, no silent default.
+ * - B2 anti-truncation (default off): one manual /plan call produces the section
+ *   list and the entry layers together (via the plugin /plan route, no timeout);
+ *   injection writes only the two request-scoped apercus_antitrunc keys into
+ *   custom_include_body and merges tool-declaration keys into the request copy's
+ *   custom_exclude_body at CHAT_COMPLETION_SETTINGS_READY. No fallback list, no
+ *   silent default, and preset edits never trigger a model call.
  * - All remote strings are assigned with textContent. No HTML string sinks,
  *   no browser storage, and no credentials or raw keys are persisted.
  */
@@ -44,7 +46,14 @@ import * as MP from './memory/panel-logic.mjs';
 
 const ROUTE = '/api/plugins/apercus-gateway';
 const STATUS_KEYS = L.STATUS_PROTOCOLS;
-const PLAN_TIMEOUT_MS = 30000;
+// 浮层定位参数。style.css 里的 72px / 70vh 只是脚本定位前的兜底，
+// 打开后由 positionPopover 写内联样式覆盖。
+const POPOVER_EDGE_GAP_PX = 8;
+const POPOVER_FALLBACK_BOTTOM_PX = 72;
+const POPOVER_VIEWPORT_MARGIN_PX = 12;
+const POPOVER_MAX_HEIGHT_RATIO = 0.7;
+// 输入栏上方可用高度低于该值时，若下方更宽裕就把浮层翻到输入栏下方。
+const POPOVER_MIN_ABOVE_PX = 160;
 
 const state = {
     status: null,
@@ -53,10 +62,16 @@ const state = {
     keysError: null,
     models: null,
     modelsError: null,
+    modelHealth: null,
+    modelHealthError: null,
     balance: null,
     balanceError: null,
     keysPending: false,
     modelsPending: false,
+    modelHealthPending: false,
+    // 浮层「刷新」的整个操作（/status → 查询面）在途：期间锁定浮层模型下拉并
+    // 把确认视为 pending，避免 /status 等待窗口内提交随后可能被新目录移除的模型。
+    popoverRefreshPending: false,
     balancePending: false,
     contextMeter: { used: null, max: null },
     wasAuthorized: false,
@@ -91,7 +106,7 @@ const state = {
     settingsSaveUncertain: false,
     // H4：最近一次 authorized 观察到的账号标识（服务端 /status 的 username；
     // 不含登录凭据）与连接世代计数。username 变化或重新进入授权态时世代 +1，
-    // 清空 keys/models/balance/上下文缓存并重新拉取；旧世代在途响应丢弃。
+    // 清空 keys/models/balance/模型表现/上下文缓存并重新拉取；旧世代在途响应丢弃。
     authIdentity: null,
     authGeneration: 0,
     // 账户摘要（v1.79）：summary 只在代际三路全等时才渲染；summaryGeneration
@@ -121,10 +136,12 @@ const antitrunc = {
     supported: false,
     enabled: false,
     generating: false,
+    // 生成期间那一次 /plan 的 AbortController，只用于用户点「取消生成」。
+    generationController: null,
+    // 本次生成的开始时间（毫秒时间戳）：之后一小段时间内的点击不当作取消。
+    generationStartedAt: 0,
     evaluating: false,
     evaluatePending: false,
-    // 已经为哪个分层指纹跑过调用二：避免同一预设内容反复触发自动重分层。
-    rerunLayered: null,
     // 生成期间预设被切换：完成后重新评估当前预设。
     refreshAfterGeneration: false,
     // 生成失败标记（面板五态之一）；成功后清除。
@@ -140,9 +157,8 @@ const antitrunc = {
     presetName: null,
     sections: null,
     layers: null,
-    // 当前结构指纹 / 当前分层指纹 / 当前 sections 对应的缓存键。
+    // 当前结构指纹 / 当前 sections 对应的缓存键。
     structuralFingerprint: null,
-    layeredFingerprint: null,
     sectionsKey: null,
     cacheHit: false,
     fingerprintExpired: false,
@@ -156,6 +172,12 @@ const antitrunc = {
     cleanupAttemptUrl: null,
     cleanupAttemptAt: 0,
 };
+
+// 插件在哪个请求副本上写入过 custom_exclude_body、写入前是什么：按请求对象身份
+// 记录，随对象回收。只还原同一个对象——酒馆每次请求都新建副本（1.17.0
+// public/scripts/openai.js:2625，1.19.1 :2803），别的请求即使文字恰好相同也是
+// 用户自己的内容，不碰。
+const injectedExcludeBodies = new WeakMap();
 
 let ctx = null;
 let els = null;
@@ -191,6 +213,7 @@ let modelDialogCancel = null;
 let modelDialogName = null;
 let modelDialogSwitchSource = false;
 let modelOpener = null;
+let popoverOpen = false;
 
 // F7：ST 1.17.0 的 getContext() 每次返回新对象、onlineStatus / oai_settings 等
 // 是值快照。渲染/计量前重新取一次，避免把启动时的旧状态永久缓存。
@@ -320,16 +343,35 @@ function buildPanel() {
         openModelDialog(currentModel, modelsReapply);
     });
     modelsList.append(modelsSelect, modelsReapply);
-    modelsSelect.addEventListener('change', () => {
-        const name = modelsSelect.value;
-        const item = state.models && state.models.items.find((entry) => entry.name === name);
-        if (!item || !L.isModelSelectable(item, true)) {
-            renderModels();
-            return;
-        }
-        openModelDialog(name, modelsSelect);
-    });
+    modelsSelect.addEventListener('change', () => onModelSelectChange(modelsSelect));
     const modelsNote = h('p', 'ag-note', '登录后可用。');
+
+    // 模型表现：默认折叠；收起时只显示条目数和一个独立刷新按钮。刷新不能
+    // 冒泡成原生 details 的展开/收起，也不能连带再请求一次模型目录。
+    const modelHealthDetails = document.createElement('details');
+    modelHealthDetails.className = 'ag-model-health';
+    modelHealthDetails.id = 'apercus_gateway_model_health';
+    modelHealthDetails.open = false;
+    modelHealthDetails.hidden = true;
+    const modelHealthSummary = document.createElement('summary');
+    modelHealthSummary.className = 'ag-model-health-summary';
+    const modelHealthTitle = h('span', 'ag-model-health-title', '模型表现（0）');
+    const modelHealthRefresh = h('button', 'menu_button ag-model-health-refresh', '刷新');
+    modelHealthRefresh.type = 'button';
+    modelHealthRefresh.disabled = true;
+    modelHealthRefresh.setAttribute('aria-label', '刷新模型表现');
+    modelHealthRefresh.addEventListener('click', (event) => {
+        event.preventDefault();
+        event.stopPropagation();
+        void refreshModelHealth();
+    });
+    modelHealthSummary.append(modelHealthTitle, modelHealthRefresh);
+    const modelHealthRows = h('div', 'ag-list ag-model-health-rows');
+    // ponytail: 网关契约当前固定 24h；契约若改成可变窗口，再透传
+    // window_seconds，避免两端文案长期分叉。
+    const modelHealthFootnote = h('p', 'ag-note ag-model-health-footnote',
+        '全站近 24 小时的观测，不代表下一次调用。');
+    modelHealthDetails.append(modelHealthSummary, modelHealthRows, modelHealthFootnote);
 
     // 额度区：收起时只给「当前剩余额度」一个数，展开后才露出明细。摘要优先
     // （通行证是账权权威）；旧钱包快照在摘要可用时整组隐藏，避免两套数字并排。
@@ -394,6 +436,7 @@ function buildPanel() {
         modelsTitle,
         modelsNote,
         modelsList,
+        modelHealthDetails,
         quotaTitle,
         quotaDetails,
         meterTitle,
@@ -475,6 +518,10 @@ function buildPanel() {
         modelsList,
         modelsSelect,
         modelsReapply,
+        modelHealthDetails,
+        modelHealthTitle,
+        modelHealthRefresh,
+        modelHealthRows,
         quotaDetails,
         quotaPreviewLabel,
         quotaPreviewValue,
@@ -530,7 +577,10 @@ function buildAntitruncSection() {
     wrap.append(title, toggleRow, statusLine, note, actions, listTitle, list);
 
     toggle.addEventListener('change', onAntitruncToggleChange);
-    button.addEventListener('click', () => { void generateSections(); });
+    // 生成期间同一个按钮就是「取消生成」（/plan 不设超时，用户要能主动中断等待）。
+    button.addEventListener('click', () => {
+        void (antitrunc.generating ? cancelGeneration() : generateSections());
+    });
     suggest.addEventListener('click', applySuggestedMaxTokens);
 
     return {
@@ -673,12 +723,231 @@ function buildQuickButton() {
     const button = h('button', 'menu_button ag-quick');
     button.type = 'button';
     button.id = 'apercus_gateway_quick';
-    button.title = 'Apercus Gateway 状态与模型';
+    button.title = 'Apercus Gateway 状态、模型与额度';
     button.setAttribute('aria-label', 'Apercus Gateway');
+    button.setAttribute('aria-haspopup', 'dialog');
+    button.setAttribute('aria-controls', 'apercus_gateway_popover');
+    button.setAttribute('aria-expanded', 'false');
     const label = h('span', 'ag-quick-label', 'Apercus');
     button.append(label);
-    button.addEventListener('click', openPanel);
+    button.addEventListener('click', togglePopover);
     return button;
+}
+
+function buildPopover() {
+    const root = h('div', 'ag-popover');
+    root.id = 'apercus_gateway_popover';
+    root.hidden = true;
+    root.setAttribute('role', 'dialog');
+    root.setAttribute('aria-modal', 'false');
+    root.setAttribute('aria-labelledby', 'apercus_gateway_popover_title');
+
+    const head = h('div', 'ag-pop-head');
+    const title = h('strong', 'ag-pop-title', 'Apercus Gateway');
+    title.id = 'apercus_gateway_popover_title';
+    const dot = h('span', 'ag-dot ag-dot-unknown');
+    dot.setAttribute('aria-hidden', 'true');
+    const close = h('button', 'menu_button ag-pop-close', '×');
+    close.type = 'button';
+    close.setAttribute('aria-label', '关闭悬浮窗');
+    head.append(title, dot, close);
+
+    const status = h('p', 'ag-pop-status', '正在读取插件状态…');
+    status.setAttribute('role', 'status');
+    status.setAttribute('aria-live', 'polite');
+
+    const modelsTitle = h('h5', 'ag-section-title', '模型');
+    const modelSelect = h('select', 'text_pole ag-model-select ag-pop-model-select');
+    modelSelect.id = 'apercus_gateway_popover_model';
+    modelSelect.setAttribute('aria-label', '选择模型（Custom 源）');
+    modelSelect.disabled = true;
+    const modelsNote = h('p', 'ag-note', '登录后可用。');
+    modelSelect.addEventListener('change', () => onModelSelectChange(modelSelect));
+
+    const quotaLine = h('div', 'ag-pop-quota');
+    const quotaLabel = h('span', 'ag-quota-label', '当前剩余额度');
+    const quotaValue = h('span', 'ag-quota-value', '—');
+    quotaValue.id = 'apercus_gateway_popover_quota';
+    quotaLine.append(quotaLabel, quotaValue);
+
+    const foot = h('div', 'ag-pop-foot');
+    const refresh = h('button', 'menu_button ag-btn', '刷新');
+    refresh.type = 'button';
+    const panelButton = h('button', 'menu_button ag-btn', '完整面板');
+    panelButton.type = 'button';
+    foot.append(refresh, panelButton);
+
+    root.append(head, status, modelsTitle, modelSelect, modelsNote, quotaLine, foot);
+    document.body.append(root);
+
+    close.addEventListener('click', () => closePopover(true));
+    refresh.addEventListener('click', () => { void refreshPopover(); });
+    panelButton.addEventListener('click', () => {
+        closePopover(false);
+        openPanel();
+    });
+
+    return { root, dot, status, close, modelSelect, modelsNote, quotaLabel, quotaValue, refresh };
+}
+
+function togglePopover() {
+    if (popoverOpen) closePopover(true);
+    else openPopover();
+}
+
+function openPopover() {
+    if (!els || !els.popover || popoverOpen) return;
+    popoverOpen = true;
+    els.popover.root.hidden = false;
+    els.quick.setAttribute('aria-expanded', 'true');
+    positionPopover();
+    // 不从 renderStatus 重画：初次 /status 在途时，状态与错误都为空，失败
+    // 分支会把「正在读取插件状态…」覆盖成「未知错误」。直接沿用面板当前
+    // 文案，响应回来后再由 renderStatus 的包装同步。
+    syncPopoverStatus();
+    renderModels();
+    renderBalance();
+    els.popover.close.focus({ preventScroll: true });
+    document.addEventListener('pointerdown', onPopoverPointerDown, true);
+    // 捕获阶段先于 ST 注册在 document 上的 keydown（Escape 会关编辑器/停止生成）。
+    window.addEventListener('keydown', onPopoverKeydown, true);
+    window.addEventListener('resize', positionPopover);
+    // 打开只刷新 /status：/models、/balance、/account-summary 与 /keys 共用
+    // 60 次/分限流，反复开合浮层不应把额度打光；需要最新数据时点「刷新」。
+    void refreshStatus();
+}
+
+function closePopover(returnFocus) {
+    if (!els || !els.popover || !popoverOpen) return;
+    popoverOpen = false;
+    els.popover.root.hidden = true;
+    els.quick.setAttribute('aria-expanded', 'false');
+    document.removeEventListener('pointerdown', onPopoverPointerDown, true);
+    window.removeEventListener('keydown', onPopoverKeydown, true);
+    window.removeEventListener('resize', positionPopover);
+    if (returnFocus && typeof els.quick.focus === 'function') {
+        els.quick.focus({ preventScroll: true });
+    }
+}
+
+function onPopoverPointerDown(event) {
+    // 确认弹窗打开时，点弹窗里的按钮不是「点悬浮窗外」。
+    if ((modelDialog && modelDialog.open) || (infoDialog && infoDialog.open)) return;
+    if (!els || !els.popover) return;
+    const target = event.target;
+    if (target && (els.popover.root.contains(target) || (els.quick && els.quick.contains(target)))) {
+        return;
+    }
+    closePopover(false);
+}
+
+function onPopoverKeydown(event) {
+    if (event.key !== 'Escape') return;
+    // Escape 先交给已打开的确认/说明弹窗；否则会连悬浮窗一起关掉。
+    if ((modelDialog && modelDialog.open) || (infoDialog && infoDialog.open)) return;
+    event.preventDefault();
+    event.stopPropagation();
+    closePopover(true);
+}
+
+function positionPopover() {
+    if (!els || !els.popover || els.popover.root.hidden) return;
+    const bar = document.getElementById('leftSendForm');
+    const anchor = bar || els.quick;
+    const rect = anchor && typeof anchor.getBoundingClientRect === 'function'
+        ? anchor.getBoundingClientRect()
+        : null;
+    const style = els.popover.root.style;
+    let space;
+    if (rect && rect.top > 0) {
+        const aboveSpace = rect.top - POPOVER_EDGE_GAP_PX - POPOVER_VIEWPORT_MARGIN_PX;
+        const belowTop = Math.round(rect.bottom + POPOVER_EDGE_GAP_PX);
+        const belowSpace = window.innerHeight - belowTop - POPOVER_VIEWPORT_MARGIN_PX;
+        if (aboveSpace < POPOVER_MIN_ABOVE_PX && belowSpace > aboveSpace) {
+            // 输入栏被拖到顶部附近时上方放不下：翻到输入栏下方，避免 0 高不可见。
+            style.top = `${Math.max(POPOVER_EDGE_GAP_PX, belowTop)}px`;
+            style.bottom = 'auto';
+            space = belowSpace;
+        } else {
+            const bottom = Math.max(
+                POPOVER_EDGE_GAP_PX,
+                Math.round(window.innerHeight - rect.top + POPOVER_EDGE_GAP_PX),
+            );
+            style.bottom = `${bottom}px`;
+            style.top = 'auto';
+            space = aboveSpace;
+        }
+    } else {
+        const bottom = POPOVER_FALLBACK_BOTTOM_PX;
+        style.bottom = `${bottom}px`;
+        style.top = 'auto';
+        space = window.innerHeight - bottom - POPOVER_VIEWPORT_MARGIN_PX;
+    }
+    // 不设固定下限：空间不足时按所在一侧收缩，避免把关闭按钮推出屏幕。
+    const maxHeight = Math.max(
+        0,
+        Math.min(space, Math.round(window.innerHeight * POPOVER_MAX_HEIGHT_RATIO)),
+    );
+    style.maxHeight = `${maxHeight}px`;
+}
+
+function syncPopoverStatus() {
+    if (!els || !els.popover) return;
+    els.popover.status.textContent = els.statusLine.textContent;
+    els.popover.dot.className = els.dot.className;
+}
+
+function modelOptionsSignature(select) {
+    return JSON.stringify(Array.from(select.children)
+        .filter((child) => child.tagName === 'OPTION')
+        .map((option) => [option.value, option.textContent, option.disabled]));
+}
+
+function syncPopoverModels() {
+    if (!els || !els.popover) return;
+    const source = els.modelsSelect;
+    const target = els.popover.modelSelect;
+    // 只在选项真的变化时重建：周期 /status 刷新也会走到这里，无差别重建会把
+    // 用户正打开的原生下拉关掉。禁用态/选中值单独同步，不触发重建。
+    if (modelOptionsSignature(source) !== modelOptionsSignature(target)) {
+        clear(target);
+        for (const option of Array.from(source.children)) {
+            if (option.tagName !== 'OPTION') continue;
+            const copy = document.createElement('option');
+            copy.value = option.value;
+            copy.textContent = option.textContent;
+            copy.disabled = option.disabled;
+            target.append(copy);
+        }
+    }
+    if (target.value !== source.value) target.value = source.value;
+    const locked = source.disabled || state.popoverRefreshPending;
+    if (target.disabled !== locked) target.disabled = locked;
+    els.popover.modelsNote.textContent = els.modelsNote.textContent;
+    els.popover.modelsNote.className = els.modelsNote.className;
+}
+
+function syncPopoverQuota() {
+    if (!els || !els.popover) return;
+    els.popover.quotaLabel.textContent = els.quotaPreviewLabel.textContent;
+    els.popover.quotaValue.textContent = els.quotaPreviewValue.textContent;
+    els.popover.quotaValue.className = els.quotaPreviewValue.className;
+}
+
+async function refreshPopover() {
+    if (!els || !els.popover || state.popoverRefreshPending || els.popover.refresh.disabled) return;
+    state.popoverRefreshPending = true;
+    els.popover.refresh.disabled = true;
+    // 立即锁定下拉：/status 等待期间也不得选中随后可能被新目录移除的模型。
+    syncPopoverModels();
+    try {
+        await refreshStatus();
+        await Promise.all([refreshModels(), refreshBalance(), refreshAccountSummary()]);
+    } finally {
+        state.popoverRefreshPending = false;
+        els.popover.refresh.disabled = false;
+        syncPopoverModels();
+    }
 }
 
 function attach() {
@@ -706,6 +975,7 @@ function attach() {
         quick.hidden = true;
     }
     els.quick = quick;
+    els.popover = buildPopover();
 
     buildInfoDialog();
     buildModelDialog();
@@ -727,8 +997,8 @@ function buildInfoDialog() {
         'Key 列表只显示名称、脱敏标识和状态，不含明文 key；插件不提供手填 key 输入框，也不使用共享 key。',
         '选择模型：确认弹窗之后，UI 先写 custom_url=https://api.apercus.ai/v1 与 custom_model 并保存，再请求插件服务端把当前网关 key 写入酒馆 Custom 源凭据（api_key_custom）。只有服务端明确拒绝（4xx 或完全未写）才回滚 custom_url/custom_model；写入部分成功、超时或其他 5xx 视为结果未知，保留网关 URL 并提示重试/退出登录清理（避免回滚到可能已收到 key 的第三方源）。只有用户在弹窗中确认“切换为 Custom”且服务端成功后，才通过酒馆原生切换入口改 chat_completion_source（不会偷偷改 source）。Custom 源 URL 由酒馆自行追加 /chat/completions。',
         '计量：余额与 H/K 只展示；K 为毫率，仅作说明，插件不做追加额计算。上下文用量为估算值，按 H 的 90%/100% 着色，不参与计费判定。',
-        '防截断分节（默认关闭）：手动生成节名单需要已授权与模型；两次 /plan 调用会消耗少量额度。注入只写 custom_include_body 的 apercus_antitrunc 两键，节名单与分层明文保存在扩展设置，不含任何凭据。',
-        '生成节名单会把脱敏后的预设摘要与条目内容发送到固定网关域名；脱敏非穷尽，预设内残留的凭据由用户自行承担。',
+        '防截断分节（默认关闭）：手动生成节名单需要已授权与模型；一次 /plan 调用会消耗少量额度。注入只改本次请求副本、不写回酒馆设置：custom_include_body 的 apercus_antitrunc 两键，加上 custom_exclude_body 里追加的工具类字段（tools、tool_choice、response_format、json_schema、functions、function_call）。节名单与分层明文保存在扩展设置，不含任何凭据。',
+        '生成节名单会把预设设置与条目内容原样发送到固定数据面域名 api.apercus.ai，不做脱敏、不剔除字段，预设里不要放凭据。超出上限的部分会被截断，不放进去。',
         '网关 key 与插件登录凭据只写 SillyTavern 服务端密钥库（按用户目录隔离）；浏览器不保存、不回显任何原始 key 或登录凭据。',
         '按 SillyTavern 1.17.0 源码核对（2026-11-23），并在本地 1.17.0 实例做过安装加载冒烟（非验收）；不声明支持其他版本。',
     ]) {
@@ -801,6 +1071,25 @@ function buildModelDialog() {
         modelDialogName = null;
         modelDialogSwitchSource = false;
     });
+}
+
+function modelCatalogStatus(name) {
+    // 未授权优先：登录状态已变化时直接拒绝，不提示“等待目录刷新”。
+    if (!L.isAuthorized(state.status)) return 'auth';
+    if (state.modelsPending || state.popoverRefreshPending) return 'pending';
+    if (!state.models) return 'error';
+    const item = state.models.items.find((entry) => entry.name === name);
+    return item && L.isModelSelectable(item, true) ? 'ok' : 'unavailable';
+}
+
+function onModelSelectChange(select) {
+    const name = select.value;
+    // 刷新在途或目录里已没有/不可接入时一律不弹确认框；确认时还会再复核一次。
+    if (modelCatalogStatus(name) !== 'ok') {
+        renderModels();
+        return;
+    }
+    openModelDialog(name, select);
 }
 
 function openModelDialog(modelName, opener) {
@@ -1032,6 +1321,27 @@ function syncNativeCustomDisplay(model, url) {
     }
 }
 
+function rejectUnavailableModelSelection(applySeq, status) {
+    const stillCurrent = applySeq === modelRequestSeq;
+    if (stillCurrent) {
+        modelDialogConfirm.disabled = false;
+        modelDialogConfirm.textContent = '确认选择';
+    }
+    if (status === 'pending') {
+        agToast('warning', '模型目录正在刷新，请等待刷新完成后再确认。');
+    } else {
+        if (status === 'error') {
+            agToast('warning', '模型目录暂不可用，请刷新模型目录后重试。');
+        } else if (status === 'auth') {
+            agToast('warning', '登录状态已变化，请重新连接后再选择模型。');
+        } else {
+            agToast('warning', '模型已不在当前目录或不可接入，请重新选择。');
+        }
+        if (stillCurrent && modelDialog && modelDialog.open) modelDialog.close();
+    }
+    renderModels();
+}
+
 async function applyModelSelection() {
     const name = modelDialogName;
     const switchSource = modelDialogSwitchSource === true;
@@ -1068,6 +1378,13 @@ async function runApplyModel(name, switchSource, applySeq, applyPresetSeq) {
         }
         agToast('warning', '接入已取消或设置已变更，未请求服务端写入 Custom key。');
         renderModels();
+        return;
+    }
+    // 确认弹窗可以跨过一次目录刷新：确认时按最新目录和 modelsPending 再复核，
+    // 避免把刷新前选中、现已移除/不可接入的模型提交给不复核成员资格的 /apply-model。
+    const catalogStatus = modelCatalogStatus(name);
+    if (catalogStatus !== 'ok') {
+        rejectUnavailableModelSelection(applySeq, catalogStatus);
         return;
     }
     const settings = freshChatSettings();
@@ -1136,6 +1453,47 @@ async function runApplyModel(name, switchSource, applySeq, applyPresetSeq) {
         modelDialogConfirm.disabled = false;
         modelDialogConfirm.textContent = '确认选择';
         agToast('error', `设置保存失败：${saved.reason || '未确认落盘'}。未请求服务端写入 Custom key；请检查酒馆设置保存后再试。`);
+        renderModels();
+        return;
+    }
+    // 保存设置期间目录也可能被刷新：在请求服务端写 key 前再复核一次并回滚设置。
+    const latestCatalogStatus = modelCatalogStatus(name);
+    if (latestCatalogStatus !== 'ok') {
+        const restorePresetSeq = presetChangeSeq;
+        restoreModelSettings(settings, snapshot);
+        const restored = await persistSettings();
+        state.settingsSaveUncertain = restored.uncertain === true;
+        if (presetChangeSeq === restorePresetSeq) {
+            syncNativeCustomDisplay(
+                snapshot.customModelOwn ? snapshot.customModel : '',
+                snapshot.customUrlOwn ? snapshot.customUrl : '',
+            );
+            if (latestCatalogStatus === 'pending') {
+                agToast('warning', restored.ok
+                    ? '模型目录正在刷新，已恢复原 Custom 设置，未写入凭据；请等待刷新完成后重试。'
+                    : '模型目录正在刷新：内存设置已恢复但落盘未确认，请检查 Custom 设置后再试。');
+            } else if (latestCatalogStatus === 'error') {
+                agToast('warning', restored.ok
+                    ? '模型目录暂不可用，已恢复原 Custom 设置，未写入凭据；请刷新模型目录后重试。'
+                    : '模型目录暂不可用：内存设置已恢复但落盘未确认，请检查 Custom 设置后再试。');
+            } else if (latestCatalogStatus === 'auth') {
+                agToast('warning', restored.ok
+                    ? '登录状态已变化，已恢复原 Custom 设置，未写入凭据；请重新连接后再试。'
+                    : '登录状态已变化：内存设置已恢复但落盘未确认，请检查 Custom 设置后再试。');
+            } else {
+                agToast('warning', restored.ok
+                    ? '模型已不在当前目录或不可接入，已恢复原 Custom 设置，未写入凭据。'
+                    : '模型已不在当前目录或不可接入：内存设置已恢复但落盘未确认，请检查 Custom 设置后再试。');
+            }
+        } else {
+            // 落盘期间又切换了预设：展示以新预设为准，不写回旧快照控件。
+            agToast('warning', '模型目录已刷新：期间预设已变更，请检查当前 Custom 设置。');
+        }
+        if (applySeq === modelRequestSeq) {
+            modelDialogConfirm.disabled = false;
+            modelDialogConfirm.textContent = '确认选择';
+            if (latestCatalogStatus !== 'pending' && modelDialog && modelDialog.open) modelDialog.close();
+        }
         renderModels();
         return;
     }
@@ -1286,11 +1644,26 @@ function openPanel() {
 }
 
 async function request(path, options = {}) {
-    const controller = new AbortController();
+    // 只有超时是有限数才建计时器与 AbortController：/plan 传 Infinity（不设
+    // 超时，由用户手动重试），其余请求不传时仍是 10 秒。
     const timeoutMs = typeof options.timeoutMs === 'number' && options.timeoutMs > 0
         ? options.timeoutMs
         : 10000;
-    const timer = window.setTimeout(() => controller.abort(), timeoutMs);
+    const controller = Number.isFinite(timeoutMs) ? new AbortController() : null;
+    const timer = controller === null
+        ? null
+        : window.setTimeout(() => controller.abort(), timeoutMs);
+    // 用户主动取消（options.signal）：没有计时器时直接用外部 signal，有计时器时
+    // 与计时器联动。它不是超时，/plan 的不设超时不变。
+    const external = options.signal && typeof options.signal.addEventListener === 'function'
+        ? options.signal
+        : null;
+    if (controller !== null && external !== null) {
+        external.addEventListener('abort', () => controller.abort(), { once: true });
+    }
+    const signal = controller !== null
+        ? controller.signal
+        : (external !== null ? external : undefined);
     try {
         const headers = ctx && typeof ctx.getRequestHeaders === 'function'
             ? ctx.getRequestHeaders()
@@ -1298,7 +1671,7 @@ async function request(path, options = {}) {
         const response = await fetch(`${ROUTE}${path}`, {
             method: options.method || 'GET',
             headers,
-            signal: controller.signal,
+            signal,
             body: options.body,
         });
         const text = await response.text();
@@ -1326,7 +1699,7 @@ async function request(path, options = {}) {
             },
         };
     } finally {
-        window.clearTimeout(timer);
+        if (timer !== null) window.clearTimeout(timer);
     }
 }
 
@@ -1356,6 +1729,8 @@ function clearAuthorizedCaches() {
     state.keysError = null;
     state.models = null;
     state.modelsError = null;
+    state.modelHealth = null;
+    state.modelHealthError = null;
     state.balance = null;
     state.balanceError = null;
     state.contextMeter = { used: null, max: null };
@@ -1369,6 +1744,7 @@ function clearAuthorizedCaches() {
     // 旧世代请求的 pending 标记一并复位；旧响应返回时会因世代不符被丢弃。
     state.keysPending = false;
     state.modelsPending = false;
+    state.modelHealthPending = false;
     state.balancePending = false;
     state.summaryPending = false;
 }
@@ -1396,6 +1772,8 @@ async function refreshStatus(connectSeqGuard) {
     if (!els) return;
     try {
         els.statusLine.textContent = '正在读取插件状态…';
+        // 状态请求在途时面板和浮层保持一致，避免浮层继续显示旧状态。
+        syncPopoverStatus();
     } catch {
         // 宿主 DOM 异常不得阻断刷新本身。
     }
@@ -1511,6 +1889,7 @@ function renderStatusLine() {
     if (!els || !els.statusLine) return;
     if (state.statusError || !state.status) {
         els.statusLine.textContent = `插件状态不可用：${state.statusError || '未知错误'}`;
+        syncPopoverStatus();
         return;
     }
     // 「已授权」与「已连接」分层：connected 恒 false；st_connection 独立显示
@@ -1521,9 +1900,15 @@ function renderStatusLine() {
         : null);
     const stText = liveState === 'connected' ? '已连接' : liveState === 'disconnected' ? '未连接' : '未知';
     els.statusLine.textContent = `${statusStateLabel(state.status.value)} · 酒馆连接：${stText}`;
+    syncPopoverStatus();
 }
 
 function renderStatus() {
+    renderStatusPanel();
+    syncPopoverStatus();
+}
+
+function renderStatusPanel() {
     if (!els) return;
     refreshCtx();
     if (state.statusError || !state.status) {
@@ -1610,8 +1995,11 @@ function renderStatus() {
         state.keysError = null;
         state.models = null;
         state.modelsError = null;
+        state.modelHealth = null;
+        state.modelHealthError = null;
         state.keysPending = false;
         state.modelsPending = false;
+        state.modelHealthPending = false;
         state.balancePending = false;
         state.summaryPending = false;
         // 代际变了（含变空）＝绑定已重新确认：冲突标记随绑定数据一起作废。
@@ -1714,6 +2102,9 @@ function setQueryButtonsDisabled(disabled) {
     if (!els) return;
     els.keysButton.disabled = disabled || state.keysPending;
     els.modelsButton.disabled = disabled || state.modelsPending;
+    if (els.modelHealthRefresh) {
+        els.modelHealthRefresh.disabled = disabled || state.modelHealthPending || !modelHealthVisible();
+    }
     els.balanceButton.disabled = disabled || state.balancePending;
     if (els.summaryBlock) {
         // 摘要没有独立按钮（随展开与身份变化自动取），这里只保持一致性。
@@ -2233,6 +2624,136 @@ function renderKeys() {
     }
 }
 
+function modelHealthVisible() {
+    return L.isAuthorized(state.status) && !state.modelsError && !!state.models
+        && Array.isArray(state.models.items) && state.models.items.length > 0;
+}
+
+function modelOptionLabel(item, currentModel) {
+    const current = currentModel === item.name;
+    const selectable = L.isModelSelectable(item, true);
+    const annotations = [];
+    if (current) annotations.push('当前模型');
+    else if (!selectable) annotations.push('未适配协议面');
+    if (state.modelHealth) {
+        const health = state.modelHealth.items.find((entry) => entry.name === item.name);
+        annotations.push(health ? health.successRate : '未知');
+    }
+    return annotations.length > 0 ? `${item.name}（${annotations.join(' · ')}）` : item.name;
+}
+
+function updateModelOptionLabels(select, currentModel) {
+    if (!select) return;
+    for (const option of select.children) {
+        if (!option.value) continue;
+        const item = state.models.items.find((entry) => entry.name === option.value);
+        if (item) option.textContent = modelOptionLabel(item, currentModel);
+    }
+}
+
+function syncModelOptionLabels() {
+    if (!els || !modelHealthVisible()) return;
+    const settings = freshChatSettings();
+    const currentModel = settings && typeof settings.custom_model === 'string' ? settings.custom_model : null;
+    updateModelOptionLabels(els.modelsSelect, currentModel);
+    // 悬浮窗也先原地改字，避免 syncPopoverModels 因标签签名变化重建选项，
+    // 把用户正展开的原生下拉关掉；结构确有变化时 syncPopoverModels 仍会重建。
+    if (els.popover) updateModelOptionLabels(els.popover.modelSelect, currentModel);
+    syncPopoverModels();
+}
+
+function modelHealthRowText(row) {
+    const firstByte = row.ttftMsP50 === '—' ? '—' : `${row.ttftMsP50} ms`;
+    const throughput = row.tpsP50 === '—' ? '—' : `${row.tpsP50} tok/s`;
+    return `${row.name} · 成功率 ${row.successRate} · 样本 ${row.sampleCount}`
+        + ` · 首字 P50 ${firstByte} · 速度 P50 ${throughput} · 最近观测 ${row.lastObservedAt}`;
+}
+
+function renderModelHealthBlock() {
+    if (!els || !els.modelHealthDetails) return;
+    const visible = modelHealthVisible();
+    els.modelHealthDetails.hidden = !visible;
+    els.modelHealthRefresh.disabled = !visible || state.modelHealthPending;
+    clear(els.modelHealthRows);
+    const count = state.modelHealth ? state.modelHealth.items.length : 0;
+    els.modelHealthTitle.textContent = `模型表现（${count}）`;
+    if (!visible) return;
+    // 刷新在途时优先显示加载提示：上一轮失败的文案不能盖住在途重试。
+    if (state.modelHealthError && !state.modelHealthPending) {
+        els.modelHealthRows.append(h('p', 'ag-empty', '表现数据暂不可用。'));
+        return;
+    }
+    if (!state.modelHealth) {
+        els.modelHealthRows.append(h('p', 'ag-empty',
+            state.modelHealthPending ? '正在读取模型表现…' : '尚未加载模型表现。'));
+        return;
+    }
+    if (state.modelHealth.items.length === 0) {
+        els.modelHealthRows.append(h('p', 'ag-empty', '暂无模型表现数据。'));
+        return;
+    }
+    for (const row of state.modelHealth.items) {
+        els.modelHealthRows.append(h('div', 'ag-model-health-row', modelHealthRowText(row)));
+    }
+}
+
+function syncModelHealthView() {
+    // 健康响应先到时 models 仍可能为空：此时只保留缓存，不提前展示。之后
+    // renderModels 会用同一份缓存构建选项标签与明细，不需要合并两次响应。
+    syncModelOptionLabels();
+    renderModelHealthBlock();
+}
+
+async function refreshModelHealth() {
+    if (!els || state.modelHealthPending) return;
+    if (!L.isAuthorized(state.status)) {
+        renderModelHealthBlock();
+        return;
+    }
+    state.modelHealthPending = true;
+    syncModelHealthView();
+    const generation = state.authGeneration;
+    const result = await request('/model-health');
+    if (generation !== state.authGeneration) return;
+    state.modelHealthPending = false;
+
+    if (!result.ok) {
+        state.modelHealth = null;
+        if (isLoginInvalidResult(result)) {
+            state.modelHealthError = '登录已失效';
+            syncModelHealthView();
+            reportLoginInvalid((message) => { els.modelsNote.textContent = message; });
+            return;
+        }
+        state.modelHealthError = describeError(result, '模型表现请求失败');
+        syncModelHealthView();
+        return;
+    }
+    if (!result.json) {
+        state.modelHealth = null;
+        state.modelHealthError = '模型表现响应不是 JSON';
+        syncModelHealthView();
+        return;
+    }
+    if (queryGenerationStale(result.json)) {
+        state.modelHealth = null;
+        state.modelHealthError = null;
+        syncModelHealthView();
+        void refreshStatus();
+        return;
+    }
+    const parsed = L.modelHealthView(result.json);
+    if (!parsed.ok) {
+        state.modelHealth = null;
+        state.modelHealthError = `模型表现响应不符合契约（${parsed.reason}）`;
+        syncModelHealthView();
+        return;
+    }
+    state.modelHealth = parsed.value;
+    state.modelHealthError = null;
+    syncModelHealthView();
+}
+
 async function refreshModels() {
     if (!els || state.modelsPending) return;
     // 目录刷新期间连同下拉一起禁用「重新接入」：旧目录里的模型可能已不在新
@@ -2246,7 +2767,17 @@ async function refreshModels() {
     state.modelsPending = true;
     setQueryButtonsDisabled(false);
     els.modelsSelect.disabled = true;
+    if (els.popover) {
+        // 与面板下拉同步进入禁用态：否则刷新在途时，悬浮窗仍能选中旧目录里
+        // 即将被新目录移除的模型；确认弹窗捕获的是刷新前的名字，服务端又不
+        // 复核成员资格，会绕过面板的旧目录防线。
+        els.popover.modelSelect.disabled = true;
+        els.popover.modelsNote.textContent = '正在读取模型目录…';
+        els.popover.modelsNote.className = 'ag-note';
+    }
     els.modelsNote.textContent = '正在读取模型目录…';
+    // 目录与表现并行取数；健康按钮自身防抖，手动刷新目录也只开一条健康请求。
+    void refreshModelHealth();
     const generation = state.authGeneration;
     const result = await request('/models');
     if (generation !== state.authGeneration) return;
@@ -2291,7 +2822,14 @@ async function refreshModels() {
 }
 
 function renderModels() {
+    renderModelsPanel();
+    syncPopoverModels();
+}
+
+function renderModelsPanel() {
     if (!els) return;
+    // 目录成功、失败、置空、未授权、空目录都走这一个可见性入口。
+    renderModelHealthBlock();
     const select = els.modelsSelect;
     select.disabled = true;
     if (els.modelsReapply) els.modelsReapply.disabled = true;
@@ -2303,26 +2841,37 @@ function renderModels() {
         els.modelsNote.className = 'ag-note';
         return;
     }
-    if (state.modelsError) {
+    // 刷新在途时重绘（周期 /status、focus 等）不得用旧目录数量盖掉加载提示；
+    // 下拉仍由下方/末尾的 disabled 逻辑保持关闭。
+    const loading = state.modelsPending;
+    if (loading) {
+        els.modelsNote.textContent = '正在读取模型目录…';
+        els.modelsNote.className = 'ag-note';
+    }
+    if (state.modelsError && !loading) {
         select.append(modelPlaceholder('模型目录不可用'));
         els.modelsNote.textContent = `模型目录不可用：${state.modelsError}`;
         els.modelsNote.className = 'ag-note ag-warn';
         return;
     }
     if (!state.models) {
-        select.append(modelPlaceholder('尚未加载模型目录'));
-        els.modelsNote.textContent = '尚未加载模型目录。';
-        els.modelsNote.className = 'ag-note';
+        select.append(modelPlaceholder(loading ? '正在读取模型目录…' : '尚未加载模型目录'));
+        if (!loading) {
+            els.modelsNote.textContent = '尚未加载模型目录。';
+            els.modelsNote.className = 'ag-note';
+        }
         return;
     }
     const notes = [`共 ${state.models.items.length} 条`, '选择后弹出确认（不代表已连接）'];
     if (state.models.invalidCount > 0) notes.push(`忽略 ${state.models.invalidCount} 条无效条目`);
     if (state.models.truncated) notes.push(`仅显示前 ${L.MAX_CATALOG_ITEMS} 条`);
-    els.modelsNote.textContent = notes.join(' · ');
-    els.modelsNote.className = 'ag-note';
+    if (!loading) {
+        els.modelsNote.textContent = notes.join(' · ');
+        els.modelsNote.className = 'ag-note';
+    }
 
     if (state.models.items.length === 0) {
-        select.append(modelPlaceholder('模型目录为空'));
+        select.append(modelPlaceholder(loading ? '正在读取模型目录…' : '模型目录为空'));
         return;
     }
 
@@ -2330,14 +2879,10 @@ function renderModels() {
     const currentModel = settings && typeof settings.custom_model === 'string' ? settings.custom_model : null;
     let currentInCatalog = false;
     for (const item of state.models.items) {
-        const selectable = L.isModelSelectable(item, true);
         const current = currentModel === item.name;
-        const label = current
-            ? `${item.name}（当前模型）`
-            : selectable ? item.name : `${item.name}（未适配协议面）`;
-        const option = h('option', '', label);
+        const option = h('option', '', modelOptionLabel(item, currentModel));
         option.value = item.name;
-        option.disabled = !selectable;
+        option.disabled = !L.isModelSelectable(item, true);
         if (current) currentInCatalog = true;
         select.append(option);
     }
@@ -2571,6 +3116,9 @@ function markQuotaBindingConflict(holdStatus = false) {
 function quotaPreviewShowsLegacyWeekly() {
     return L.isAuthorized(state.status)
         && !state.quotaBindingConflict
+        // 只在首次加载（还没有任何已落定的摘要结果）时让位给占位；
+        // 降级态再次刷新时继续显示已落定的回退值，避免闪动。
+        && !(state.summaryPending && state.summaryError === null)
         && state.summary === null
         && state.balance !== null
         && state.balance.wallet_stale !== true
@@ -2591,6 +3139,11 @@ function renderQuotaPreview() {
     } else if (state.summary !== null) {
         const formatted = L.formatMicroAmount(state.summary.summary.total_remaining);
         value = formatted === null ? '未知' : formatted;
+    } else if (state.summaryPending && state.summaryError === null) {
+        // 首次加载摘要（还没有落定结果）：旧钱包的「本周剩余」不是账权权威，
+        // 先别闪出来，用既有「尚未加载」占位；摘要落定后再决定显示摘要还是
+        // 回退旧钱包。降级态再次刷新不走这里，保留已显示的回退值。
+        value = '尚未加载';
     } else if (quotaPreviewShowsLegacyWeekly()) {
         label = '本周剩余';
         value = state.balance.weekly_quota_remaining;
@@ -2606,7 +3159,8 @@ function renderQuotaPreview() {
     els.quotaPreviewLabel.textContent = label;
     els.quotaPreviewValue.textContent = value;
     els.quotaPreviewValue.className = `ag-quota-value${stateClass}`;
-    els.balanceGroup.hidden = state.summary !== null;
+    els.balanceGroup.hidden = state.summary !== null
+        || (state.summaryPending && state.summaryError === null);
 }
 
 function renderAccountSummary() {
@@ -2671,6 +3225,11 @@ function formatObservedAt(seconds) {
 }
 
 function renderBalance() {
+    renderBalancePanel();
+    syncPopoverQuota();
+}
+
+function renderBalancePanel() {
     if (!els) return;
     renderQuotaPreview();
     clear(els.balanceList);
@@ -2919,16 +3478,6 @@ function readSelectedPreset() {
     return { name, presetJson };
 }
 
-function presetSummary(presetJson) {
-    try {
-        // 白名单投影：剔除凭据类字段名，并对字符串值做密钥形态替换后再序列化。
-        const serialized = JSON.stringify(L.redactPresetForSummary(presetJson));
-        return typeof serialized === 'string' ? serialized : '';
-    } catch {
-        return '';
-    }
-}
-
 function readSectionsCache() {
     const root = ctx && isPlainObj(ctx.extensionSettings) ? ctx.extensionSettings : null;
     if (!root) return null;
@@ -3008,17 +3557,17 @@ async function clearCustomUrlAfterLoginClear(force) {
     }
 }
 
-// 唯一持久化键：sectionsCache[结构层指纹] = {sections, layers, layeredFingerprint,
-// presetName, lastUsedAt}（明文、非敏感；凭据与 key 绝不进 extensionSettings）。
-// 每预设 ≤3 条、全局 ≤20 条由 logic 按 lastUsedAt LRU 淘汰。
+// 唯一持久化键：sectionsCache[存放键] = {sections, layers, identifiers,
+// presetName, lastUsedAt}（存放键通常是结构层指纹，被多个预设共用时带预设名；
+// 明文、非敏感；凭据与 key 绝不进 extensionSettings）。
+// 每预设 ≤3 条、全局 ≤20 条由 logic 在写入时按 lastUsedAt LRU 淘汰。
 function saveCacheEntry(structuralKey, entry, presetName) {
     const cache = ensureSectionsCache();
     if (!cache) return false;
-    L.pruneAntitruncCache(cache, entry.layeredFingerprint);
     const written = L.writeAntitruncCacheEntry(cache, structuralKey, {
         sections: entry.sections,
         layers: entry.layers,
-        layeredFingerprint: entry.layeredFingerprint,
+        identifiers: entry.identifiers,
         presetName: typeof presetName === 'string' ? presetName : undefined,
         lastUsedAt: Date.now(),
     });
@@ -3036,13 +3585,16 @@ function touchCacheEntry(cache, structuralKey) {
     }
 }
 
-// 重新读取当前预设并计算分层指纹，用于缓存命中后的竞态复核（评审 H）。
-async function currentPresetLayeredFingerprint(expectedName) {
+// 重新读取当前预设，确认条目序列未变，并用给定 layers 计算结构层指纹，用于
+// 缓存命中后的竞态复核（评审 H）：读取/等待期间预设可能已变。序列变了
+// （新增、删除、排序）直接算不符，不再算指纹。
+async function currentPresetStructuralFingerprint(expectedName, identifiers, layers) {
     const current = readSelectedPreset();
     if (!current || current.name !== expectedName) return null;
     const entries = L.presetEntries(current.presetJson);
     if (entries.length === 0) return null;
-    return L.layeredFingerprint(entries);
+    if (!L.sameAntitruncEntrySequence(identifiers, entries)) return null;
+    return L.structuralFingerprint(entries, layers);
 }
 
 function agToast(kind, message) {
@@ -3103,9 +3655,12 @@ function renderAntitrunc() {
     els.antitruncToggle.disabled = antitrunc.generating || !bound;
     els.antitruncState.textContent = `${panelState.state}：${panelState.message}`;
     els.antitruncState.className = `ag-antitrunc-state ${antitruncStateClass(panelState.state)}`;
-    els.antitruncButton.disabled = antitrunc.generating || !antitrunc.enabled || !bound || model === null;
+    // 生成期间按钮变成「取消生成」：/plan 不设超时，用户要能主动中断等待。
+    els.antitruncButton.disabled = antitrunc.generating
+        ? false
+        : (!antitrunc.enabled || !bound || model === null);
     els.antitruncButton.textContent = antitrunc.generating
-        ? '正在生成…'
+        ? '取消生成'
         : (antitrunc.fingerprintExpired || antitrunc.generationFailed
             ? '重新生成节名单'
             : '生成节名单');
@@ -3137,9 +3692,7 @@ function resetAntitruncView() {
     antitrunc.sections = null;
     antitrunc.layers = null;
     antitrunc.structuralFingerprint = null;
-    antitrunc.layeredFingerprint = null;
     antitrunc.sectionsKey = null;
-    antitrunc.rerunLayered = null;
     antitrunc.cacheHit = false;
     antitrunc.fingerprintExpired = false;
     antitrunc.generationFailed = false;
@@ -3147,41 +3700,26 @@ function resetAntitruncView() {
     renderAntitrunc();
 }
 
-function applyCachedView(name, cached, structural, layered) {
+// 缓存条目展示：结构指纹与存放键一致 → 有效；否则（竞态/结构变动）展示已有
+// 名单但标“过期”，注入暂停（评审 H）。
+function applyAntitruncView(name, cached, structural, expired) {
     antitrunc.presetName = name;
     antitrunc.sections = cached.sections.slice();
     antitrunc.layers = { ...cached.layers };
     antitrunc.structuralFingerprint = structural;
-    antitrunc.layeredFingerprint = layered;
     antitrunc.sectionsKey = cached.key;
-    antitrunc.rerunLayered = layered;
-    antitrunc.cacheHit = typeof structural === 'string' && structural === cached.key
-        && cached.layeredFingerprint === layered;
-    antitrunc.fingerprintExpired = !antitrunc.cacheHit;
+    antitrunc.cacheHit = !expired;
+    antitrunc.fingerprintExpired = expired;
     antitrunc.generationFailed = false;
     antitrunc.suggestedMaxTokens = null;
     renderAntitrunc();
 }
 
-// 缓存命中竞态/结构变动：展示已有名单但标记“过期”，注入暂停（评审 H）。
-function applyStaleView(name, cached, structural, layered) {
-    antitrunc.presetName = name;
-    antitrunc.sections = cached.sections.slice();
-    antitrunc.layers = { ...cached.layers };
-    antitrunc.structuralFingerprint = structural;
-    antitrunc.layeredFingerprint = layered;
-    antitrunc.sectionsKey = cached.key;
-    antitrunc.rerunLayered = null;
-    antitrunc.cacheHit = false;
-    antitrunc.fingerprintExpired = true;
-    antitrunc.generationFailed = false;
-    antitrunc.suggestedMaxTokens = null;
-    renderAntitrunc();
-}
-
-// 惰性评估：读取当前预设 → 分层指纹 → 缓存命中/过期 → 必要时按 F1 重跑调用二。
-// 任何异常只影响提醒，不打断生成。另有 in-flight 闸：同一时刻只跑一次评估。
-async function evaluateAntitrunc(options = {}) {
+// 惰性评估：读取当前预设 → 用缓存条目自己的 layers 对当前条目算结构层指纹
+// → 与它存放时的键精确比对（命中即有效，找不到即过期；用户把条目改回去会
+// 重新命中）。预设变化不调模型；任何异常只影响提醒，不打断生成。另有
+// in-flight 闸：同一时刻只跑一次评估。
+async function evaluateAntitrunc() {
     if (!antitrunc.supported || !els) return;
     if (antitrunc.generating) return;
     if (antitrunc.evaluating) {
@@ -3202,40 +3740,25 @@ async function evaluateAntitrunc(options = {}) {
             resetAntitruncView();
             return;
         }
-        const layered = await L.layeredFingerprint(entries);
-        if (!layered) {
-            resetAntitruncView();
-            return;
-        }
-        if (seq !== evaluateSeq) return;
-
         const cache = readSectionsCache();
-        const cached = L.findAntitruncCacheEntry(cache, layered);
+        const cached = await L.findAntitruncCacheEntry(cache, preset.name, entries);
+        if (seq !== evaluateSeq) return;
         if (cached) {
-            const structural = await L.structuralFingerprint(entries, cached.layers);
+            // 命中后复核：读取/等待期间预设可能已变（评审 H）。
+            const freshStructural = await currentPresetStructuralFingerprint(
+                preset.name, cached.identifiers, cached.layers,
+            );
             if (seq !== evaluateSeq) return;
-            // 命中后复核当前预设的分层/结构指纹，读取期间预设可能已变（评审 H）。
-            const freshLayered = await currentPresetLayeredFingerprint(preset.name);
-            if (seq !== evaluateSeq) return;
-            if (structural !== cached.key || cached.layeredFingerprint !== layered || freshLayered !== layered) {
-                applyStaleView(preset.name, cached, structural, layered);
+            if (freshStructural !== cached.key) {
+                applyAntitruncView(preset.name, cached, freshStructural, true);
                 return;
             }
-            touchCacheEntry(cache, cached.key);
-            applyCachedView(preset.name, cached, structural, layered);
+            touchCacheEntry(cache, cached.cacheKey);
+            applyAntitruncView(preset.name, cached, cached.key, false);
             return;
         }
-
-        const samePreset = antitrunc.presetName !== null && antitrunc.presetName === preset.name;
-        if (samePreset && antitrunc.layers
-            && options.allowLayerRerun !== false
-            && antitrunc.rerunLayered !== layered) {
-            await rerunLayersForPreset(preset, entries, layered, seq);
-            return;
-        }
-        if (samePreset && antitrunc.sections) {
-            // 预设有变动但当前不能/无需重跑调用二：按过期处理，注入暂停。
-            antitrunc.layeredFingerprint = layered;
+        if (antitrunc.presetName === preset.name && Array.isArray(antitrunc.sections)) {
+            // 同一预设下没有精确命中的条目：按过期处理，注入暂停。
             antitrunc.cacheHit = false;
             antitrunc.fingerprintExpired = true;
             renderAntitrunc();
@@ -3248,50 +3771,9 @@ async function evaluateAntitrunc(options = {}) {
         antitrunc.evaluating = false;
         if (antitrunc.evaluatePending) {
             antitrunc.evaluatePending = false;
-            void evaluateAntitrunc({ allowLayerRerun: true });
+            void evaluateAntitrunc();
         }
     }
-}
-
-async function rerunLayersForPreset(preset, entries, layered, seq) {
-    const model = currentPlanModel();
-    if (!antitrunc.enabled || !isPlanBound() || model === null) {
-        antitrunc.presetName = preset.name;
-        antitrunc.layeredFingerprint = layered;
-        antitrunc.cacheHit = false;
-        antitrunc.fingerprintExpired = true;
-        renderAntitrunc();
-        return;
-    }
-    const layers = await requestLayers(entries);
-    if (seq !== evaluateSeq) return;
-    antitrunc.rerunLayered = layered;
-    const structural = await L.structuralFingerprint(entries, layers);
-    if (seq !== evaluateSeq) return;
-
-    const previousSectionsKey = antitrunc.sectionsKey;
-    antitrunc.presetName = preset.name;
-    antitrunc.layers = layers;
-    antitrunc.structuralFingerprint = structural;
-    antitrunc.layeredFingerprint = layered;
-
-    if (typeof structural === 'string' && structural === previousSectionsKey && antitrunc.sections) {
-        // 内容层变动（或重分类后结构集合不变）：旧名单仍有效，只更新分层缓存。
-        saveCacheEntry(structural, {
-            sections: antitrunc.sections,
-            layers,
-            layeredFingerprint: layered,
-        }, preset.name);
-        antitrunc.cacheHit = true;
-        antitrunc.fingerprintExpired = false;
-        antitrunc.generationFailed = false;
-        antitrunc.suggestedMaxTokens = null;
-    } else {
-        // 结构层变动：黄条提醒重新生成，生成前注入暂停。
-        antitrunc.cacheHit = false;
-        antitrunc.fingerprintExpired = true;
-    }
-    renderAntitrunc();
 }
 
 function onAntitruncToggleChange() {
@@ -3300,7 +3782,7 @@ function onAntitruncToggleChange() {
         hideAntitruncNote();
         antitrunc.suggestedMaxTokens = null;
     } else {
-        void evaluateAntitrunc({ allowLayerRerun: true });
+        void evaluateAntitrunc();
     }
     renderAntitrunc();
 }
@@ -3465,7 +3947,7 @@ function onPresetChanged(payload) {
             && antitrunc.presetName !== null && payload.name !== antitrunc.presetName) {
             resetAntitruncView();
         }
-        void evaluateAntitrunc({ allowLayerRerun: true });
+        void evaluateAntitrunc();
     } catch {
         // 提醒失败不影响预设切换。
     }
@@ -3495,11 +3977,14 @@ function clipReason(reason) {
     return text.length > 80 ? `${text.slice(0, 80)}…` : text;
 }
 
-async function requestPlan(model, prompt) {
+async function requestPlan(model, prompt, signal) {
     const result = await request('/plan', {
         method: 'POST',
         body: JSON.stringify({ model, prompt }),
-        timeoutMs: PLAN_TIMEOUT_MS,
+        // 不设超时（契约 v0.5）：超时/网络错误/5xx 都直接报错，由用户手动重试。
+        // signal 只用于用户点「取消生成」，不是超时。
+        timeoutMs: Infinity,
+        signal,
     });
     if (!result.ok) {
         // W10b：/plan 的 409 not_connected 可能是数据面 401 触发的登录失效；
@@ -3517,30 +4002,6 @@ async function requestPlan(model, prompt) {
         return { ok: false, text: '', summary: 'plan 响应不是 {text} 形态' };
     }
     return { ok: true, text: result.json.text, summary: null };
-}
-
-// 调用二：解析失败重试一次；仍失败按全部条目 structural（保守取向）。
-// 传输层失败不再叠加 UI 重试（服务端已重试一次），直接按全 structural。
-async function requestLayers(entries, modelOverride) {
-    const model = typeof modelOverride === 'string' && modelOverride.length > 0
-        ? modelOverride
-        : currentPlanModel();
-    if (model === null) return L.allStructuralLayers(entries);
-    // 编号制：提示词与解析共用同一份输入元数据（truncatedIndexes 透传给
-    // parseLayers，被截断条目强制 structural）。
-    const input = L.buildLayersPromptWithMeta(entries);
-    let attempt = await requestPlan(model, input.prompt);
-    let parsed = attempt.ok
-        ? L.parseLayers(attempt.text, entries, input)
-        : { ok: false, layers: L.allStructuralLayers(entries), reason: attempt.summary };
-    if (!parsed.ok && attempt.ok) {
-        const retryPrompt = `${input.prompt}\n\n上一次尝试失败（${clipReason(parsed.reason)}）。请严格只输出要求的 JSON 对象。`;
-        attempt = await requestPlan(model, retryPrompt);
-        parsed = attempt.ok
-            ? L.parseLayers(attempt.text, entries, input)
-            : { ok: false, layers: L.allStructuralLayers(entries), reason: attempt.summary };
-    }
-    return parsed.layers;
 }
 
 function markGenerationFailed(message) {
@@ -3575,110 +4036,133 @@ async function generateSections() {
     }
 
     antitrunc.generating = true;
+    antitrunc.generationStartedAt = Date.now();
+    // 这次 /plan 的中止开关：用户点「取消生成」时 abort。取消后面板要回到生成前
+    // 的样子，所以这里不清 generationFailed（成功时由各成功分支清）。
+    const controller = new AbortController();
+    antitrunc.generationController = controller;
     // 作废在途评估：手动生成的结果优先，避免旧评估回写覆盖。
     evaluateSeq += 1;
-    antitrunc.generationFailed = false;
     hideAntitruncNote();
     renderAntitrunc();
     try {
-        const layered = await L.layeredFingerprint(entries);
-        if (!layered) {
-            markGenerationFailed('无法计算预设指纹，未生成节名单。');
-            return;
-        }
-
-        // 缓存命中且结构/分层指纹仍匹配 → 不重复调用。
+        // 缓存命中（用条目自己的 layers 算出的结构层指纹＝存放键）且复核仍匹配
+        // → 不重复调用。
         const cache = readSectionsCache();
-        const cached = L.findAntitruncCacheEntry(cache, layered);
+        const cached = await L.findAntitruncCacheEntry(cache, preset.name, entries);
+        // 用户已取消：之后每个 await 之后、任何副作用（写缓存、改面板、弹提示）
+        // 之前都重查一次，迟到的结果一律丢弃。
+        if (controller.signal.aborted) return;
         if (cached) {
-            const structuralNow = await L.structuralFingerprint(entries, cached.layers);
-            const freshLayered = await currentPresetLayeredFingerprint(preset.name);
-            if (structuralNow === cached.key && cached.layeredFingerprint === layered && freshLayered === layered) {
-                touchCacheEntry(cache, cached.key);
-                applyCachedView(preset.name, cached, structuralNow, layered);
+            const freshStructural = await currentPresetStructuralFingerprint(
+                preset.name, cached.identifiers, cached.layers,
+            );
+            if (controller.signal.aborted) return;
+            if (freshStructural === cached.key) {
+                touchCacheEntry(cache, cached.cacheKey);
+                applyAntitruncView(preset.name, cached, cached.key, false);
                 antitruncToast('info', `已使用缓存节名单：${cached.sections.join('、')}`);
                 return;
             }
-            if (cached.layeredFingerprint !== layered || freshLayered !== layered) {
-                // 缓存命中竞态：读取后预设已变，不能拿旧条目继续生成（评审 H）。
-                applyStaleView(preset.name, cached, structuralNow, layered);
-                antitruncToast('warning', '预设已变动，请重新生成节名单。');
-                return;
-            }
-            // 结构指纹变化：缓存过期，继续走完整生成。
+            // 缓存命中竞态：读取后预设已变，不能拿旧条目继续生成（评审 H）。
+            applyAntitruncView(preset.name, cached, freshStructural, true);
+            antitruncToast('warning', '预设已变动，请重新生成节名单。');
+            return;
         }
 
-        // 调用一（主，出清单）。
-        const sectionsPrompt = L.buildSectionsPrompt(presetSummary(preset.presetJson));
-        let attempt = await requestPlan(model, sectionsPrompt);
-        let parsed = attempt.ok
-            ? L.parseSections(attempt.text)
-            : { ok: false, reason: attempt.summary };
-        if (!parsed.ok && attempt.ok) {
-            const retryPrompt = `${sectionsPrompt}\n\n上一次尝试失败（${clipReason(parsed.reason)}）。请严格只输出要求的 JSON 对象（sections 数组）。`;
-            attempt = await requestPlan(model, retryPrompt);
-            parsed = attempt.ok
-                ? L.parseSections(attempt.text)
-                : { ok: false, reason: attempt.summary };
+        // 一次 /plan：同时出节名单与分层；格式不对直接报错，不自动重问。
+        const input = L.buildPlanPrompt(preset.presetJson, entries);
+        if (controller.signal.aborted) return;
+        const attempt = await requestPlan(model, input.prompt, controller.signal);
+        // 用户已取消：迟到的结果（成功或失败）一律丢弃，面板保持取消后的样子。
+        if (controller.signal.aborted) return;
+        if (!attempt.ok) {
+            markGenerationFailed(`生成失败：${clipReason(attempt.summary)}。`);
+            return;
         }
+        const parsed = L.parsePlan(attempt.text, entries, { truncatedIndexes: input.truncatedIndexes });
         if (!parsed.ok) {
             markGenerationFailed(`生成失败：${clipReason(parsed.reason)}。`);
             return;
         }
-
-        // 调用二（次，结构分层）——调用一成功后才跑；同一模型选择。
-        const layers = await requestLayers(entries, model);
-        const structural = await L.structuralFingerprint(entries, layers);
-        if (!structural) {
-            markGenerationFailed('无法计算结构指纹，未生成节名单。');
+        // 出题时的条目序列随 layers 一起记进缓存，查找时逐项比对。
+        const identifiers = L.antitruncEntryIdentifiers(entries);
+        const structural = await L.structuralFingerprint(entries, parsed.layers);
+        if (controller.signal.aborted) return;
+        if (!structural || identifiers === null) {
+            markGenerationFailed('无法计算结构指纹或条目序列，未生成节名单。');
             return;
         }
 
-        saveCacheEntry(structural, {
-            sections: parsed.sections,
-            layers,
-            layeredFingerprint: layered,
-        }, preset.name);
-
-        // 生成期间预设可能被切换：结果按发起时预设保存，但不要把旧预设的
-        // 名单盖到新预设的运行态上。
+        // 生成期间预设可能被切换，或条目序列变了（新增、删除、排序）：结果按
+        // 发起时的条目保存，但不要把旧名单盖到新条目的运行态上——位置漂移后
+        // parsed.layers 对不上号，结构层指纹却可能不变。
         const current = readSelectedPreset();
         let switched = current === null || current.name !== preset.name;
         if (!switched) {
             const currentEntries = L.presetEntries(current.presetJson);
-            const currentLayered = currentEntries.length > 0
-                ? await L.layeredFingerprint(currentEntries)
-                : null;
-            switched = currentLayered !== layered;
+            switched = currentEntries.length === 0
+                || !L.sameAntitruncEntrySequence(identifiers, currentEntries)
+                || (await L.structuralFingerprint(currentEntries, parsed.layers)) !== structural;
         }
+        // 写缓存是副作用：排在最后一个 await 与取消检查之后。
+        if (controller.signal.aborted) return;
+        saveCacheEntry(structural, {
+            sections: parsed.sections,
+            layers: parsed.layers,
+            identifiers,
+        }, preset.name);
+
         antitrunc.generationFailed = false;
         if (switched) {
             antitrunc.refreshAfterGeneration = true;
-            antitruncToast('info', '规划已完成，但检测到预设已切换：结果已按发起时预设保存，请在新预设下重新生成。');
+            antitruncToast('info', '规划已完成，但预设已变动（被切换，或条目有新增、删除、排序）：结果已按发起时的预设保存，请重新生成节名单。');
             return;
         }
 
         antitrunc.presetName = preset.name;
         antitrunc.sections = parsed.sections.slice();
-        antitrunc.layers = layers;
+        antitrunc.layers = parsed.layers;
         antitrunc.structuralFingerprint = structural;
-        antitrunc.layeredFingerprint = layered;
         antitrunc.sectionsKey = structural;
-        antitrunc.rerunLayered = layered;
         antitrunc.cacheHit = true;
         antitrunc.fingerprintExpired = false;
         antitrunc.suggestedMaxTokens = null;
         antitruncToast('success', `已生成节名单：${parsed.sections.join('、')}`);
     } catch {
+        if (controller.signal.aborted) return;
         markGenerationFailed('生成失败：内部错误。');
     } finally {
-        antitrunc.generating = false;
-        renderAntitrunc();
-        if (antitrunc.refreshAfterGeneration) {
-            antitrunc.refreshAfterGeneration = false;
-            void evaluateAntitrunc({ allowLayerRerun: true });
+        // 取消后用户可能已经重新点了「生成」：旧这一次结束时不能再动新一次的状态。
+        if (antitrunc.generationController === controller) {
+            antitrunc.generationController = null;
+            antitrunc.generating = false;
+            renderAntitrunc();
+            if (antitrunc.refreshAfterGeneration) {
+                antitrunc.refreshAfterGeneration = false;
+                void evaluateAntitrunc();
+            }
         }
     }
+}
+
+// 生成开始后这么久之内的「取消生成」点击不响应（防双击）。
+const ANTITRUNC_CANCEL_GRACE_MS = 500;
+
+// 用户主动取消生成：只中断界面这边对 /plan 的等待；插件服务端那次上游调用会
+// 自己跑完并丢弃结果。名单、过期、失败这些状态在生成期间不变，面板即回到生成
+// 前的样子；不写缓存，也不弹错误。
+function cancelGeneration() {
+    const controller = antitrunc.generationController;
+    if (!antitrunc.generating || !controller) return;
+    // 防双击：按钮在生成开始时同步变成「取消生成」，紧接着的第二次点击不是想
+    // 取消（/plan 没有超时，白取消一次还要重新排队）。开始后这一小段时间内的
+    // 点击忽略。
+    if (Date.now() - antitrunc.generationStartedAt < ANTITRUNC_CANCEL_GRACE_MS) return;
+    controller.abort();
+    antitrunc.generating = false;
+    renderAntitrunc();
+    showAntitruncNote('已取消生成。');
 }
 
 function applySuggestedMaxTokens() {
@@ -3720,13 +4204,32 @@ function markGuard(reason) {
 // 清理插件上一次写入的旧键（评审 B / U6）：仅当当前 body 与 lastInjectedBody
 // 完全相等时移除两键；用户改过的 body（键序、其他字段、同名键值变化）不触碰。
 // 所有早退路径（开关关/未连接/非网关目标/清单失效/守卫触发）都先经过这里。
+// custom_exclude_body 同样只还原本次请求副本。
 function cleanStaleAntitruncBody(generateData) {
-    if (!isPlainObj(generateData) || typeof generateData.custom_include_body !== 'string') return;
+    if (!isPlainObj(generateData)) return;
     const last = antitrunc.lastInjectedBody;
-    if (typeof last !== 'string') return;
-    if (!L.isStaleAntitruncBody(generateData.custom_include_body, last)) return;
-    generateData.custom_include_body = L.stripAntitruncKeys(generateData.custom_include_body);
-    antitrunc.lastInjectedBody = null;
+    if (typeof last === 'string' && typeof generateData.custom_include_body === 'string'
+        && L.isStaleAntitruncBody(generateData.custom_include_body, last)) {
+        generateData.custom_include_body = L.stripAntitruncKeys(generateData.custom_include_body);
+        antitrunc.lastInjectedBody = null;
+    }
+    restoreInjectedExcludeBody(generateData);
+}
+
+// 只改本次请求副本，且只还原插件写入过的那个对象：该副本的当前值仍等于写入值
+// 才还原成写入前的原值（含键原本不存在的情形），用户改过的内容不触碰；不写回
+// 酒馆设置。归属按请求对象身份判断，不跨请求比较文字。
+function restoreInjectedExcludeBody(data) {
+    if (!isPlainObj(data)) return;
+    const injected = injectedExcludeBodies.get(data);
+    if (!injected) return;
+    injectedExcludeBodies.delete(data);
+    if (data.custom_exclude_body !== injected.value) return;
+    if (injected.present) {
+        data.custom_exclude_body = injected.before;
+    } else {
+        delete data.custom_exclude_body;
+    }
 }
 
 async function injectAntitrunc(generateData) {
@@ -3759,7 +4262,7 @@ async function injectAntitrunc(generateData) {
         return;
     }
 
-    // 守卫直接检查打包完的请求形态（不区分谁开的）。先做顶层检查：
+    // 守卫直接检查打包完的请求形态（不区分字段由谁写入）。先做顶层检查：
     // 即使节名单未生成/过期，也要让状态条反映当前请求的守卫事实。
     // generate_data 走默认口径：messages 缺失/非数组/空都算触发。
     const guards = L.checkAntitruncGuards(data);
@@ -3782,28 +4285,24 @@ async function injectAntitrunc(generateData) {
         showAntitruncNote('预设结构无法读取，本次未注入。');
         return;
     }
-    const layered = await L.layeredFingerprint(entries);
-    if (!layered) {
-        showAntitruncNote('无法计算预设指纹，本次未注入。');
-        return;
-    }
     const cache = readSectionsCache();
-    const cached = L.findAntitruncCacheEntry(cache, layered);
-    if (!cached || cached.layeredFingerprint !== layered) {
+    const cached = await L.findAntitruncCacheEntry(cache, preset.name, entries);
+    if (!cached) {
         showAntitruncNote('节名单未生成或已过期：本次未注入，请生成/重新生成节名单。');
-        // 惰性触发 F1：同一预设内容变动后重跑调用二（in-flight 闸防重复计费）。
-        void evaluateAntitrunc({ allowLayerRerun: true });
+        // 惰性刷新面板状态（不调模型）。
+        void evaluateAntitrunc();
         return;
     }
-    const structural = await L.structuralFingerprint(entries, cached.layers);
-    // 缓存命中也要复核当前预设的分层指纹：读取/等待期间预设可能已变（评审 H）。
-    const freshLayered = await currentPresetLayeredFingerprint(preset.name);
-    if (!structural || structural !== cached.key || freshLayered !== layered) {
-        applyStaleView(preset.name, cached, structural, layered);
+    // 缓存命中也要复核：读取/等待期间预设可能已变（评审 H）。
+    const freshStructural = await currentPresetStructuralFingerprint(
+        preset.name, cached.identifiers, cached.layers,
+    );
+    if (freshStructural !== cached.key) {
+        applyAntitruncView(preset.name, cached, freshStructural, true);
         showAntitruncNote('预设结构已变动，点击重新生成；生成前防截断暂停。本次未注入。');
         return;
     }
-    touchCacheEntry(cache, cached.key);
+    touchCacheEntry(cache, cached.cacheKey);
 
     // 顶层守卫已在前面检查；合并后的 custom_include_body 由 merge 再做一次
     // （合并体口径：messages 可以缺席，只有“存在但非法”才触发）。U6：只有
@@ -3825,15 +4324,35 @@ async function injectAntitrunc(generateData) {
             : '防截断分节未注入：合并校验未通过。');
         return;
     }
+    // 工具声明剥离：把工具类顶层键并入本次请求副本的 custom_exclude_body
+    // （ST Custom 源发出前按该 YAML 清单删键）。只改副本、不写回酒馆设置；
+    // 重复注入不重复追加，用户已有排除项原样保留。
+    const excludeBefore = {
+        present: Object.hasOwn(data, 'custom_exclude_body'),
+        value: data.custom_exclude_body,
+    };
+    const excluded = L.appendExcludeKeys(excludeBefore.value, L.ANTITRUNC_EXCLUDE_KEYS);
+    if (!excluded.ok) {
+        showAntitruncNote(excluded.reason === 'antitrunc_exclude_body_unsupported'
+            ? '防截断分节未注入：custom_exclude_body 不是「一行一个 - 字段名」的写法，插件无法安全追加排除项；改成该写法后重试。'
+            : '防截断分节未注入：custom_exclude_body 不是 YAML 文本，无法安全追加排除项。');
+        return;
+    }
+
     data.custom_include_body = merged.body;
     antitrunc.lastInjectedBody = merged.body;
+    data.custom_exclude_body = excluded.body;
+    injectedExcludeBodies.set(data, {
+        value: excluded.body,
+        before: excludeBefore.value,
+        present: excludeBefore.present,
+    });
 
     // 注入成功即同步运行态（缓存命中、指纹有效）。
     antitrunc.presetName = preset.name;
     antitrunc.sections = cached.sections.slice();
     antitrunc.layers = { ...cached.layers };
-    antitrunc.structuralFingerprint = structural;
-    antitrunc.layeredFingerprint = layered;
+    antitrunc.structuralFingerprint = cached.key;
     antitrunc.sectionsKey = cached.key;
     antitrunc.cacheHit = true;
     antitrunc.fingerprintExpired = false;
@@ -3894,7 +4413,7 @@ function init() {
         ctx.eventSource.on(events.CHAT_COMPLETION_SETTINGS_READY, onChatCompletionSettingsReady);
     }
     if (antitrunc.supported) {
-        void evaluateAntitrunc({ allowLayerRerun: false });
+        void evaluateAntitrunc();
     }
     // 上下文计量独立于防截断：事件存在才订阅（ST 1.17.0 events.js 有该事件）。
     if (canListen && typeof events.GENERATE_AFTER_DATA === 'string') {

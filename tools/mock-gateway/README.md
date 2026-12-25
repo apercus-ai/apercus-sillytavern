@@ -38,7 +38,7 @@
 
 ## 覆盖与边界
 
-- 覆盖：连接请求/轮询/批准/取消、单凭据查询面（`me`、`keys`、`key`、`models`、`balance`、`account-summary`、`usage`、`logout`）、revoke-all、cap=1 撤旧、数据面 `/v1/chat/completions`（按提示词返回 sections/layers 假结果）。
+- 覆盖：连接请求/轮询/批准/取消、单凭据查询面（`me`、`keys`、`key`、`models`、`balance`、`account-summary`、`model-health`、`usage`、`logout`）、revoke-all、cap=1 撤旧、数据面 `/v1/chat/completions`（按提示词返回 sections/layers 假结果）。
 - 不覆盖：真实 Pass/门户会话、真实 key、真实目录/计费、C1 冻结后的字段语义、C2/C3 的并发/审计/迁移、ST 数据面生成（mock 只服务插件 `/plan`）。
 - 测试检查了 `node --test` mock 契约用例；实机结果只能证明插件在假网关下可走通，**不能替代真实网关联调**。
 - mock 只生成随机假 key 与假登录凭据，不读取 `MOCK_GATEWAY_KEY` / 不接受真实 key；不要把真实凭据放进 mock 或测试实例。

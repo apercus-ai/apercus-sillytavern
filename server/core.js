@@ -1,8 +1,8 @@
 'use strict';
 
 // Apercus Gateway 的 ST 服务端插件核心：与 Express/SillyTavern 无关的纯处理层。
-// 路由只在 index.js 中接线到 ST；本文件只依赖 Node 原生能力（fetch/AbortController/
-// Buffer），所有外部依赖（绑定读取器、fetch、超时、体积上限）由 createCore 注入，
+// 路由只在 index.js 中接线到 ST；本文件只依赖 Node 原生能力（fetch/Buffer），
+// 所有外部依赖（绑定读取器、fetch、超时、体积上限）由 createCore 注入，
 // 测试可直接以假实现驱动，不接触真实 ST 或网关。
 //
 // 固定目标（已按网关仓库 docs 核实）：
@@ -36,14 +36,12 @@ const PLAN_TEMPERATURE = 0.2;
 const PLAN_MAX_TOKENS = 4096;
 const PLAN_MODEL_MAX = 512;
 const PLAN_PROMPT_MAX = 32768;
-// /plan 请求体专用上限（64KiB）。规格的 16KiB 体限与“调用一摘要 ≤16000
-// 字符”自相矛盾：CJK 摘要按 UTF-8 约 3 字节/字符，仅摘要就接近 48KiB，
-// 再加两段固定提示词与 JSON 外壳超过 16KiB。取 64KiB 容纳合法最大摘要；
-// 上游响应体仍走 maxBytes（默认 512KiB）。
+// /plan 请求体专用上限（64KiB）：插件提示词上限 32768 字符、JSON 转义后
+// ≤60KiB，另加 model（≤512）与请求体 JSON 外壳仍留余量；上游响应体仍走
+// maxBytes（默认 512KiB）。
 const PLAN_MAX_BYTES = 64 * 1024;
 const APPLY_MODEL_BODY_MAX = 16 * 1024;
 
-const DEFAULT_PLAN_TIMEOUT_MS = 12000;
 const DEFAULT_CONNECT_TIMEOUT_MS = 8000;
 const DEFAULT_MAX_BYTES = 512 * 1024;
 const DEFAULT_PLAN_RATE_LIMIT_PER_MINUTE = 6;
@@ -80,7 +78,6 @@ const MESSAGE_APPLY_MODEL_INVALID = '请求体仅接受 model 非空字符串与
 const MESSAGE_UPSTREAM = '网关暂时不可用，请稍后重试。';
 const MESSAGE_BINDING_INVALIDATED = '绑定凭据失效（key 已重置或登录已撤销），请重新连接网关。';
 const MESSAGE_RATE_LIMITED = '请求过于频繁，请稍后重试。';
-const MESSAGE_TIMEOUT = '网关响应超时，请稍后重试。';
 const MESSAGE_INVALID = '网关返回了无法识别的响应。';
 const MESSAGE_INTERNAL = '网关插件内部错误。';
 const MESSAGE_CUSTOM_WRITE_FAILED = '网关 key 未能写入酒馆 Custom 源，模型接入未应用。';
@@ -217,7 +214,6 @@ function notConnected() { return new GatewayError(409, 'not_connected', MESSAGE_
 function loginInvalid() { return new GatewayError(409, 'not_connected', MESSAGE_LOGIN_INVALID); }
 function upstreamUnavailable() { return new GatewayError(502, 'upstream_unavailable', MESSAGE_UPSTREAM); }
 function bindingInvalidated() { return new GatewayError(502, 'binding_invalidated', MESSAGE_BINDING_INVALIDATED); }
-function upstreamTimeout() { return new GatewayError(504, 'upstream_timeout', MESSAGE_TIMEOUT); }
 function invalidResponse() { return new GatewayError(502, 'upstream_invalid_response', MESSAGE_INVALID); }
 function customSourceWriteFailed() { return new GatewayError(502, 'custom_source_write_failed', MESSAGE_CUSTOM_WRITE_FAILED); }
 function customTargetMismatch() { return new GatewayError(422, 'invalid_request', MESSAGE_CUSTOM_TARGET_NOT_GATEWAY); }
@@ -701,33 +697,21 @@ function validateApplyModelBody(payload) {
 }
 
 // 单次上游调用：200 → {payload}；其他状态码 → {status}（不读也不回显正文）；
-// 网络/超时/正文超限/坏 JSON → 抛 GatewayError。TLS 一律 Node fetch 默认校验。
+// 网络错误、运行时或网络层产生的超时、正文超限、坏 JSON → 抛 GatewayError。
+// 不设插件侧超时，fetch 不带 signal：超时表现为 fetch 或读正文时抛出的运行时
+// 错误，与连接失败一并映射 upstream_unavailable。TLS 一律 Node fetch 默认校验。
 async function postPlanOnce(url, binding, payload, options) {
-    const controller = new AbortController();
-    let timer;
-    let timedOut = false;
-    const timeoutPromise = new Promise((_, reject) => {
-        timer = setTimeout(() => {
-            timedOut = true;
-            controller.abort();
-            reject(upstreamTimeout());
-        }, options.timeoutMs);
-    });
     try {
-        const response = await Promise.race([
-            Promise.resolve().then(() => options.fetchImpl(url, {
-                method: 'POST',
-                redirect: 'error',
-                headers: {
-                    accept: 'application/json',
-                    'content-type': 'application/json',
-                    authorization: `Bearer ${binding}`,
-                },
-                body: JSON.stringify(payload),
-                signal: controller.signal,
-            })),
-            timeoutPromise,
-        ]);
+        const response = await options.fetchImpl(url, {
+            method: 'POST',
+            redirect: 'error',
+            headers: {
+                accept: 'application/json',
+                'content-type': 'application/json',
+                authorization: `Bearer ${binding}`,
+            },
+            body: JSON.stringify(payload),
+        });
         if (!response) {
             throw upstreamUnavailable();
         }
@@ -736,10 +720,7 @@ async function postPlanOnce(url, binding, payload, options) {
             cancelBodyQuietly(response);
             return { status: response.status };
         }
-        const text = await Promise.race([
-            readBoundedBody(response, options.maxBytes),
-            timeoutPromise,
-        ]);
+        const text = await readBoundedBody(response, options.maxBytes);
         let parsed;
         try {
             parsed = JSON.parse(text);
@@ -751,45 +732,24 @@ async function postPlanOnce(url, binding, payload, options) {
         if (error instanceof GatewayError) {
             throw error;
         }
-        if (timedOut) {
-            throw upstreamTimeout();
-        }
         throw upstreamUnavailable();
-    } finally {
-        clearTimeout(timer);
     }
 }
 
-// 网络错误/超时/上游 5xx 恰好重试一次；4xx 与其他形态不重试，全部按现有固定错误风格映射。
-async function postPlanWithRetry(url, binding, payload, options) {
-    let attempt = 0;
-    while (attempt < 2) {
-        attempt += 1;
-        let error = null;
-        let outcome = null;
-        try {
-            outcome = await postPlanOnce(url, binding, payload, options);
-        } catch (caught) {
-            error = caught;
+// 单次调用的结果映射：401 → binding_invalidated，其他非 200 → upstream_unavailable，
+// 200 → payload。不重试；401 刷新 key 后的重发也走这里，不再刷新、不再重发。
+async function postPlan(url, binding, payload, options) {
+    const outcome = await postPlanOnce(url, binding, payload, options);
+    if (typeof outcome.status === 'number') {
+        if (outcome.status === 401) {
+            // chat 面的 403 还有 quota_insufficient / 注销反悔期等正常计费态，
+            // 一概标失效会造成“额度耗尽 → 要求重新配对”的死循环；/plan 只有
+            // 401（invalid_key / key 重置）进失效联动。
+            throw bindingInvalidated();
         }
-        const retryable = error
-            ? error instanceof GatewayError
-                && (error.code === 'upstream_unavailable' || error.code === 'upstream_timeout')
-            : typeof outcome.status === 'number' && outcome.status >= 500 && outcome.status <= 599;
-        if (retryable && attempt === 1) continue;
-        if (error) throw error;
-        if (typeof outcome.status === 'number') {
-            if (outcome.status === 401) {
-                // chat 面的 403 还有 quota_insufficient / 注销反悔期等正常计费态，
-                // 一概标失效会造成“额度耗尽 → 要求重新配对”的死循环；/plan 只有
-                // 401（invalid_key / key 重置）进失效联动。
-                throw bindingInvalidated();
-            }
-            throw upstreamUnavailable();
-        }
-        return outcome.payload;
+        throw upstreamUnavailable();
     }
-    throw upstreamUnavailable();
+    return outcome.payload;
 }
 
 // 只取 choices[0].message.content；其余字段一概不出口。
@@ -807,7 +767,6 @@ function extractPlanText(payload) {
 function createCore(deps) {
     const readBinding = deps && deps.readBinding;
     const fetchImpl = (deps && deps.fetchImpl) || globalThis.fetch;
-    const planTimeoutMs = (deps && deps.planTimeoutMs) || DEFAULT_PLAN_TIMEOUT_MS;
     const connectTimeoutMs = (deps && deps.connectTimeoutMs) || DEFAULT_CONNECT_TIMEOUT_MS;
     const maxBytes = (deps && deps.maxBytes) || DEFAULT_MAX_BYTES;
     const planRateLimitPerMinute = deps && deps.planRateLimitPerMinute !== undefined
@@ -840,13 +799,51 @@ function createCore(deps) {
     const now = (deps && deps.now) || Date.now;
     // 写路径只认注入（index.js 注入 secrets-binding 适配器）；缺省/非法一律按
     // null 处理——approved 因无处落盘而 fail-closed，绝不假装已授权。
-    const writeBinding = deps && typeof deps.writeBinding === 'function' ? deps.writeBinding : null;
+    //
+    // 四个会写 apercus_gateway 信封的适配器入口都包一层：写入成功即作废旧绑定
+    // 「已确认清干净」的结论（见 lastCleanClearing）。否则一次干净 logout 之后
+    // 重新登录、信封再被外部删除时，旧结论会被误复用到新绑定上，UI 因此不强清
+    // 残留的插件 Custom key。入口是 writeBinding（领取写库）、refreshKey
+    // （续期/刷新）、backfillAuthGeneration（补代际）与 writeCustomSourceKey
+    // （apply-model 写 custom_keys 归属及其回滚）。
+    const writeBindingRaw = deps && typeof deps.writeBinding === 'function'
+        ? deps.writeBinding
+        : null;
+    const writeBinding = writeBindingRaw ? async (directories, record) => {
+        const result = await writeBindingRaw(directories, record);
+        if (result === true || (isPlainObject(result) && result.ok === true)) {
+            forgetLastCleanClearing(directories);
+        }
+        return result;
+    } : null;
     const clearBinding = deps && typeof deps.clearBinding === 'function' ? deps.clearBinding : null;
-    const refreshKey = deps && typeof deps.refreshKey === 'function' ? deps.refreshKey : null;
+    const refreshKeyRaw = deps && typeof deps.refreshKey === 'function' ? deps.refreshKey : null;
+    const refreshKey = refreshKeyRaw ? async (directories, key, username, options) => {
+        const result = await refreshKeyRaw(directories, key, username, options);
+        // 判据与 normalizeRefreshResult 一致（true / {ok:true} 也算已写）。
+        const normalized = normalizeRefreshResult(result);
+        if (normalized.envelope && !normalized.conflict) {
+            forgetLastCleanClearing(directories);
+        }
+        return result;
+    } : null;
     // B3 Custom 源 key 写入只经 /apply-model（用户确认后）；缺省时该路由
     // fail-closed 返回 502 custom_source_write_failed。
-    const writeCustomSourceKey = deps && typeof deps.writeCustomSourceKey === 'function'
+    const writeCustomSourceKeyRaw = deps && typeof deps.writeCustomSourceKey === 'function'
         ? deps.writeCustomSourceKey
+        : null;
+    const writeCustomSourceKey = writeCustomSourceKeyRaw
+        ? async (directories, key, options) => {
+            const result = await writeCustomSourceKeyRaw(directories, key, options);
+            // 适配器返回 {ok, conflict, customWritten, envelopeWritten}（旧适配器可能
+            // 仍返回 boolean）：只要适配器报告写过信封（含幂等路径与回滚失败后的
+            // partial）就作废旧结论；判据与 normalizeCustomWriteResult 一致。
+            const normalized = normalizeCustomWriteResult(result);
+            if (normalized.envelopeWritten === true) {
+                forgetLastCleanClearing(directories);
+            }
+            return result;
+        }
         : null;
     // 安全前置读（可选）：用户当前 settings.json 的 custom_url。缺省时不做
     // 来源校验（测试/旧装配）；生产装配由 secrets-binding 适配器提供。
@@ -870,8 +867,19 @@ function createCore(deps) {
         : null;
     // 惰性回填：给没有 auth_generation 的老信封补一个。缺省（旧适配器/测试）
     // 时摘要面按「代际为空不取数」处理，不阻塞其他面。
-    const backfillAuthGeneration = deps && typeof deps.backfillAuthGeneration === 'function'
+    const backfillAuthGenerationRaw = deps && typeof deps.backfillAuthGeneration === 'function'
         ? deps.backfillAuthGeneration
+        : null;
+    const backfillAuthGeneration = backfillAuthGenerationRaw
+        ? async (directories, credential) => {
+            const generation = await backfillAuthGenerationRaw(directories, credential);
+            // 非空既可能是刚写盘，也可能是「已有代际、本次未写」。无法区分，
+            // 一律作废旧结论：方向保守且无害（最多多一次 ownership 判定）。
+            if (typeof generation === 'string' && generation !== '') {
+                forgetLastCleanClearing(directories);
+            }
+            return generation;
+        }
         : null;
     // W10：无信封时探测 Custom 命名空间是否仍有条目；缺省时 release 不能
     // 断言“已无归属”，按 read_failed 保守处理。
@@ -884,9 +892,6 @@ function createCore(deps) {
     }
     if (typeof fetchImpl !== 'function') {
         throw new TypeError('createCore requires a fetch implementation');
-    }
-    if (!Number.isInteger(planTimeoutMs) || planTimeoutMs <= 0) {
-        throw new TypeError('planTimeoutMs must be a positive integer');
     }
     if (!Number.isInteger(connectTimeoutMs) || connectTimeoutMs <= 0) {
         throw new TypeError('connectTimeoutMs must be a positive integer');
@@ -970,6 +975,18 @@ function createCore(deps) {
     // custom_cleared=false（UI 随即强清用户自配的第三方 URL/模型）。logout 先等
     // 这条 promise 落定，再决定清理与归属。
     const invalidationClearing = new Map();
+    // 最近一次已确认清干净的清理结论（每 root 一条）。信封清空后 clearBinding
+    // 失去 Custom 归属依据，会把剩下的用户自有条目判成 uncertain，logout 随之
+    // 报 custom_cleared=false，UI 就强清用户自己的 Custom URL/模型。锁内若读到
+    // 信封已空、且同 root 刚刚确认清干净，直接复用该结论：没有待清的东西。
+    const lastCleanClearing = new Map();
+
+    // 信封被（重新）写入时调用：旧结论只对旧绑定成立，必须丢掉。
+    function forgetLastCleanClearing(directories) {
+        if (directories && typeof directories.root === 'string') {
+            lastCleanClearing.delete(directories.root);
+        }
+    }
 
     function beginLogout(root) {
         logoutInFlight.set(root, (logoutInFlight.get(root) || 0) + 1);
@@ -1312,6 +1329,13 @@ function createCore(deps) {
                     invalidationClearing.delete(root);
                 }
             }
+            // 记住已确认清干净的结论：随后开始的 logout 面对空信封时可复用，
+            // 不必对着用户自有条目重判归属。失败则作废旧结论（保守）。
+            if (outcome && outcome.envelope && outcome.custom && !outcome.customUncertain) {
+                lastCleanClearing.set(root, outcome);
+            } else {
+                lastCleanClearing.delete(root);
+            }
         }
         // 登录失效清理同样要撤销该会话里未落盘的 approved 凭据（它可能刚签发）。
         const invalidatedSession = connectSessions.get(root) || null;
@@ -1582,6 +1606,13 @@ function createCore(deps) {
     // 转发，由 UI 降级为“未知”。两者都不显示为零。
     const balanceHandler = makeQueryHandler(
         (credential) => gatewayClient.fetchBalance(credential),
+        (result) => result,
+    );
+
+    // GET /model-health：模型表现六键投影（gateway-client 已严格校验并丢弃
+    // 网关多余字段）；响应由 makeQueryHandler 自动附可选 auth_generation。
+    const modelHealthHandler = makeQueryHandler(
+        (credential) => gatewayClient.fetchModelHealth(credential),
         (result) => result,
     );
 
@@ -2696,11 +2727,39 @@ function createCore(deps) {
                         cleared = normalizeClearResult(
                             await withRootLock(root, async () => {
                                 recordAtClear = await readBindingRecordFor(directories);
-                                return clearBinding(directories);
+                                // 信封已空时判不出 Custom 归属。若同 root 刚刚确认
+                                // 清干净（并发 logout 或先前的失效清理），且此刻仍
+                                // 确实为空，直接复用结论：不能再对空信封重清一次，
+                                // 把一次成功误报成 custom_cleared=false（UI 会强清
+                                // 用户自己的 Custom URL/模型）。
+                                const lastClean = recordAtClear === null
+                                    ? lastCleanClearing.get(root)
+                                    : null;
+                                if (lastClean) {
+                                    // 必须真正读到空（四态），读盘失败不能当成没有绑定。
+                                    let state = null;
+                                    if (readBindingState) {
+                                        try {
+                                            state = await readBindingState(directories);
+                                        } catch {
+                                            state = null;
+                                        }
+                                    }
+                                    if (state && state.status === 'empty') return lastClean;
+                                }
+                                const outcome = normalizeClearResult(await clearBinding(directories));
+                                if (outcome.envelope && outcome.custom && !outcome.customUncertain) {
+                                    lastCleanClearing.set(root, outcome);
+                                } else {
+                                    lastCleanClearing.delete(root);
+                                }
+                                return outcome;
                             }),
                         );
                     }
                 } catch {
+                    // 清理异常＝本次结果未知：旧结论也不能再代表当前绑定，作废。
+                    lastCleanClearing.delete(root);
                     cleared = { envelope: false, custom: false };
                 }
             }
@@ -2727,6 +2786,10 @@ function createCore(deps) {
                     // 没有待清的东西，不能把已确认的结论降级成 custom_cleared=false
                     // （那会让 UI 恢复「每次重绘强清用户配置」的自锁）。原样
                     // 保留已有标记。
+                    //
+                    // 注入 readBindingState 且锁内确有 lastCleanClearing 时，上面的
+                    // 复用分支已提前返回，本分支到不了；它只在未注入 readBindingState
+                    // （旧适配器/测试）或带外删除信封、无可复用结论时兜底。
                     markConnectInvalid(
                         root,
                         Number.POSITIVE_INFINITY,
@@ -2745,6 +2808,10 @@ function createCore(deps) {
                     // 没有过插件绑定，此时写永久标记只会让 /status 永远停在
                     // invalid，UI 按 custom_cleared=false 反复清空用户自己的
                     // Custom 配置——一次退出变成永久自锁。
+                    //
+                    // 注入 readBindingState 且锁内确有 lastCleanClearing 时，上面的
+                    // 复用分支会提前返回，本分支只在未注入 readBindingState（旧适配器
+                    // /测试）、带外删除信封且无可复用结论，或清盘时仍有信封时到达。
                     markConnectInvalid(
                         root,
                         Number.POSITIVE_INFINITY,
@@ -2903,9 +2970,9 @@ function createCore(deps) {
     // 绑定 key 一律不落日志。未连接时 readBinding 恒空 → 恒 409 not_connected（预期 fail-closed）。
     //
     // key 重置自动刷新：数据面 401（invalid_key / key 重置）且记录带 login_credential
-    // 时，经查询面 GET /api/plugin/me/key 取当前 key，信封刷新成功后再重试
-    // 一次上游。查询面 401（P3 起）属登录失效，与数据面 key 401 区分：前者刷新
-    // 也不会成功，最终按固定 502 返回，不把两类混成一个用户提示。
+    // 时，经查询面 GET /api/plugin/me/key 取当前 key，信封刷新成功后再发一次上游；
+    // 这一次不再刷新、不再重发。查询面 401（P3 起）属登录失效，与数据面 key 401
+    // 区分：前者刷新也不会成功，最终按固定 502 返回，不把两类混成一个用户提示。
     async function planHandler(req, res) {
         try {
             assertAllowedHost(req, allowedHosts);
@@ -2916,7 +2983,7 @@ function createCore(deps) {
             // 身份先于请求体：未连接时 /plan 恒 409，不解析/不回显请求体。
             const binding = await resolveBindingRecordFor(directories);
             const planEpoch = epochFor(directories.root);
-            // S7：/plan 请求体专用上限 64KiB（容纳 16000 字符 CJK 摘要）。
+            // /plan 请求体专用上限 64KiB（提示词 ≤32768 字符且转义后 ≤60KiB）。
             const rawBody = await readPlanBody(req, PLAN_MAX_BYTES);
             const { model, prompt } = validatePlanBody(rawBody);
             const payload = {
@@ -2927,12 +2994,11 @@ function createCore(deps) {
             };
             const planOptions = {
                 fetchImpl,
-                timeoutMs: planTimeoutMs,
                 maxBytes,
             };
             let upstream;
             try {
-                upstream = await postPlanWithRetry(
+                upstream = await postPlan(
                     `${DATA_ORIGIN}${PLAN_CHAT_COMPLETIONS_PATH}`,
                     binding.key,
                     payload,
@@ -3009,9 +3075,9 @@ function createCore(deps) {
                 }
                 if (refreshOutcome.conflict) throw bindingConflict();
                 if (!refreshOutcome.envelope) throw error;
-                // Custom 同步失败只是 best-effort：信封已刷新，重试仍用新 key。
-                // 新 key 双写成功：只重试一次；仍失败 → 固定 502（不循环刷新）。
-                upstream = await postPlanWithRetry(
+                // Custom 同步失败只是 best-effort：信封已刷新，重发仍用新 key。
+                // 新 key 双写成功：只重发一次；仍失败 → 固定 502（不循环刷新）。
+                upstream = await postPlan(
                     `${DATA_ORIGIN}${PLAN_CHAT_COMPLETIONS_PATH}`,
                     refreshed.key,
                     payload,
@@ -3076,6 +3142,7 @@ function createCore(deps) {
         models: modelsHandler,
         balance: balanceHandler,
         accountSummary: accountSummaryHandler,
+        modelHealth: modelHealthHandler,
         login: loginHandler,
         plan: planHandler,
         applyModel: applyModelHandler,
@@ -3094,6 +3161,7 @@ function createCore(deps) {
         router.get('/models', handlers.models);
         router.get('/balance', handlers.balance);
         router.get('/account-summary', handlers.accountSummary);
+        router.get('/model-health', handlers.modelHealth);
         router.post('/login', handlers.login);
         router.post('/plan', handlers.plan);
         router.post('/apply-model', handlers.applyModel);

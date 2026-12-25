@@ -15,14 +15,34 @@ const path = require('node:path');
 const { pathToFileURL } = require('node:url');
 
 const ROUTE = '/api/plugins/apercus-gateway';
-const SECTIONS_TEXT = '{"sections":["开场","收束"]}';
-const LAYERS_TEXT = '{"layers":{"0":"structural","1":"content","2":"structural"}}';
+const PLAN_TEXT = '{"sections":["开场","收束"],"layers":{"0":"structural","1":"content","2":"structural"}}';
+// 尾部两个条目都标内容层：往它们中间插一个启用中的新条目，新条目按位置拿到
+// content，结构层指纹（只哈希启用中的结构层条目）不变。
+const PLAN_TEXT_CONTENT_TAIL = '{"sections":["开场","收束"],"layers":{"0":"structural","1":"content","2":"content"}}';
+
+// 在 chatHistory 前面插一个启用中的新条目。
+function insertEnabledNoteEntry() {
+    ctx.chatCompletionSettings.prompts.push({
+        identifier: 'note', name: 'Note', role: 'system', content: 'note-content',
+    });
+    const order = ctx.chatCompletionSettings.prompt_order[0].order;
+    order.splice(2, 0, { identifier: 'note', enabled: true });
+}
+
+// 「插入之后结构层指纹不变」要满足：插入点后面的条目要么已关闭、要么被标成
+// 内容层——否则它们被顶到没有标注的位置上，按默认的 structural 入指纹，指纹
+// 就变了，旧逻辑也拦得住。这里关掉末尾的 chatHistory，配合上面两条都标内容层
+// 的 PLAN_TEXT_CONTENT_TAIL，新条目插进来指纹恰好不变。
+function makeInsertionInvisibleToFingerprint() {
+    ctx.chatCompletionSettings.prompt_order[0].order[2].enabled = false;
+}
 
 let mod = null;
 let ctx = null;
 let toastr = null;
 let planCalls = [];
 let planQueue = [];
+let planSignals = [];
 let applyCalls = [];
 let releaseCalls = [];
 let queryFixtures = null;
@@ -34,6 +54,7 @@ let saveFail = false;
 let statusCalls = 0;
 let keysCalls = 0;
 let modelsCalls = 0;
+let modelHealthCalls = 0;
 let balanceCalls = 0;
 let summaryCalls = 0;
 let connectStatusCalls = 0;
@@ -97,12 +118,30 @@ function makeElement(tag) {
             return node;
         },
         get firstChild() { return this.children[0] || null; },
+        contains(node) {
+            let current = node;
+            while (current) {
+                if (current === this) return true;
+                current = current.parentElement;
+            }
+            return false;
+        },
         addEventListener(type, handler) {
             if (!this.listeners[type]) this.listeners[type] = [];
             this.listeners[type].push(handler);
         },
         removeEventListener() {},
-        click() { for (const handler of this.listeners.click || []) handler({ target: this }); },
+        click() {
+            const event = {
+                target: this,
+                defaultPrevented: false,
+                propagationStopped: false,
+                preventDefault() { this.defaultPrevented = true; },
+                stopPropagation() { this.propagationStopped = true; },
+            };
+            for (const handler of this.listeners.click || []) handler(event);
+            return event;
+        },
         querySelector() { return null; },
         scrollIntoView() {},
         focus() {},
@@ -125,6 +164,7 @@ function installDom() {
         readyState: 'loading',
         body,
         nativeInputs,
+        listeners: Object.create(null),
         createElement(tag) { return makeElement(tag); },
         getElementById(id) {
             if (id === 'extensions_settings' || id === 'extensions_settings2') return settingsRoot;
@@ -132,7 +172,16 @@ function installDom() {
             return null;
         },
         querySelector() { return null; },
-        addEventListener() {},
+        addEventListener(type, handler, capture) {
+            if (!this.listeners[type]) this.listeners[type] = [];
+            this.listeners[type].push({ handler, capture: !!capture });
+        },
+        removeEventListener(type, handler, capture) {
+            const list = this.listeners[type];
+            if (!Array.isArray(list)) return;
+            const index = list.findIndex((entry) => entry.handler === handler && entry.capture === !!capture);
+            if (index >= 0) list.splice(index, 1);
+        },
     };
     globalThis.document = documentStub;
     return documentStub;
@@ -148,6 +197,7 @@ function installWindow() {
         messages: [],
     };
     globalThis.window = {
+        innerHeight: 720,
         setTimeout: globalThis.setTimeout,
         clearTimeout: globalThis.clearTimeout,
         setInterval: (handler, ms) => {
@@ -156,8 +206,19 @@ function installWindow() {
             return id;
         },
         clearInterval: globalThis.clearInterval,
-        addEventListener(type, handler) {
-            if (type === 'focus' && typeof handler === 'function') windowListeners.focus.push(handler);
+        addEventListener(type, handler, capture) {
+            if (type === 'focus' && typeof handler === 'function') {
+                windowListeners.focus.push(handler);
+                return;
+            }
+            if (!windowListeners[type]) windowListeners[type] = [];
+            windowListeners[type].push({ handler, capture: !!capture });
+        },
+        removeEventListener(type, handler, capture) {
+            const list = windowListeners[type];
+            if (!Array.isArray(list)) return;
+            const index = list.findIndex((entry) => entry.handler === handler && entry.capture === !!capture);
+            if (index >= 0) list.splice(index, 1);
         },
         open(url) {
             openCalls.push(url);
@@ -233,6 +294,26 @@ function defaultQueryFixtures() {
             items: [
                 { name: 'model-a', protocol_faces: ['chat'] },
                 { name: 'model-b', protocol_faces: ['responses'] },
+            ],
+        },
+        modelHealth: {
+            items: [
+                {
+                    name: 'model-a',
+                    success_rate: '0.98',
+                    sample_count: 42,
+                    ttft_ms_p50: 850,
+                    tps_p50: 42.5,
+                    last_observed_at: '2026-12-15T08:09:10Z',
+                },
+                {
+                    name: 'model-b',
+                    success_rate: null,
+                    sample_count: 0,
+                    ttft_ms_p50: null,
+                    tps_p50: null,
+                    last_observed_at: null,
+                },
             ],
         },
         balance: {
@@ -323,6 +404,9 @@ async function fetchImpl(url, options) {
     if (target === `${ROUTE}/models`) {
         modelsCalls += 1;
         fetchEvents.push('/models');
+        if (queryFixtures.modelsFail) {
+            return jsonError(queryFixtures.modelsFail, 'upstream_unavailable', 'models failed');
+        }
         if (queryFixtures.modelsDeferred) {
             const deferred = queryFixtures.modelsDeferred.shift();
             if (deferred) {
@@ -331,6 +415,23 @@ async function fetchImpl(url, options) {
             }
         }
         return jsonResponse(200, queryFixtures.models);
+    }
+    if (target === `${ROUTE}/model-health`) {
+        modelHealthCalls += 1;
+        fetchEvents.push('/model-health');
+        if (queryFixtures.modelHealthDeferred) {
+            const deferred = queryFixtures.modelHealthDeferred.shift();
+            if (deferred) {
+                await deferred.promise;
+                return jsonResponse(deferred.status || 200, deferred.value || queryFixtures.modelHealth);
+            }
+        }
+        if (queryFixtures.modelHealthError) {
+            return jsonError(queryFixtures.modelHealthError.status || 502,
+                queryFixtures.modelHealthError.code || 'upstream_unavailable',
+                queryFixtures.modelHealthError.message || '模型表现失败');
+        }
+        return jsonResponse(200, queryFixtures.modelHealth);
     }
     if (target === `${ROUTE}/balance`) {
         balanceCalls += 1;
@@ -382,6 +483,9 @@ async function fetchImpl(url, options) {
     }
     if (target === `${ROUTE}/plan`) {
         planCalls.push(JSON.parse(options.body));
+        planSignals.push(options && options.signal ? options.signal : null);
+        // 不设超时的用例在此挂起响应，模拟“请求一直在等”。
+        if (queryFixtures.planDeferred) await queryFixtures.planDeferred;
         const next = planQueue.shift();
         if (!next) {
             return jsonResponse(500, { error: { code: 'no_plan_script', message: '测试未预置 plan 响应' } });
@@ -483,9 +587,10 @@ async function loadUiModule() {
         .replace(logicLine, `import * as L from ${JSON.stringify(logicUrl)};`)
         .replace(panelLogicLine, `import * as MP from ${JSON.stringify(panelLogicUrl)};`)
         + '\nexport { init, injectAntitrunc, onChatCompletionSettingsReady, evaluateAntitrunc, '
-        + 'generateSections, applySuggestedMaxTokens, onAntitruncToggleChange, onPresetChanged, '
+        + 'generateSections, cancelGeneration, applySuggestedMaxTokens, onAntitruncToggleChange, onPresetChanged, '
         + 'readSelectedPreset, resetAntitruncView, antitrunc, state, els, '
-        + 'refreshKeys, refreshModels, refreshBalance, renderKeys, renderModels, renderBalance, '
+        + 'refreshKeys, refreshModels, refreshModelHealth, refreshBalance, renderKeys, renderModels, '
+        + 'renderModelHealthBlock, renderBalance, '
         + 'refreshAccountSummary, renderAccountSummary, describeSummaryError, '
         + 'statusRefreshIntervalMs, ensureStatusRefresh, '
         + 'renderContextMeter, estimateContextMeter, onGenerateAfterData, openModelDialog, '
@@ -493,7 +598,7 @@ async function loadUiModule() {
         + 'modelDialogConfirm, modelDialogCancel, renderStatus, doLogout, doConnect, '
         + 'readContextLimit, switchToCustomSource, refreshStatus, persistSettings, '
         + 'cleanupCustomKey, stopStatusRefresh, stopConnectPolling, startConnectPolling, openPanel, '
-        + 'pollConnectOnce, cleanupTimers };\n'
+        + 'openPopover, closePopover, positionPopover, refreshPopover, pollConnectOnce, cleanupTimers };\n'
         // data: URL 模块缓存按 URL 缓存；追加实例注释让每次加载都是新模块。
         + `\n// test-instance-${moduleInstance}\n`;
     const url = `data:text/javascript;base64,${Buffer.from(transformed, 'utf8').toString('base64')}`;
@@ -513,8 +618,18 @@ async function settle() {
 // ---------- 测试辅助 ----------
 
 function resetAll() {
+    mod.closePopover(false);
     mod.stopStatusRefresh();
     mod.stopConnectPolling();
+    // 浮层监听器与在途标记不跨用例遗留（用例中途失败时也不污染后续用例）。
+    if (windowListeners) {
+        delete windowListeners.keydown;
+        delete windowListeners.resize;
+    }
+    if (globalThis.document && globalThis.document.listeners) {
+        delete globalThis.document.listeners.keydown;
+        delete globalThis.document.listeners.pointerdown;
+    }
     ctx.chatCompletionSettings = makeSettings();
     ctx.extensionSettings = {};
     ctx.chat = [];
@@ -523,6 +638,7 @@ function resetAll() {
     savedPreset = makeSettings();
     planCalls = [];
     planQueue = [];
+    planSignals = [];
     applyCalls = [];
     releaseCalls = [];
     queryFixtures = defaultQueryFixtures();
@@ -532,6 +648,7 @@ function resetAll() {
     statusCalls = 0;
     keysCalls = 0;
     modelsCalls = 0;
+    modelHealthCalls = 0;
     balanceCalls = 0;
     summaryCalls = 0;
     connectStatusCalls = 0;
@@ -550,15 +667,30 @@ function resetAll() {
     delete queryFixtures.balanceDeferred;
     delete queryFixtures.statusDeferred;
     delete queryFixtures.connectStatusStatus;
+    delete queryFixtures.planDeferred;
+    // 每个用例都从与默认 fetch fixture 一致的授权态起步；直接调用查询函数
+    // 的用例不应继承上一条用例留下的 invalid / not_connected 状态。
+    mod.state.status = { ok: true, value: statusPayload() };
+    mod.state.statusError = null;
     mod.state.keys = null;
     mod.state.keysError = null;
     mod.state.models = null;
     mod.state.modelsError = null;
+    mod.state.modelHealth = null;
+    mod.state.modelHealthError = null;
+    mod.state.modelHealthPending = false;
+    mod.els.modelHealthDetails.open = false;
     mod.state.balance = null;
     mod.state.balanceError = null;
     mod.state.summary = null;
     mod.state.summaryError = null;
     mod.state.summaryGeneration = '';
+    mod.state.keysPending = false;
+    mod.state.modelsPending = false;
+    mod.state.popoverRefreshPending = false;
+    mod.els.popover.refresh.disabled = false;
+    mod.state.balancePending = false;
+    mod.state.summaryPending = false;
     mod.state.quotaBindingConflict = false;
     mod.state.quotaConflictHoldStatus = false;
     // 单调自增（不清零）：上一测试遗留的在途余额响应会因序号不符被丢弃。
@@ -578,6 +710,8 @@ function resetAll() {
     mod.antitrunc.guardReason = null;
     mod.antitrunc.guardToastShown = false;
     mod.antitrunc.generationFailed = false;
+    mod.antitrunc.generationController = null;
+    mod.antitrunc.generationStartedAt = 0;
     mod.antitrunc.floorToastValue = null;
     mod.antitrunc.customKeyPresent = null;
     mod.antitrunc.cleanupInFlight = false;
@@ -596,9 +730,8 @@ async function enableAntitrunc() {
     await settle();
 }
 
-async function generate() {
-    planQueue.push({ text: SECTIONS_TEXT });
-    planQueue.push({ text: LAYERS_TEXT });
+async function generate(text) {
+    planQueue.push({ text: text || PLAN_TEXT });
     await mod.generateSections();
     await settle();
 }
@@ -630,6 +763,52 @@ function cachedEntries() {
 function lastToast(kind) {
     const filtered = toastr.messages.filter((item) => item.kind === kind);
     return filtered.length > 0 ? filtered[filtered.length - 1] : null;
+}
+
+// 最多等到 deadline 毫秒（默认 5 秒），期间每轮让出事件循环；返回最后是否为真。
+// 按墙钟而不是固定轮数等：机器再慢也不会因为轮数用完而误判。
+async function waitFor(predicate, timeoutMs) {
+    const deadline = Date.now() + (timeoutMs || 5000);
+    do {
+        if (predicate()) return true;
+        await tick();
+    } while (Date.now() < deadline);
+    return predicate();
+}
+
+// 让 crypto.subtle.digest 从此刻起的第 holdAt 次调用停住，直到 gate.release()：
+// 用来把生成流程卡在「算结构指纹」的 await 上。gate.held 表示已经卡住。run 返回
+// 或抛错后都放开并还原全局 crypto。
+async function withHeldDigest(holdAt, run) {
+    const realCrypto = globalThis.crypto;
+    const descriptor = Object.getOwnPropertyDescriptor(globalThis, 'crypto');
+    const gate = { calls: 0, held: false, release: null };
+    let announceHeld = null;
+    const held = new Promise((resolve) => { announceHeld = resolve; });
+    const standIn = {
+        getRandomValues: (array) => realCrypto.getRandomValues(array),
+        randomUUID: () => realCrypto.randomUUID(),
+        subtle: {
+            digest: async (algorithm, data) => {
+                gate.calls += 1;
+                if (gate.calls === holdAt) {
+                    gate.held = true;
+                    announceHeld();
+                    await new Promise((resolve) => { gate.release = resolve; });
+                }
+                return realCrypto.subtle.digest(algorithm, data);
+            },
+        },
+    };
+    Object.defineProperty(globalThis, 'crypto', {
+        value: standIn, writable: true, enumerable: true, configurable: true,
+    });
+    try {
+        return await run(gate, held);
+    } finally {
+        if (gate.release) gate.release();
+        Object.defineProperty(globalThis, 'crypto', descriptor);
+    }
 }
 
 before(async () => {
@@ -669,6 +848,32 @@ test('panel is mounted as an ST inline-drawer with a collapsible header', () => 
     assert.equal(mod.els.drawer.children[0], mod.els.headerToggle);
 });
 
+test('the boundary-note dialog describes the single as-is /plan call and request-copy injection', () => {
+    const dialog = globalThis.document.body.children.find((node) => node.tagName === 'DIALOG'
+        && textOf(node).includes('边界说明'));
+    assert.ok(dialog);
+    const text = textOf(dialog);
+    // 旧说法（两次调用、脱敏摘要、脱敏非穷尽）必须消失；「脱敏」只以明确的
+    // 否定出现（另有一处是 Key 列表的「脱敏标识」，与预设披露无关）。
+    assert.equal(text.includes('两次'), false);
+    assert.equal(text.includes('脱敏后的'), false);
+    assert.equal(text.includes('脱敏非穷尽'), false);
+    assert.ok(text.includes('不做脱敏'));
+    assert.ok(text.includes('原样'));
+    assert.ok(text.includes('一次 /plan 调用'));
+    assert.ok(text.includes('不写回酒馆设置'));
+    assert.ok(text.includes('api.apercus.ai'));
+    assert.ok(text.includes('custom_exclude_body'));
+    // 预设披露那一句只说「原样、不脱敏、不剔除字段」：不点名接口地址、请求头这类字段，
+    // 也不说「连接类设置」发或不发（发什么由用户的预设决定，插件不挑）。
+    const disclosure = text.slice(text.indexOf('生成节名单会把'), text.indexOf('超出上限的部分会被截断'));
+    assert.ok(disclosure.includes('不做脱敏'));
+    assert.equal(disclosure.includes('连接类设置'), false);
+    assert.equal(disclosure.includes('proxy_password'), false);
+    assert.equal(disclosure.includes('custom_url'), false);
+    assert.equal(disclosure.includes('custom_include_headers'), false);
+});
+
 // ---------- A：活动设置优先 ----------
 
 test('readSelectedPreset prefers live chatCompletionSettings over the saved preset copy', () => {
@@ -685,24 +890,22 @@ test('readSelectedPreset prefers live chatCompletionSettings over the saved pres
     assert.equal(fallback.presetJson, savedPreset);
 });
 
-// ---------- 两次调用顺序 + 缓存 ----------
+// ---------- 一次出题 + 缓存 ----------
 
-test('generation runs call one (sections) then call two (layers) and stores the preset cache', async () => {
+test('one /plan call returns sections and layers together and stores the preset cache', async () => {
     resetAll();
     await enableAntitrunc();
     await generate();
 
-    assert.equal(planCalls.length, 2);
+    assert.equal(planCalls.length, 1);
     assert.ok(planCalls[0].prompt.startsWith('你是分节配置器。'));
     assert.ok(planCalls[0].prompt.includes('main-content'));
-    assert.ok(planCalls[0].prompt.includes('"sections"'));
-    assert.ok(planCalls[1].prompt.startsWith('你是分类器。'));
-    assert.ok(planCalls[1].prompt.includes('[0] Main：main-content'));
-    assert.ok(planCalls[1].prompt.includes('[2] Chat History：'));
+    assert.ok(planCalls[0].prompt.includes('[0]（启用）Main：main-content'));
+    assert.ok(planCalls[0].prompt.includes('"layers"'));
     assert.equal(planCalls[0].model, 'model-a');
-    assert.equal(planCalls[1].model, 'model-a');
 
     assert.deepEqual(mod.antitrunc.sections, ['开场', '收束']);
+    assert.deepEqual(mod.antitrunc.layers, { '0': 'structural', '1': 'content', '2': 'structural' });
     assert.equal(mod.antitrunc.cacheHit, true);
     assert.equal(mod.antitrunc.fingerprintExpired, false);
 
@@ -712,59 +915,142 @@ test('generation runs call one (sections) then call two (layers) and stores the 
     const entry = cache[keys[0]];
     assert.deepEqual(entry.sections, ['开场', '收束']);
     assert.equal(entry.presetName, 'Preset A');
-    assert.equal(entry.layeredFingerprint, mod.antitrunc.layeredFingerprint);
+    assert.equal(entry.layeredFingerprint, undefined);
+    // 出题时的条目序列随 layers 一起记下。
+    assert.deepEqual(entry.identifiers, ['main', 'style', 'chatHistory']);
     assert.equal(typeof entry.lastUsedAt, 'number');
 });
 
-// ---------- F1：内容层自动重分层、结构层转过期 ----------
+test('a fenced /plan reply is accepted', async () => {
+    resetAll();
+    await enableAntitrunc();
+    await generate(`\`\`\`json\n${PLAN_TEXT}\n\`\`\``);
+    assert.equal(planCalls.length, 1);
+    assert.equal(mod.antitrunc.cacheHit, true);
+});
 
-test('F1: content-layer edits rerun call two without changing sections; structural edits expire', async () => {
+test('a malformed /plan reply fails the panel without a second call or injection', async () => {
+    for (const text of [
+        '{"sections":["only-one"],"layers":{}}',
+        '{"sections":["A","B"]}',
+        '{"sections":["A","B"],"layers":[]}',
+        'not json',
+    ]) {
+        resetAll();
+        await enableAntitrunc();
+        planQueue.push({ text });
+        await mod.generateSections();
+        await settle();
+        assert.equal(planCalls.length, 1, text);
+        assert.equal(mod.antitrunc.generationFailed, true, text);
+        assert.equal(cachedEntries(), null, text);
+        const data = await inject(makeGenerateData());
+        assert.equal(data.custom_include_body, '', text);
+    }
+});
+
+test('illegal, out-of-range, and unlisted layers fall back to structural without error', async () => {
+    resetAll();
+    await enableAntitrunc();
+    await generate('{"sections":["A","B"],"layers":{"0":"bogus","2":"content","99":"content"}}');
+    assert.equal(mod.antitrunc.generationFailed, false);
+    assert.deepEqual(mod.antitrunc.layers, { '0': 'structural', '1': 'structural', '2': 'content' });
+});
+
+test('preset edits never call the model: content edits stay valid, structural edits expire', async () => {
     resetAll();
     await enableAntitrunc();
     await generate();
     const structuralBefore = mod.antitrunc.structuralFingerprint;
     const sectionsBefore = mod.antitrunc.sections.slice();
     planCalls = [];
+    toastr.messages.length = 0;
 
-    // 纯文风（content 层）改动 → 只重跑调用二，名单仍有效。
+    // 纯文风（content 层）改动 → 不调模型、不提醒。
     const style = ctx.chatCompletionSettings.prompts.find((item) => item.identifier === 'style');
     style.content = 'style-content-edited';
-    planQueue.push({ text: LAYERS_TEXT });
-    await mod.evaluateAntitrunc({ allowLayerRerun: true });
+    await mod.evaluateAntitrunc();
     await settle();
 
-    assert.equal(planCalls.length, 1);
-    assert.ok(planCalls[0].prompt.startsWith('你是分类器。'));
-    assert.equal(planCalls[0].prompt.includes('你是分节配置器。'), false);
+    assert.equal(planCalls.length, 0);
     assert.equal(mod.antitrunc.structuralFingerprint, structuralBefore);
     assert.deepEqual(mod.antitrunc.sections, sectionsBefore);
     assert.equal(mod.antitrunc.cacheHit, true);
-    planCalls = [];
+    assert.equal(mod.antitrunc.fingerprintExpired, false);
+    assert.equal(toastr.messages.filter((item) => item.kind === 'warning').length, 0);
 
-    // 结构层条目改动 → 指纹变化、面板转“过期”、注入暂停。
+    // 结构层条目改动 → 同样不调模型，但面板转“过期”、注入暂停。
     const main = ctx.chatCompletionSettings.prompts.find((item) => item.identifier === 'main');
     main.content = 'main-content-edited';
-    planQueue.push({ text: LAYERS_TEXT });
-    await mod.evaluateAntitrunc({ allowLayerRerun: true });
+    await mod.evaluateAntitrunc();
     await settle();
 
-    assert.equal(planCalls.length, 1);
-    assert.notEqual(mod.antitrunc.structuralFingerprint, structuralBefore);
+    assert.equal(planCalls.length, 0);
     assert.equal(mod.antitrunc.cacheHit, false);
     assert.equal(mod.antitrunc.fingerprintExpired, true);
+    assert.ok(mod.els.antitruncState.textContent.includes('过期'));
 });
 
-test('cache-hit race: a preset edit during evaluation is treated as expired, not valid', async () => {
+test('reverting an entry re-hits the cache; another preset never shares it', async () => {
+    resetAll();
+    await enableAntitrunc();
+    await generate();
+    planCalls = [];
+    const main = ctx.chatCompletionSettings.prompts.find((item) => item.identifier === 'main');
+    const original = main.content;
+
+    main.content = 'main-changed';
+    await mod.evaluateAntitrunc();
+    await settle();
+    assert.equal(mod.antitrunc.fingerprintExpired, true);
+
+    main.content = original;
+    await mod.evaluateAntitrunc();
+    await settle();
+    assert.equal(mod.antitrunc.cacheHit, true);
+    assert.equal(mod.antitrunc.fingerprintExpired, false);
+
+    // 同名内容但换了预设名：不命中同一条缓存。
+    selectedName = 'Preset B';
+    await mod.evaluateAntitrunc();
+    await settle();
+    assert.equal(mod.antitrunc.cacheHit, false);
+    selectedName = 'Preset A';
+
+    assert.equal(planCalls.length, 0);
+});
+
+test('two presets with identical entries keep their own cache entries: switching adds no model call', async () => {
+    resetAll();
+    await enableAntitrunc();
+    await generate();
+    assert.equal(planCalls.length, 1);
+
+    // 预设 B 名字不同、条目完全相同：各生成一次，互不覆盖。
+    selectedName = 'Preset B';
+    await generate();
+    assert.equal(planCalls.length, 2);
+
+    for (const name of ['Preset A', 'Preset B', 'Preset A', 'Preset B']) {
+        selectedName = name;
+        await mod.evaluateAntitrunc();
+        await settle();
+        assert.equal(mod.antitrunc.cacheHit, true, name);
+    }
+    assert.equal(planCalls.length, 2);
+});
+
+test('cache-hit race: a structural edit during evaluation is treated as expired, not valid', async () => {
     resetAll();
     await enableAntitrunc();
     await generate();
     planCalls = [];
 
-    // evaluateAntitrunc 同步读入 entries 后在指纹哈希处让出；此时改活动设置，
+    // evaluateAntitrunc 读入 entries 后在指纹哈希处让出；此时改活动设置，
     // 命中缓存的分支必须用“当前预设”复核，不能把旧指纹当成有效。
-    const pending = mod.evaluateAntitrunc({ allowLayerRerun: false });
-    const style = ctx.chatCompletionSettings.prompts.find((item) => item.identifier === 'style');
-    style.content = 'raced-style-edit';
+    const pending = mod.evaluateAntitrunc();
+    const main = ctx.chatCompletionSettings.prompts.find((item) => item.identifier === 'main');
+    main.content = 'raced-main-edit';
     await pending;
     await settle();
 
@@ -773,7 +1059,70 @@ test('cache-hit race: a preset edit during evaluation is treated as expired, not
     assert.equal(mod.antitrunc.fingerprintExpired, true);
 });
 
-test('cache-hit branch rejects an entry whose structural key does not match current content', async () => {
+// 内部复审（2026-12-24，中）续：缓存命中是按读入时的条目算的，用之前必须按当前
+// 条目复核。这里插入新条目后指纹恰好不变，复核若只比指纹会当成有效。
+test('cache-hit race: an entry inserted during evaluation is treated as expired, not valid', async () => {
+    resetAll();
+    await enableAntitrunc();
+    makeInsertionInvisibleToFingerprint();
+    await generate(PLAN_TEXT_CONTENT_TAIL);
+    planCalls = [];
+
+    const pending = mod.evaluateAntitrunc();
+    insertEnabledNoteEntry();
+    await pending;
+    await settle();
+
+    assert.equal(planCalls.length, 0);
+    assert.equal(mod.antitrunc.cacheHit, false);
+    assert.equal(mod.antitrunc.fingerprintExpired, true);
+});
+
+test('cache-hit race on generate: an entry inserted during the cache lookup reports expiry instead of using the cached list', async () => {
+    resetAll();
+    await enableAntitrunc();
+    makeInsertionInvisibleToFingerprint();
+    await generate(PLAN_TEXT_CONTENT_TAIL);
+    planCalls = [];
+    toastr.messages.length = 0;
+
+    // 查找缓存算到指纹时让出，此时插入新条目。
+    await withHeldDigest(1, async (gate) => {
+        const run = mod.generateSections();
+        assert.ok(await waitFor(() => gate.held));
+        insertEnabledNoteEntry();
+        gate.release();
+        return run;
+    });
+    await settle();
+
+    assert.equal(planCalls.length, 0);
+    assert.equal(mod.antitrunc.cacheHit, false);
+    assert.equal(mod.antitrunc.fingerprintExpired, true);
+    assert.ok(toastr.messages.some((item) => item.message.includes('预设已变动')));
+});
+
+test('cache-hit race on injection: an entry inserted during the cache lookup pauses injection', async () => {
+    resetAll();
+    await enableAntitrunc();
+    makeInsertionInvisibleToFingerprint();
+    await generate(PLAN_TEXT_CONTENT_TAIL);
+
+    const data = await withHeldDigest(1, async (gate) => {
+        const request = inject(makeGenerateData());
+        assert.ok(await waitFor(() => gate.held));
+        insertEnabledNoteEntry();
+        gate.release();
+        return request;
+    });
+
+    assert.equal(data.custom_include_body, '');
+    assert.ok(mod.els.antitruncNote.textContent.includes('预设结构已变动'));
+    assert.equal(mod.antitrunc.cacheHit, false);
+    assert.equal(mod.antitrunc.fingerprintExpired, true);
+});
+
+test('cache lookup rejects an entry whose structural key does not match current content', async () => {
     resetAll();
     await enableAntitrunc();
     await generate();
@@ -783,7 +1132,7 @@ test('cache-hit branch rejects an entry whose structural key does not match curr
     delete cache[key];
     planCalls = [];
 
-    await mod.evaluateAntitrunc({ allowLayerRerun: false });
+    await mod.evaluateAntitrunc();
     await settle();
 
     assert.equal(planCalls.length, 0);
@@ -798,10 +1147,7 @@ test('repeated structural edits keep only the newest 3 cache entries for the pre
     for (let index = 0; index < 4; index += 1) {
         const main = ctx.chatCompletionSettings.prompts.find((item) => item.identifier === 'main');
         main.content = `main-structural-edit-${index}`;
-        planQueue.push({ text: SECTIONS_TEXT });
-        planQueue.push({ text: LAYERS_TEXT });
-        await mod.generateSections();
-        await settle();
+        await generate();
         structuralKeys.push(mod.antitrunc.structuralFingerprint);
     }
     const cache = cachedEntries();
@@ -811,51 +1157,89 @@ test('repeated structural edits keep only the newest 3 cache entries for the pre
     assert.equal(Object.hasOwn(cache, structuralKeys[3]), true);
 });
 
-test('expired cache: stale injected keys are cleaned before the injection is skipped', async () => {
+test('reordering prompt_order alone expires the cache without calling the model (U5)', async () => {
     resetAll();
     await enableAntitrunc();
     await generate();
-    const injected = await inject(makeGenerateData());
-    const body = injected.custom_include_body;
-    assert.equal(typeof body, 'string');
-    assert.ok(body.length > 0);
-
-    // 结构层改动 → 缓存失效；携带上次 body 的生成应清理旧键并保持不注入。
-    const main = ctx.chatCompletionSettings.prompts.find((item) => item.identifier === 'main');
-    main.content = 'main-expired-edit';
-    const data = await inject(makeGenerateData({ custom_include_body: body }));
-    assert.equal(data.custom_include_body, '');
-    assert.equal(mod.antitrunc.lastInjectedBody, null);
-    assert.ok(mod.els.antitruncNote.textContent.includes('未生成或已过期'));
-});
-
-test('reordering prompt_order alone changes both fingerprints and expires the cache (U5)', async () => {
-    resetAll();
-    await enableAntitrunc();
-    await generate();
-    const layeredBefore = mod.antitrunc.layeredFingerprint;
-    const structuralBefore = mod.antitrunc.structuralFingerprint;
-    assert.equal(typeof layeredBefore, 'string');
-    assert.equal(typeof structuralBefore, 'string');
     planCalls = [];
 
     // 只拖动执行顺序，prompts 内容/启用状态完全不变。
     const order = ctx.chatCompletionSettings.prompt_order[0].order;
     ctx.chatCompletionSettings.prompt_order[0].order = [order[1], order[0], order[2]];
-    planQueue.push({ text: LAYERS_TEXT });
-    await mod.evaluateAntitrunc({ allowLayerRerun: true });
+    await mod.evaluateAntitrunc();
     await settle();
 
-    assert.equal(planCalls.length, 1);
-    assert.ok(planCalls[0].prompt.startsWith('你是分类器。'));
-    assert.notEqual(mod.antitrunc.layeredFingerprint, layeredBefore);
-    assert.notEqual(mod.antitrunc.structuralFingerprint, structuralBefore);
+    assert.equal(planCalls.length, 0);
     assert.equal(mod.antitrunc.cacheHit, false);
     assert.equal(mod.antitrunc.fingerprintExpired, true);
     assert.ok(mod.els.antitruncState.textContent.includes('过期'));
 });
 
-// ---------- 守卫 + 清理 + toast ----------
+// 内部复审（2026-12-24，中）：layers 按条目位置存，只比结构层指纹会漏掉「往内容层
+// 尾部插入新条目」——指纹不变，旧名单被当成有效。缓存条目记下出题时的条目序列，
+// 对不上即过期。
+test('an enabled entry inserted into the content tail expires the cache and pauses injection', async () => {
+    resetAll();
+    await enableAntitrunc();
+    makeInsertionInvisibleToFingerprint();
+    await generate(PLAN_TEXT_CONTENT_TAIL);
+    assert.equal(mod.antitrunc.cacheHit, true);
+    assert.equal(mod.antitrunc.fingerprintExpired, false);
+    planCalls = [];
+
+    insertEnabledNoteEntry();
+
+    await mod.evaluateAntitrunc();
+    await settle();
+    assert.equal(planCalls.length, 0);
+    assert.equal(mod.antitrunc.cacheHit, false);
+    assert.equal(mod.antitrunc.fingerprintExpired, true);
+    assert.ok(mod.els.antitruncState.textContent.includes('过期'));
+
+    const data = await inject(makeGenerateData());
+    assert.equal(data.custom_include_body, '');
+    assert.ok(mod.els.antitruncNote.textContent.includes('未生成或已过期'));
+    assert.equal(planCalls.length, 0);
+});
+
+test('an entry inserted while /plan is in flight is not applied to the changed preset', async () => {
+    resetAll();
+    await enableAntitrunc();
+    makeInsertionInvisibleToFingerprint();
+    let resolvePlan;
+    queryFixtures.planDeferred = new Promise((resolve) => { resolvePlan = resolve; });
+    planQueue.push({ text: PLAN_TEXT_CONTENT_TAIL });
+    const pending = mod.generateSections();
+    for (let index = 0; index < 3; index += 1) await tick();
+    assert.equal(planSignals.length, 1);
+
+    insertEnabledNoteEntry();
+    resolvePlan();
+    await pending;
+    await settle();
+
+    // 结果按发起时的条目序列保存，但没有盖到新条目的运行态上（仍是未生成）。
+    assert.equal(planCalls.length, 1);
+    assert.equal(mod.antitrunc.cacheHit, false);
+    assert.deepEqual(mod.antitrunc.sections, null);
+    assert.ok(toastr.messages.some((item) => item.kind === 'info' && item.message.includes('预设已变动')));
+    const saved = Object.values(cachedEntries());
+    assert.equal(saved.length, 1);
+    assert.deepEqual(saved[0].identifiers, ['main', 'style', 'chatHistory']);
+    const data = await inject(makeGenerateData());
+    assert.equal(data.custom_include_body, '');
+
+    // 在新的条目序列下重新生成一次即可。
+    delete queryFixtures.planDeferred;
+    await generate();
+    assert.equal(planCalls.length, 2);
+    assert.equal(mod.antitrunc.cacheHit, true);
+    const all = Object.values(cachedEntries());
+    assert.equal(all.length, 2);
+    assert.ok(all.some((item) => JSON.stringify(item.identifiers) === JSON.stringify(['main', 'style', 'note', 'chatHistory'])));
+});
+
+// ---------- 注入：守卫 + 清理 + 工具声明剥离 ----------
 
 test('injection writes both keys, cleans stale keys on toggle-off, and never touches user-edited bodies', async () => {
     resetAll();
@@ -892,14 +1276,14 @@ test('injection writes both keys, cleans stale keys on toggle-off, and never tou
     assert.equal(mod.antitrunc.lastInjectedBody, null);
     ctx.chatCompletionSettings.custom_url = originalUrl;
 
-    // 重新注入后，守卫触发同样先清理旧键。
+    // 重新注入后，守卫触发（n 非 1）同样先清理旧键。
     const third = await inject(makeGenerateData());
     const guarded = await inject(makeGenerateData({
         custom_include_body: third.custom_include_body,
-        tools: [],
+        n: 2,
     }));
     assert.equal(guarded.custom_include_body, '');
-    assert.equal(mod.antitrunc.guardReason, 'antitrunc_guard_tools');
+    assert.equal(mod.antitrunc.guardReason, 'antitrunc_guard_n');
 
     // 重新注入后，用户改过其他字段的 body 不匹配旧键 → 不触碰。
     await inject(makeGenerateData()); // 清除守卫态并写入新的 lastInjectedBody
@@ -915,6 +1299,136 @@ test('injection writes both keys, cleans stale keys on toggle-off, and never tou
     const untouched = await inject(makeGenerateData({ custom_include_body: userEdited }));
     assert.equal(untouched.custom_include_body, userEdited);
     assert.equal(mod.antitrunc.lastInjectedBody, fourth.custom_include_body);
+});
+
+test('injection merges the six tool keys into custom_exclude_body and keeps user content', async () => {
+    resetAll();
+    await enableAntitrunc();
+    await generate();
+    const userLine = '- stream_options';
+    const data = await inject(makeGenerateData({
+        custom_exclude_body: userLine,
+        tools: [{ type: 'function' }],
+        tool_choice: 'auto',
+        response_format: { type: 'json_object' },
+        json_schema: { name: 'x' },
+        functions: [],
+        function_call: 'auto',
+    }));
+    // 工具类字段不再触发守卫：include body 照常注入。
+    assert.ok(data.custom_include_body.length > 0);
+    const lines = data.custom_exclude_body.split('\n');
+    assert.equal(lines[0], userLine);
+    for (const key of ['tools', 'tool_choice', 'response_format', 'json_schema', 'functions', 'function_call']) {
+        assert.equal(lines.filter((line) => line === `- ${key}`).length, 1, key);
+    }
+    // 不写回酒馆设置。
+    assert.equal(Object.hasOwn(ctx.chatCompletionSettings, 'custom_exclude_body'), false);
+});
+
+test('re-injecting the same request does not duplicate exclude lines', async () => {
+    resetAll();
+    await enableAntitrunc();
+    await generate();
+    const first = await inject(makeGenerateData({ custom_exclude_body: '- keep\n- tools' }));
+    assert.ok(first.custom_exclude_body.startsWith('- keep\n- tools\n'));
+    assert.equal(first.custom_exclude_body.split('\n').filter((line) => line === '- tools').length, 1);
+    const second = await inject(makeGenerateData({ custom_exclude_body: first.custom_exclude_body }));
+    assert.equal(second.custom_exclude_body, first.custom_exclude_body);
+    assert.equal(second.custom_exclude_body.split('\n').filter((line) => line === '- tools').length, 1);
+});
+
+test('a non-string custom_exclude_body is left untouched and blocks injection with a note', async () => {
+    resetAll();
+    await enableAntitrunc();
+    await generate();
+    const original = { tools: true };
+    const data = await inject(makeGenerateData({ custom_exclude_body: original }));
+    assert.deepEqual(data.custom_exclude_body, original);
+    assert.equal(data.custom_include_body, '');
+    assert.equal(mod.els.antitruncNote.hidden, false);
+    assert.ok(mod.els.antitruncNote.textContent.includes('不是 YAML 文本'));
+});
+
+test('every early-return path restores custom_exclude_body on the request object the plugin wrote to', async () => {
+    resetAll();
+    await enableAntitrunc();
+    await generate();
+    const original = '- user-line';
+    // 插件写入过的那个请求副本再次进入。酒馆每次请求都会新建 generate_data
+    // （1.17.0 openai.js:2625、1.19.1 :2803），正常不会出现同一个对象再来一次；
+    // 还原按请求对象记录，这条用例验的是那道防御本身。
+    const injectedObject = async () => {
+        const data = await inject(makeGenerateData({ custom_exclude_body: original }));
+        assert.notEqual(data.custom_exclude_body, original);
+        return data;
+    };
+
+    // 1) 关掉防截断。
+    let data = await injectedObject();
+    mod.els.antitruncToggle.checked = false;
+    mod.onAntitruncToggleChange();
+    await settle();
+    await inject(data);
+    assert.equal(data.custom_exclude_body, original);
+    mod.els.antitruncToggle.checked = true;
+    mod.onAntitruncToggleChange();
+    await settle();
+
+    // 2) 守卫不过（n 非 1）。
+    data = await injectedObject();
+    data.n = 2;
+    await inject(data);
+    assert.equal(data.custom_exclude_body, original);
+
+    // 3) 非网关目标。
+    data = await injectedObject();
+    const url = ctx.chatCompletionSettings.custom_url;
+    ctx.chatCompletionSettings.custom_url = 'https://evil.example/v1';
+    data.custom_url = 'https://evil.example/v1';
+    await inject(data);
+    assert.equal(data.custom_exclude_body, original);
+    ctx.chatCompletionSettings.custom_url = url;
+
+    // 4) 清单过期（结构层条目改动）。
+    data = await injectedObject();
+    const main = ctx.chatCompletionSettings.prompts.find((item) => item.identifier === 'main');
+    main.content = 'main-after-injection';
+    await inject(data);
+    assert.equal(data.custom_exclude_body, original);
+
+    // 原本没有该键：早退后整个键被删掉，不留下空串。
+    resetAll();
+    await enableAntitrunc();
+    await generate();
+    const withKey = await inject(makeGenerateData());
+    assert.equal(typeof withKey.custom_exclude_body, 'string');
+    mod.els.antitruncToggle.checked = false;
+    mod.onAntitruncToggleChange();
+    await settle();
+    await inject(withKey);
+    assert.equal(Object.hasOwn(withKey, 'custom_exclude_body'), false);
+});
+
+test('custom_exclude_body restore is bound to the request object: another request with the same text is left alone', async () => {
+    resetAll();
+    await enableAntitrunc();
+    await generate();
+    // 请求 A 被插件写入过。
+    const a = await inject(makeGenerateData({ custom_exclude_body: '- user-line' }));
+    const injectedText = a.custom_exclude_body;
+    assert.notEqual(injectedText, '- user-line');
+    // 请求 B 是另一个对象，文字是用户自己写的、恰好与 A 写入后的完全相同
+    // （酒馆每次请求都从设置新建副本）。
+    mod.els.antitruncToggle.checked = false;
+    mod.onAntitruncToggleChange();
+    await settle();
+    const b = await inject(makeGenerateData({ custom_exclude_body: injectedText }));
+    // 插件没在 B 上写过：一个字都不动。
+    assert.equal(b.custom_exclude_body, injectedText);
+    // 只有 A 这个对象再次进入才还原。
+    await inject(a);
+    assert.equal(a.custom_exclude_body, '- user-line');
 });
 
 test('user-owned same-name keys with different values win over injection (U6)', async () => {
@@ -947,13 +1461,12 @@ test('three gates: no injection when disconnected, non-gateway target, guard, or
     assert.equal(nonGateway.custom_include_body, '');
     ctx.chatCompletionSettings.custom_url = originalUrl;
 
-    // 守卫：tools 触发，不写入，状态条按 reason 显示 tools。
-    const guarded = await inject(makeGenerateData({ tools: [{ type: 'function' }] }));
+    // 守卫：n 非 1 触发，不写入，状态条按 reason 显示 n。
+    const guarded = await inject(makeGenerateData({ n: 2 }));
     assert.equal(guarded.custom_include_body, '');
     assert.equal(mod.antitrunc.guardBlocked, true);
-    assert.equal(mod.antitrunc.guardReason, 'antitrunc_guard_tools');
-    assert.ok(mod.els.antitruncState.textContent.includes('tools'));
-    assert.equal(mod.els.antitruncState.textContent.includes('函数调用开启'), false);
+    assert.equal(mod.antitrunc.guardReason, 'antitrunc_guard_n');
+    assert.ok(mod.els.antitruncState.textContent.includes('n（候选数）'));
 
     // 守卫解除后，清单失效（无缓存）→ 不注入，也不写默认名单。
     ctx.extensionSettings = {};
@@ -1002,20 +1515,291 @@ test('first guard toast is reason-specific and only shown once until guards clea
     await enableAntitrunc();
     await generate();
 
-    await inject(makeGenerateData({ tools: [] }));
-    await inject(makeGenerateData({ tools: [] }));
+    await inject(makeGenerateData({ n: 2 }));
+    await inject(makeGenerateData({ n: 2 }));
     let guardToasts = toastr.messages.filter((item) => item.kind === 'warning'
-        && item.message.includes('tools（工具）'));
+        && item.message.includes('n（候选数）不为 1'));
     assert.equal(guardToasts.length, 1);
     assert.equal(mod.antitrunc.guardToastShown, true);
 
     // 守卫通过 → 重置首次标记；再次触发再次 toast。
     await inject(makeGenerateData());
     assert.equal(mod.antitrunc.guardBlocked, false);
-    await inject(makeGenerateData({ functions: [] }));
+    await inject(makeGenerateData({ messages: [] }));
     guardToasts = toastr.messages.filter((item) => item.kind === 'warning'
-        && item.message.includes('functions（函数）'));
+        && item.message.includes('messages（消息）缺失或为空'));
     assert.equal(guardToasts.length, 1);
+});
+
+test('/plan installs no timeout timer: no timer is scheduled while the request is in flight', async () => {
+    resetAll();
+    await enableAntitrunc();
+    const timers = [];
+    const realSet = globalThis.window.setTimeout;
+    const realClear = globalThis.window.clearTimeout;
+    const realSetInterval = globalThis.window.setInterval;
+    const realClearInterval = globalThis.window.clearInterval;
+    globalThis.window.setTimeout = (handler, ms) => {
+        timers.push({ kind: 'timeout', handler, ms });
+        return timers.length;
+    };
+    globalThis.window.clearTimeout = () => {};
+    globalThis.window.setInterval = (handler, ms) => {
+        timers.push({ kind: 'interval', handler, ms });
+        return timers.length;
+    };
+    globalThis.window.clearInterval = () => {};
+    let resolvePlan;
+    queryFixtures.planDeferred = new Promise((resolve) => { resolvePlan = resolve; });
+    planQueue.push({ text: PLAN_TEXT });
+    try {
+        const pending = mod.generateSections();
+        for (let index = 0; index < 3; index += 1) await tick();
+        assert.equal(planSignals.length, 1);
+        // /plan 带的 signal 只用于用户取消，不属于任何计时器：在途期间不会被中止。
+        assert.ok(planSignals[0]);
+        assert.equal(planSignals[0].aborted, false);
+        // 不管是原来的 10 秒、65 秒还是别的时长：在途期间没有任何计时器。
+        assert.deepEqual(timers, []);
+        resolvePlan();
+        await pending;
+        await settle();
+        assert.equal(mod.antitrunc.cacheHit, true);
+        assert.equal(planSignals[0].aborted, false);
+        assert.deepEqual(timers, []);
+    } finally {
+        globalThis.window.setTimeout = realSet;
+        globalThis.window.clearTimeout = realClear;
+        globalThis.window.setInterval = realSetInterval;
+        globalThis.window.clearInterval = realClearInterval;
+    }
+});
+
+// ---------- 生成期间可以取消 ----------
+
+// 「取消生成」在生成刚开始的一小段时间内不响应（防双击）。用例里把开始时间拨到
+// 宽限期之前，相当于用户过了宽限期才点；双击本身另有用例。
+function pastCancelGrace() {
+    mod.antitrunc.generationStartedAt = Date.now() - 10 * 1000;
+}
+
+test('a second click right after starting a generation does not cancel it', async () => {
+    resetAll();
+    await enableAntitrunc();
+    let resolvePlan;
+    queryFixtures.planDeferred = new Promise((resolve) => { resolvePlan = resolve; });
+    planQueue.push({ text: PLAN_TEXT });
+    const pending = mod.generateSections();
+    for (let index = 0; index < 3; index += 1) await tick();
+    assert.equal(mod.els.antitruncButton.textContent, '取消生成');
+
+    // 双击：第二次点击紧跟着按钮变成「取消生成」。
+    mod.els.antitruncButton.click();
+    assert.equal(planSignals[0].aborted, false);
+    assert.equal(mod.antitrunc.generating, true);
+    assert.equal(mod.els.antitruncButton.textContent, '取消生成');
+    assert.equal(mod.els.antitruncNote.hidden, true);
+
+    // 那一次生成照常完成，不多调一次模型。
+    resolvePlan();
+    await pending;
+    await settle();
+    assert.equal(planCalls.length, 1);
+    assert.equal(mod.antitrunc.cacheHit, true);
+    assert.deepEqual(mod.antitrunc.sections, ['开场', '收束']);
+});
+
+test('cancelling an in-flight generation aborts /plan and drops the late reply', async () => {
+    resetAll();
+    await enableAntitrunc();
+    let resolvePlan;
+    queryFixtures.planDeferred = new Promise((resolve) => { resolvePlan = resolve; });
+    planQueue.push({ text: PLAN_TEXT });
+    const pending = mod.generateSections();
+    for (let index = 0; index < 3; index += 1) await tick();
+    assert.equal(planSignals.length, 1);
+    const signal = planSignals[0];
+    assert.ok(signal);
+    assert.equal(signal.aborted, false);
+    // 生成期间同一个按钮就是「取消生成」，且可点。
+    assert.equal(mod.els.antitruncButton.textContent, '取消生成');
+    assert.equal(mod.els.antitruncButton.disabled, false);
+
+    pastCancelGrace();
+    mod.els.antitruncButton.click();
+    assert.equal(signal.aborted, true);
+    assert.equal(mod.antitrunc.generating, false);
+    assert.equal(mod.els.antitruncNote.hidden, false);
+    assert.ok(mod.els.antitruncNote.textContent.includes('已取消'));
+    assert.notEqual(mod.els.antitruncButton.textContent, '取消生成');
+    // 面板回到生成前（未生成），没有缓存写入。
+    assert.equal(mod.antitrunc.cacheHit, false);
+    assert.deepEqual(mod.antitrunc.sections, null);
+    assert.equal(Object.keys(cachedEntries() || {}).length, 0);
+
+    // 测试桩不响应中止，成功响应会迟到：必须丢弃，不写缓存、不改面板、不弹提示。
+    toastr.messages.length = 0;
+    resolvePlan();
+    await pending;
+    await settle();
+    assert.equal(mod.antitrunc.cacheHit, false);
+    assert.deepEqual(mod.antitrunc.sections, null);
+    assert.equal(Object.keys(cachedEntries() || {}).length, 0);
+    assert.equal(toastr.messages.length, 0);
+    assert.ok(mod.els.antitruncNote.textContent.includes('已取消'));
+    assert.equal(mod.antitrunc.generationController, null);
+
+    // 取消后可以重新生成。
+    delete queryFixtures.planDeferred;
+    await generate();
+    assert.equal(planCalls.length, 2);
+    assert.equal(mod.antitrunc.cacheHit, true);
+    assert.deepEqual(mod.antitrunc.sections, ['开场', '收束']);
+});
+
+test('cancelling restores the panel exactly as it was before generating', async () => {
+    resetAll();
+    await enableAntitrunc();
+    planQueue.push({ fail: true, status: 502, code: 'upstream_unavailable' });
+    await mod.generateSections();
+    await settle();
+    assert.equal(mod.antitrunc.generationFailed, true);
+    assert.equal(mod.els.antitruncButton.textContent, '重新生成节名单');
+    const stateBefore = mod.els.antitruncState.textContent;
+
+    let resolvePlan;
+    queryFixtures.planDeferred = new Promise((resolve) => { resolvePlan = resolve; });
+    planQueue.push({ text: PLAN_TEXT });
+    const pending = mod.generateSections();
+    for (let index = 0; index < 3; index += 1) await tick();
+    assert.equal(mod.els.antitruncButton.textContent, '取消生成');
+    pastCancelGrace();
+    mod.cancelGeneration();
+    assert.equal(mod.els.antitruncButton.textContent, '重新生成节名单');
+    assert.equal(mod.els.antitruncState.textContent, stateBefore);
+
+    resolvePlan();
+    await pending;
+    await settle();
+    assert.equal(mod.antitrunc.generationFailed, true);
+    assert.equal(Object.keys(cachedEntries() || {}).length, 0);
+});
+
+test('cancelling after the generation finished changes nothing', async () => {
+    resetAll();
+    await enableAntitrunc();
+    await generate();
+    assert.deepEqual(mod.antitrunc.sections, ['开场', '收束']);
+    mod.cancelGeneration();
+    await settle();
+    assert.equal(mod.antitrunc.cacheHit, true);
+    assert.deepEqual(mod.antitrunc.sections, ['开场', '收束']);
+    assert.equal(mod.els.antitruncNote.hidden, true);
+});
+
+test('a cancelled run that finishes late does not disturb a new generation already in flight', async () => {
+    resetAll();
+    await enableAntitrunc();
+    let resolveFirst;
+    queryFixtures.planDeferred = new Promise((resolve) => { resolveFirst = resolve; });
+    planQueue.push({ text: PLAN_TEXT });
+    const first = mod.generateSections();
+    for (let index = 0; index < 3; index += 1) await tick();
+    pastCancelGrace();
+    mod.cancelGeneration();
+
+    // 用户马上重新点「生成」：第二次在途，第一次的响应还没到。
+    let resolveSecond;
+    queryFixtures.planDeferred = new Promise((resolve) => { resolveSecond = resolve; });
+    planQueue.push({ text: PLAN_TEXT });
+    const second = mod.generateSections();
+    for (let index = 0; index < 3; index += 1) await tick();
+    assert.equal(planSignals.length, 2);
+    assert.equal(planSignals[0].aborted, true);
+    assert.equal(planSignals[1].aborted, false);
+    assert.equal(mod.antitrunc.generating, true);
+    assert.equal(mod.els.antitruncButton.textContent, '取消生成');
+
+    // 第一次的迟到响应到达：旧这一次结束，不能把新这一次复位。
+    resolveFirst();
+    await first;
+    await settle();
+    assert.equal(mod.antitrunc.generating, true);
+    assert.equal(mod.els.antitruncButton.textContent, '取消生成');
+    assert.equal(Object.keys(cachedEntries() || {}).length, 0);
+
+    resolveSecond();
+    await second;
+    await settle();
+    assert.equal(mod.antitrunc.generating, false);
+    assert.equal(mod.antitrunc.cacheHit, true);
+    assert.deepEqual(mod.antitrunc.sections, ['开场', '收束']);
+});
+
+// /plan 已经返回、正在算结构指纹时点「取消生成」：之后的 await 恢复时不能再写
+// 缓存、改面板或弹提示（评审意见：只在 /plan 返回后查一次取消不够）。
+test('cancelling while a fingerprint is still being computed after /plan replied drops the result', async () => {
+    // 两处 await：算发起时条目的指纹（第 1 次 digest）、复核当前预设（第 2 次）。
+    for (const holdAt of [1, 2]) {
+        resetAll();
+        await enableAntitrunc();
+        let resolvePlan;
+        queryFixtures.planDeferred = new Promise((resolve) => { resolvePlan = resolve; });
+        planQueue.push({ text: PLAN_TEXT });
+        const pending = mod.generateSections();
+        assert.ok(await waitFor(() => planSignals.length === 1));
+        await withHeldDigest(holdAt, async (gate) => {
+            resolvePlan();
+            assert.ok(await waitFor(() => gate.held), `digest #${holdAt} was not reached`);
+            assert.equal(mod.antitrunc.generating, true, `hold ${holdAt}`);
+            pastCancelGrace();
+            mod.cancelGeneration();
+            assert.ok(mod.els.antitruncNote.textContent.includes('已取消'), `hold ${holdAt}`);
+            toastr.messages.length = 0;
+            gate.release();
+        });
+        await pending;
+        await settle();
+        assert.equal(Object.keys(cachedEntries() || {}).length, 0, `hold ${holdAt}`);
+        assert.equal(mod.antitrunc.sections, null, `hold ${holdAt}`);
+        assert.equal(mod.antitrunc.cacheHit, false, `hold ${holdAt}`);
+        assert.equal(toastr.messages.length, 0, `hold ${holdAt}`);
+        assert.ok(mod.els.antitruncNote.textContent.includes('已取消'), `hold ${holdAt}`);
+        assert.equal(mod.antitrunc.generating, false, `hold ${holdAt}`);
+        delete queryFixtures.planDeferred;
+    }
+});
+
+test('cancelling while a fingerprint is still being computed on the cache-hit path drops the result', async () => {
+    // 缓存命中路径的两处 await：查找缓存（第 1 次 digest）、复核当前预设（第 2 次）。
+    for (const holdAt of [1, 2]) {
+        resetAll();
+        await enableAntitrunc();
+        await generate();
+        assert.deepEqual(mod.antitrunc.sections, ['开场', '收束']);
+        const cacheBefore = JSON.stringify(cachedEntries());
+        const stateBefore = mod.els.antitruncState.textContent;
+        toastr.messages.length = 0;
+        const pending = await withHeldDigest(holdAt, async (gate) => {
+            const run = mod.generateSections();
+            assert.ok(await waitFor(() => gate.held), `digest #${holdAt} was not reached`);
+            assert.equal(mod.antitrunc.generating, true, `hold ${holdAt}`);
+            pastCancelGrace();
+            mod.cancelGeneration();
+            assert.ok(mod.els.antitruncNote.textContent.includes('已取消'), `hold ${holdAt}`);
+            toastr.messages.length = 0;
+            gate.release();
+            return run;
+        });
+        await pending;
+        await settle();
+        // 缓存没被碰（连 touch 都没有）、面板不变、没有任何提示。
+        assert.equal(JSON.stringify(cachedEntries()), cacheBefore, `hold ${holdAt}`);
+        assert.deepEqual(mod.antitrunc.sections, ['开场', '收束'], `hold ${holdAt}`);
+        assert.equal(mod.els.antitruncState.textContent, stateBefore, `hold ${holdAt}`);
+        assert.equal(toastr.messages.length, 0, `hold ${holdAt}`);
+        assert.ok(mod.els.antitruncNote.textContent.includes('已取消'), `hold ${holdAt}`);
+    }
 });
 
 test('max_tokens below the section floor offers and applies the suggested value within budget (U3)', async () => {
@@ -1063,6 +1847,20 @@ test('suggested max_tokens is not applied when floor >= available budget (U3 def
 });
 
 // ---------- 生成失败：无回退名单 ----------
+
+test('generating with an unreadable preset makes no model call and reports the error', async () => {
+    resetAll();
+    await enableAntitrunc();
+    // 活动设置与保存副本都取不到 prompts / prompt_order。
+    ctx.chatCompletionSettings = { custom_model: 'model-a', custom_url: 'https://api.apercus.ai/v1' };
+    savedPreset = { custom_model: 'model-a' };
+    await mod.generateSections();
+    await settle();
+
+    assert.equal(planCalls.length, 0);
+    assert.equal(mod.antitrunc.generationFailed, true);
+    assert.ok(lastToast('error').message.includes('预设结构无法读取'));
+});
 
 test('generation failure keeps injection closed and writes no fallback list', async () => {
     resetAll();
@@ -1270,6 +2068,278 @@ test('non-chat model options stay disabled and cannot open the confirm dialog', 
     assert.equal(applyCalls.length, 0);
 });
 
+test('model health renders option rates, nullable text rows and a collapsed block after the model list', async () => {
+    resetAll();
+    await mod.refreshModels();
+    await settle();
+
+    assert.equal(modelsCalls, 1);
+    assert.equal(modelHealthCalls, 1);
+    assert.equal(modelOption('model-a').textContent, 'model-a（当前模型 · 98%）');
+    assert.equal(modelOption('model-b').textContent, 'model-b（未适配协议面 · 未知）');
+    assert.equal(mod.els.modelHealthDetails.hidden, false);
+    assert.equal(mod.els.modelHealthDetails.open, false);
+    assert.equal(mod.els.modelHealthTitle.textContent, '模型表现（2）');
+    const modelListIndex = mod.els.panel.children.indexOf(mod.els.modelsList);
+    assert.ok(modelListIndex >= 0);
+    assert.equal(mod.els.panel.children[modelListIndex + 1], mod.els.modelHealthDetails);
+    assert.equal(mod.els.panel.children[modelListIndex + 2].textContent, '额度');
+    const rows = textOf(mod.els.modelHealthRows);
+    assert.ok(rows.includes('model-a · 成功率 98% · 样本 42 · 首字 P50 850 ms · 速度 P50 42.5 tok/s · 最近观测 12-15 08:09'));
+    assert.ok(rows.includes('model-b · 成功率 未知 · 样本 0 · 首字 P50 — · 速度 P50 — · 最近观测 —'));
+});
+
+test('health-first parallel loading caches without rendering until the catalog succeeds', async () => {
+    resetAll();
+    const modelsGate = makeDeferred();
+    queryFixtures.modelsDeferred = [{
+        promise: modelsGate.promise,
+        value: defaultQueryFixtures().models,
+    }];
+    const pending = mod.refreshModels();
+    await settle();
+
+    assert.equal(modelsCalls, 1);
+    assert.equal(modelHealthCalls, 1);
+    assert.ok(mod.state.modelHealth, '健康响应先到，应进入缓存');
+    assert.equal(mod.state.models, null, '目录仍在途');
+    assert.equal(mod.els.modelHealthDetails.hidden, true, '目录未就绪时不得显示健康块');
+    assert.equal(mod.els.modelHealthRows.children.length, 0);
+
+    modelsGate.resolve();
+    await pending;
+    await settle();
+    assert.ok(mod.state.models);
+    assert.equal(mod.els.modelHealthDetails.hidden, false);
+    assert.equal(modelOption('model-a').textContent, 'model-a（当前模型 · 98%）');
+    assert.ok(textOf(mod.els.modelHealthRows).includes('12-15 08:09'));
+});
+
+test('manual health refresh stays in place, updates labels and never refetches the catalog', async () => {
+    resetAll();
+    await mod.refreshModels();
+    await settle();
+    const optionA = modelOption('model-a');
+    const optionB = modelOption('model-b');
+    const selected = mod.els.modelsSelect.value;
+    const modelsBefore = modelsCalls;
+    const healthBefore = modelHealthCalls;
+    mod.els.modelHealthDetails.open = true;
+
+    const gate = makeDeferred();
+    const fresh = defaultQueryFixtures().modelHealth;
+    fresh.items = [{ ...fresh.items[0], success_rate: '0.90', sample_count: 5 }];
+    queryFixtures.modelHealth = fresh;
+    queryFixtures.modelHealthDeferred = [{ promise: gate.promise, value: fresh }];
+    const event = mod.els.modelHealthRefresh.click();
+    await settle();
+    assert.equal(event.defaultPrevented, true);
+    assert.equal(event.propagationStopped, true);
+    assert.equal(mod.els.modelHealthDetails.open, true, '刷新不得改变折叠状态');
+    assert.equal(modelHealthCalls, healthBefore + 1);
+    assert.equal(modelsCalls, modelsBefore);
+    assert.equal(mod.state.modelHealthPending, true);
+    assert.equal(mod.els.modelHealthRefresh.disabled, true);
+
+    await mod.refreshModelHealth();
+    assert.equal(modelHealthCalls, healthBefore + 1, '在途刷新去重');
+    gate.resolve();
+    await settle();
+    assert.equal(mod.state.modelHealthPending, false);
+    assert.equal(mod.els.modelHealthRefresh.disabled, false);
+    assert.equal(modelOption('model-a'), optionA, '标签应原地更新，不重建下拉框');
+    assert.equal(modelOption('model-b'), optionB);
+    assert.equal(modelOption('model-a').textContent, 'model-a（当前模型 · 90%）');
+    assert.equal(modelOption('model-b').textContent, 'model-b（未适配协议面 · 未知）',
+        '健康响应缺模型条目时显示未知');
+    assert.equal(mod.els.modelsSelect.value, selected);
+    assert.ok(textOf(mod.els.modelHealthRows).includes('成功率 90%'));
+    assert.equal(textOf(mod.els.modelHealthRows).includes('成功率 98%'), false);
+    assert.equal(modelsCalls, modelsBefore);
+
+    mod.els.modelHealthDetails.open = false;
+    const collapsedEvent = mod.els.modelHealthRefresh.click();
+    await settle();
+    assert.equal(collapsedEvent.defaultPrevented, true);
+    assert.equal(collapsedEvent.propagationStopped, true);
+    assert.equal(mod.els.modelHealthDetails.open, false, '折叠状态下刷新也不得展开');
+    assert.equal(modelHealthCalls, healthBefore + 2);
+    assert.equal(modelsCalls, modelsBefore);
+});
+
+test('health refresh syncs popover option labels and preserves the selected model', async () => {
+    resetAll();
+    await mod.refreshStatus();
+    await settle();
+    await mod.refreshModels();
+    await settle();
+    mod.openPopover();
+    await settle();
+    const panelSelect = mod.els.modelsSelect;
+    const popoverSelect = mod.els.popover.modelSelect;
+    const popoverOption = (name) => popoverSelect.children.find((option) => option.value === name) || null;
+    const popoverOptionA = popoverOption('model-a');
+    const popoverOptionB = popoverOption('model-b');
+    assert.equal(panelSelect.value, 'model-a');
+    assert.equal(popoverSelect.value, 'model-a');
+    assert.equal(popoverOptionA.textContent, 'model-a（当前模型 · 98%）');
+
+    const fresh = defaultQueryFixtures().modelHealth;
+    fresh.items = [{ ...fresh.items[0], success_rate: '0.90', sample_count: 5 }];
+    queryFixtures.modelHealth = fresh;
+    await mod.refreshModelHealth();
+    await settle();
+
+    assert.equal(modelOption('model-a').textContent, 'model-a（当前模型 · 90%）');
+    assert.equal(popoverOption('model-a').textContent, 'model-a（当前模型 · 90%）');
+    assert.equal(popoverOption('model-b').textContent, 'model-b（未适配协议面 · 未知）');
+    assert.equal(popoverOption('model-a'), popoverOptionA, '悬浮窗选项原地改字，不重建节点');
+    assert.equal(popoverOption('model-b'), popoverOptionB, '悬浮窗选项原地改字，不重建节点');
+    assert.equal(panelSelect.value, 'model-a');
+    assert.equal(popoverSelect.value, 'model-a');
+    assert.equal(mod.els.popover.root.hidden, false);
+    mod.closePopover(false);
+    mod.stopStatusRefresh();
+});
+
+test('model health accepts a full 500-entry maximum-name response above 256 KiB', async () => {
+    resetAll();
+    await mod.refreshModels();
+    await settle();
+    const items = Array.from({ length: 500 }, (_, index) => ({
+        name: `m${String(index).padStart(4, '0')}${'x'.repeat(507)}`,
+        success_rate: '0.98',
+        sample_count: 1,
+        ttft_ms_p50: 100,
+        tps_p50: 12.5,
+        last_observed_at: '2026-12-15T00:00:00Z',
+    }));
+    const payload = { items };
+    const encoded = JSON.stringify(payload);
+    assert.ok(encoded.length > 262144, `expected payload above 256 KiB, got ${encoded.length}`);
+    assert.ok(encoded.length < 524288, `expected payload below 512 KiB, got ${encoded.length}`);
+    queryFixtures.modelHealth = payload;
+    await mod.refreshModelHealth();
+    await settle();
+
+    assert.equal(mod.state.modelHealthError, null);
+    assert.equal(mod.state.modelHealth.items.length, 500);
+    assert.equal(mod.els.modelHealthTitle.textContent, '模型表现（500）');
+    assert.equal(mod.els.modelHealthRows.children.length, 500);
+});
+
+test('model health accepts exactly 512 KiB and rejects one byte over', async () => {
+    resetAll();
+    await mod.refreshModels();
+    await settle();
+    const withSize = (value, size) => {
+        const probe = JSON.stringify({ ...value, padding: '' });
+        return { ...value, padding: 'x'.repeat(size - probe.length) };
+    };
+    const exact = withSize(defaultQueryFixtures().modelHealth, 524288);
+    assert.equal(Buffer.byteLength(JSON.stringify(exact), 'utf8'), 524288);
+    queryFixtures.modelHealth = exact;
+    await mod.refreshModelHealth();
+    await settle();
+    assert.equal(mod.state.modelHealthError, null);
+    assert.equal(mod.state.modelHealth.items.length, defaultQueryFixtures().modelHealth.items.length);
+
+    const over = withSize(defaultQueryFixtures().modelHealth, 524289);
+    assert.equal(Buffer.byteLength(JSON.stringify(over), 'utf8'), 524289);
+    queryFixtures.modelHealth = over;
+    await mod.refreshModelHealth();
+    await settle();
+    assert.equal(mod.state.modelHealth, null);
+    assert.ok(mod.state.modelHealthError.includes('response_too_large'));
+});
+
+test('health failure drops only rate segments and hides rows again for an empty catalog', async () => {
+    resetAll();
+    await mod.refreshModels();
+    await settle();
+    mod.els.modelHealthDetails.open = true;
+    queryFixtures.modelHealthError = {
+        status: 502,
+        code: 'upstream_unavailable',
+        message: '暂时不可用',
+    };
+    await mod.refreshModelHealth();
+    await settle();
+
+    assert.equal(mod.state.modelHealth, null);
+    assert.ok(mod.state.modelHealthError.includes('upstream_unavailable'));
+    assert.equal(modelOption('model-a').textContent, 'model-a（当前模型）');
+    assert.equal(modelOption('model-b').textContent, 'model-b（未适配协议面）');
+    assert.equal(mod.els.modelHealthDetails.hidden, false);
+    assert.equal(textOf(mod.els.modelHealthRows).trim(), '表现数据暂不可用。');
+
+    queryFixtures.models = { items: [] };
+    delete queryFixtures.modelHealthError;
+    await mod.refreshModels();
+    await settle();
+    assert.equal(mod.state.models.items.length, 0);
+    assert.equal(mod.els.modelHealthDetails.hidden, true);
+    assert.equal(mod.els.modelHealthRows.children.length, 0);
+});
+
+test('a refresh after a health failure shows loading in flight, then the fresh result', async () => {
+    resetAll();
+    await mod.refreshModels();
+    await settle();
+    mod.els.modelHealthDetails.open = true;
+    queryFixtures.modelHealthError = {
+        status: 502,
+        code: 'upstream_unavailable',
+        message: '暂时不可用',
+    };
+    await mod.refreshModelHealth();
+    await settle();
+    assert.equal(textOf(mod.els.modelHealthRows).trim(), '表现数据暂不可用。');
+
+    // 再次刷新：在途期间必须显示读取中，而不是沿用上一轮的失败文案。
+    const gate = makeDeferred();
+    queryFixtures.modelHealthDeferred = [{ promise: gate.promise, value: defaultQueryFixtures().modelHealth }];
+    const pending = mod.refreshModelHealth();
+    await settle();
+    assert.equal(mod.state.modelHealthPending, true);
+    assert.equal(textOf(mod.els.modelHealthRows).trim(), '正在读取模型表现…');
+
+    gate.resolve();
+    await pending;
+    await settle();
+    assert.equal(mod.state.modelHealthPending, false);
+    assert.equal(mod.state.modelHealthError, null);
+    assert.equal(textOf(mod.els.modelHealthRows).includes('model-a · 成功率 98%'), true);
+});
+
+test('a login-invalid health response hides the block after status confirms invalid', async () => {
+    resetAll();
+    await mod.refreshModels();
+    await settle();
+    mod.els.modelHealthDetails.open = true;
+    queryFixtures.modelHealthError = {
+        status: 409,
+        code: 'not_connected',
+        message: '登录已失效，请重新连接',
+    };
+    queryFixtures.status = {
+        ...statusPayload(),
+        state: 'invalid',
+        reason: 'login_invalidated',
+    };
+    delete queryFixtures.status.username;
+    await mod.refreshModelHealth();
+    await settle();
+
+    assert.equal(mod.state.status.value.state, 'invalid');
+    assert.equal(mod.state.modelHealth, null);
+    assert.equal(mod.state.modelHealthPending, false);
+    assert.equal(mod.els.modelHealthDetails.hidden, true);
+    assert.equal(mod.els.modelHealthRows.children.length, 0);
+    assert.equal(mod.els.modelHealthRefresh.disabled, true);
+    assert.equal(textOf(mod.els.modelsSelect).includes('98%'), false);
+});
+
 test('apply-model failure rolls custom_url/custom_model back and keeps the source unchanged', async () => {
     resetAll();
     ctx.chatCompletionSettings.custom_url = 'https://user.example/v1';
@@ -1461,6 +2531,8 @@ test('logout with remote_revoked=false tells the user the remote credential may 
     await mod.refreshStatus();
     await settle();
     assert.equal(mod.state.status.value.state, 'authorized');
+    assert.ok(mod.state.modelHealth);
+    mod.els.modelHealthDetails.open = true;
 
     queryFixtures.logout = { status: 'logged_out', remote_revoked: false, local_cleared: true };
     queryFixtures.status = { ...statusPayload(), state: 'not_connected' };
@@ -1471,6 +2543,12 @@ test('logout with remote_revoked=false tells the user the remote credential may 
     assert.ok(mod.els.loginNote.textContent.includes('远端凭据可能仍有效'));
     assert.ok(mod.els.loginNote.textContent.includes('退出所有酒馆插件'));
     assert.equal(mod.els.logoutButton.hidden, true);
+    assert.equal(mod.state.modelHealth, null);
+    assert.equal(mod.state.modelHealthError, null);
+    assert.equal(mod.state.modelHealthPending, false);
+    assert.equal(mod.els.modelHealthDetails.hidden, true);
+    assert.equal(mod.els.modelHealthRows.children.length, 0, '退出后即使明细曾展开，也不得留下旧行');
+    assert.equal(textOf(mod.els.modelsSelect).includes('98%'), false);
 });
 
 test('logout local-clear failure surfaces the 502 and never re-renders authorized (S2)', async () => {
@@ -1887,13 +2965,15 @@ test('H3/H4: account switch clears cached keys/models/balance and refetches', as
     resetAll();
     await mod.refreshStatus();
     await settle();
-    assert.ok(mod.state.keys && mod.state.models && mod.state.balance, 'initial authorized data loaded');
-    const before = { keys: keysCalls, models: modelsCalls, balance: balanceCalls };
+    assert.ok(mod.state.keys && mod.state.models && mod.state.balance && mod.state.modelHealth,
+        'initial authorized data loaded');
+    const before = { keys: keysCalls, models: modelsCalls, health: modelHealthCalls, balance: balanceCalls };
     queryFixtures.status = { ...statusPayload(), username: 'bob' };
     await mod.refreshStatus();
     // renderStatus 在发出重新拉取前同步清空旧账号缓存。
     assert.equal(mod.state.keys, null);
     assert.equal(mod.state.models, null);
+    assert.equal(mod.state.modelHealth, null);
     assert.equal(mod.state.balance, null);
     // 上下文缓存清空后 renderStatus 会立刻排一次重算：预算可能已同步回填，
     // 但旧账号的用量不得残留。
@@ -1901,8 +2981,9 @@ test('H3/H4: account switch clears cached keys/models/balance and refetches', as
     await settle();
     assert.ok(keysCalls > before.keys, 'keys refetched');
     assert.ok(modelsCalls > before.models, 'models refetched');
+    assert.ok(modelHealthCalls > before.health, 'model health refetched');
     assert.ok(balanceCalls > before.balance, 'balance refetched');
-    assert.ok(mod.state.keys && mod.state.models && mod.state.balance);
+    assert.ok(mod.state.keys && mod.state.models && mod.state.balance && mod.state.modelHealth);
     assert.equal(mod.state.authIdentity, 'bob');
 });
 
@@ -1930,6 +3011,103 @@ test('H4: an in-flight response from the previous account generation is discarde
     await settle();
     assert.equal(mod.state.keys.keys[0].name, '默认 key');
     assert.equal(mod.state.keysError, null);
+});
+
+test('same-username rebind clears a stale health error before the new data lands', async () => {
+    resetAll();
+    queryFixtures.status = statusPayload();
+    await mod.refreshStatus();
+    await settle();
+    // 先让一次健康请求失败，旧绑定留下一条错误。
+    queryFixtures.modelHealthError = {
+        status: 502,
+        code: 'upstream_unavailable',
+        message: '暂时不可用',
+    };
+    await mod.refreshModelHealth();
+    await settle();
+    assert.ok(mod.state.modelHealthError);
+
+    // 新代际的健康数据用闸门挂住，才能观察「旧错误已清、新数据尚未取回」的中间态。
+    const gate = makeDeferred();
+    const freshHealth = { ...defaultQueryFixtures().modelHealth, auth_generation: TEST_GENERATION_B };
+    queryFixtures.modelHealthDeferred = [{ promise: gate.promise, value: freshHealth }];
+    queryFixtures.status = { ...statusPayload(), auth_generation: TEST_GENERATION_B };
+    queryFixtures.summary = summaryPayload(TEST_GENERATION_B);
+    await mod.refreshStatus();
+    assert.equal(mod.state.modelHealthError, null, '重绑后旧健康错误立即清空');
+    await settle();
+    gate.resolve();
+    await settle();
+    assert.equal(mod.state.modelHealthError, null);
+    assert.ok(mod.state.modelHealth, '新代际健康数据必须能重新取回');
+});
+
+test('same-username rebind clears health and a late old-generation response cannot restore it', async () => {
+    resetAll();
+    queryFixtures.status = statusPayload();
+    await mod.refreshStatus();
+    await settle();
+    assert.ok(mod.state.modelHealth);
+    assert.equal(modelOption('model-a').textContent, 'model-a（当前模型 · 98%）');
+
+    const staleGate = makeDeferred();
+    const staleHealth = {
+        auth_generation: TEST_GENERATION_A,
+        items: [{
+            name: 'stale-health-model',
+            success_rate: '1.00',
+            sample_count: 999,
+            ttft_ms_p50: 1,
+            tps_p50: 1,
+            last_observed_at: '2026-12-15T00:00:00Z',
+        }],
+    };
+    queryFixtures.modelHealthDeferred = [{ promise: staleGate.promise, value: staleHealth }];
+    const pendingOldHealth = mod.refreshModelHealth();
+    await settle();
+    assert.equal(mod.state.modelHealthPending, true);
+
+    // username 不变，代际 A → B：清缓存、释放 pending，并立即取得 B 的数据。
+    queryFixtures.status = { ...statusPayload(), auth_generation: TEST_GENERATION_B };
+    queryFixtures.summary = summaryPayload(TEST_GENERATION_B);
+    // 新代际的健康数据换一个成功率（87% 而非旧的 98%），与旧响应可区分；
+    // 用闸门挂住，才能观察「旧缓存已清、新数据尚未取回」的中间态。
+    const freshGate = makeDeferred();
+    const freshHealth = {
+        auth_generation: TEST_GENERATION_B,
+        items: [{
+            name: 'model-a',
+            success_rate: '0.87',
+            sample_count: 3,
+            ttft_ms_p50: 120,
+            tps_p50: 9.5,
+            last_observed_at: '2026-12-16T00:00:00Z',
+        }],
+    };
+    queryFixtures.modelHealthDeferred = [{ promise: freshGate.promise, value: freshHealth }];
+    await mod.refreshStatus();
+    // 重绑分支必须当场清掉旧缓存，而不是等新响应回来覆盖。
+    assert.equal(mod.state.modelHealth, null, '重绑后旧健康缓存立即清空');
+    assert.equal(mod.state.modelHealthError, null, '重绑后旧健康错误立即清空');
+    await settle();
+    assert.equal(mod.state.modelHealthPending, true, '新代际健康请求已发出');
+    freshGate.resolve();
+    await settle();
+    assert.ok(mod.state.modelHealth, '新代际健康数据必须能重新取回');
+    assert.equal(mod.state.modelHealthPending, false);
+    assert.equal(mod.els.modelHealthRefresh.disabled, false);
+    assert.equal(modelOption('model-a').textContent, 'model-a（当前模型 · 87%）');
+    assert.equal(textOf(mod.els.modelHealthRows).includes('stale-health-model'), false);
+
+    // A 的请求现在才结束：本地世代守卫应先返回，不能覆盖 B，也不能锁死按钮。
+    staleGate.resolve();
+    await pendingOldHealth;
+    await settle();
+    assert.equal(mod.state.modelHealthPending, false);
+    assert.equal(mod.state.modelHealth.items[0].name, 'model-a');
+    assert.equal(modelOption('model-a').textContent, 'model-a（当前模型 · 87%）');
+    assert.equal(textOf(mod.els.modelHealthRows).includes('stale-health-model'), false);
 });
 
 
@@ -3251,6 +4429,7 @@ test('a model catalog refresh keeps the select closed so a stale entry cannot be
     await mod.refreshModels();
     await settle();
     assert.equal(mod.els.modelsSelect.disabled, false, '目录就绪时下拉可用');
+    assert.equal(mod.els.popover.modelSelect.disabled, false, '目录就绪时浮层下拉同样可用');
 
     const gate = makeDeferred();
     queryFixtures.modelsDeferred = [{
@@ -3261,17 +4440,654 @@ test('a model catalog refresh keeps the select closed so a stale entry cannot be
     await settle();
     assert.equal(mod.state.modelsPending, true, '刷新在途');
     assert.equal(mod.els.modelsSelect.disabled, true, '在途时下拉必须关闭');
+    assert.equal(mod.els.popover.modelSelect.disabled, true, '在途时浮层下拉同样关闭');
     assert.equal(mod.els.modelsReapply.disabled, true, '在途时按钮同样关闭');
 
     // 期间一次普通渲染（例如 /status 周期刷新）不得把它打开。
     mod.renderModels();
     assert.equal(mod.els.modelsSelect.disabled, true, '渲染不得越过在途状态放开下拉');
+    assert.equal(mod.els.popover.modelSelect.disabled, true, '渲染不得越过在途状态放开浮层下拉');
+
+    // 即使程序化派发 change，在途时面板与浮层都不得打开确认弹窗或提交旧目录条目。
+    if (mod.modelDialog.open) mod.modelDialog.close();
+    for (const select of [mod.els.modelsSelect, mod.els.popover.modelSelect]) {
+        select.value = 'model-b';
+        for (const handler of select.listeners.change || []) {
+            handler({ target: select });
+        }
+        assert.equal(mod.modelDialog.open, false, '在途时 change 不得弹确认弹窗');
+    }
+    assert.equal(applyCalls.length, 0, '在途时 change 不得请求 /apply-model');
 
     gate.resolve();
     await pending;
     await settle();
     assert.equal(mod.els.modelsSelect.disabled, false, '刷新落定后恢复');
+    assert.equal(mod.els.popover.modelSelect.disabled, false, '刷新落定后浮层下拉恢复');
     assert.equal(modelOption('model-b'), null, '目录已按新响应替换');
+    assert.equal(
+        mod.els.popover.modelSelect.children.find((option) => option.value === 'model-b') || null,
+        null,
+        '浮层目录同步替换，不保留旧条目',
+    );
+});
+
+test('opening the popover only refreshes status, not the shared rate-limited queries', async () => {
+    // /models、/balance、/account-summary 与 /keys 共用 60 次/分限流；
+    // 反复开合浮层不应每次把三个查询都打一遍，打开只刷新 /status。
+    resetAll();
+    mod.closePopover(false);
+    queryFixtures.status = statusPayload();
+    await mod.refreshStatus();
+    await settle();
+    await Promise.all([mod.refreshModels(), mod.refreshBalance(), mod.refreshAccountSummary()]);
+    await settle();
+    await settle();
+    const before = {
+        status: statusCalls,
+        models: modelsCalls,
+        balance: balanceCalls,
+        summary: summaryCalls,
+    };
+    mod.openPopover();
+    await settle();
+    await settle();
+    assert.equal(statusCalls, before.status + 1, '打开浮层刷新一次 /status');
+    assert.equal(modelsCalls, before.models, '打开浮层不重拉模型目录');
+    assert.equal(balanceCalls, before.balance, '打开浮层不重拉余额');
+    assert.equal(summaryCalls, before.summary, '打开浮层不重拉摘要');
+    assert.equal(mod.els.popover.root.hidden, false, '浮层已打开');
+    assert.equal(mod.els.quick.getAttribute('aria-expanded'), 'true', '打开后快捷按钮标记已展开');
+    assert.equal(
+        mod.els.popover.status.textContent,
+        mod.els.statusLine.textContent,
+        '浮层状态与面板状态同源',
+    );
+    assert.equal(
+        mod.els.popover.quotaValue.textContent,
+        mod.els.quotaPreviewValue.textContent,
+        '浮层额度与面板摘要同源',
+    );
+    assert.equal(
+        mod.els.popover.modelsNote.textContent,
+        mod.els.modelsNote.textContent,
+        '浮层模型说明与面板一致',
+    );
+
+    const refreshBefore = {
+        status: statusCalls,
+        models: modelsCalls,
+        balance: balanceCalls,
+        summary: summaryCalls,
+    };
+    mod.els.popover.refresh.click();
+    await settle();
+    await settle();
+    assert.equal(statusCalls, refreshBefore.status + 1, '刷新按钮刷新状态');
+    assert.equal(modelsCalls, refreshBefore.models + 1, '刷新按钮刷新模型目录');
+    assert.equal(balanceCalls, refreshBefore.balance + 1, '刷新按钮刷新余额');
+    assert.equal(summaryCalls, refreshBefore.summary + 1, '刷新按钮刷新摘要');
+    assert.equal(mod.els.popover.refresh.disabled, false, '刷新完成后按钮恢复');
+
+    mod.closePopover(false);
+    mod.stopStatusRefresh();
+});
+
+test('refreshStatus syncs the loading line to the popover while /status is in flight', async () => {
+    resetAll();
+    await mod.refreshStatus();
+    await settle();
+    mod.openPopover();
+    await settle();
+    assert.equal(mod.els.popover.status.textContent, mod.els.statusLine.textContent);
+
+    const gate = makeDeferred();
+    queryFixtures.statusDeferred = [{ promise: gate.promise, value: statusPayload() }];
+    const pending = mod.refreshStatus();
+    await settle();
+    assert.equal(mod.els.statusLine.textContent, '正在读取插件状态…');
+    assert.equal(mod.els.popover.status.textContent, '正在读取插件状态…', '状态在途时浮层同步加载文案');
+    gate.resolve();
+    await pending;
+    await settle();
+    assert.equal(mod.els.popover.status.textContent, mod.els.statusLine.textContent, '状态返回后浮层恢复同步');
+    assert.equal(mod.els.statusLine.textContent.includes('正在读取'), false);
+    mod.closePopover(false);
+    mod.stopStatusRefresh();
+});
+
+test('popover model selection goes through the confirm dialog and /apply-model', async () => {
+    resetAll();
+    ctx.chatCompletionSettings.chat_completion_source = 'openai';
+    await mod.refreshStatus();
+    await settle();
+    await mod.refreshModels();
+    await settle();
+    mod.openPopover();
+    await settle();
+    const select = mod.els.popover.modelSelect;
+    assert.equal(select.disabled, false, '浮层下拉可用');
+    const before = applyCalls.length;
+    select.value = 'model-a';
+    for (const handler of select.listeners.change || []) handler({ target: select });
+    assert.equal(mod.modelDialog.open, true, '浮层选模型仍需确认弹窗');
+    mod.modelDialogConfirm.click();
+    await settle();
+    assert.equal(applyCalls.length, before + 1, '确认后请求 /apply-model');
+    assert.deepEqual(applyCalls[applyCalls.length - 1], { model: 'model-a', switchSource: true });
+    assert.equal(ctx.chatCompletionSettings.custom_model, 'model-a');
+    assert.equal(mod.els.popover.root.hidden, false, '确认后浮层保持打开');
+    assert.equal(select.value, 'model-a', '浮层下拉同步到新模型');
+    mod.closePopover(false);
+    mod.stopStatusRefresh();
+});
+
+test('refreshPopover locks the model select during /status until the catalog refresh completes', async () => {
+    // 刷新按钮的 /status 阶段也属于刷新操作：浮层下拉必须锁定，不能在这段等待
+    // 窗口内选中随后可能被新目录移除的模型。确认入口对 pending 也有兜底。
+    resetAll();
+    ctx.chatCompletionSettings.chat_completion_source = 'custom';
+    ctx.chatCompletionSettings.custom_url = 'https://user.example/v1';
+    ctx.chatCompletionSettings.custom_model = 'user-model';
+    queryFixtures.status = statusPayload();
+    queryFixtures.models = {
+        items: [
+            { name: 'model-a', protocol_faces: ['chat'] },
+            { name: 'model-b', protocol_faces: ['chat'] },
+        ],
+    };
+    await mod.refreshStatus();
+    await settle();
+    await mod.refreshModels();
+    await settle();
+    mod.openPopover();
+    await settle();
+    assert.equal(mod.els.popover.modelSelect.disabled, false, '目录就绪时浮层下拉可用');
+
+    const statusGate = makeDeferred();
+    const modelsGate = makeDeferred();
+    queryFixtures.statusDeferred = [{ promise: statusGate.promise, value: statusPayload() }];
+    queryFixtures.modelsDeferred = [{
+        promise: modelsGate.promise,
+        value: { items: [{ name: 'model-a', protocol_faces: ['chat'] }] },
+    }];
+    const refreshing = mod.refreshPopover();
+    await settle();
+    assert.equal(mod.state.popoverRefreshPending, true, '刷新操作在途');
+    assert.equal(mod.state.modelsPending, false, '/status 在途时目录刷新尚未开始');
+    assert.equal(mod.els.popover.refresh.disabled, true, '刷新按钮禁用');
+    assert.equal(mod.els.popover.modelSelect.disabled, true, '/status 阶段浮层下拉已锁定');
+
+    // 即使强行派发 change，也不得打开确认弹窗或写设置。
+    mod.els.popover.modelSelect.value = 'model-b';
+    for (const handler of mod.els.popover.modelSelect.listeners.change || []) {
+        handler({ target: mod.els.popover.modelSelect });
+    }
+    assert.equal(mod.modelDialog.open, false, '/status 在途的 change 不得打开确认弹窗');
+    assert.equal(applyCalls.length, 0);
+    assert.equal(saveCount, 0);
+
+    statusGate.resolve();
+    await settle();
+    assert.equal(mod.state.modelsPending, true, '目录刷新开始在途');
+    assert.equal(mod.els.popover.modelSelect.disabled, true, '目录刷新在途下拉仍锁定');
+
+    modelsGate.resolve();
+    await refreshing;
+    await settle();
+    assert.equal(mod.state.popoverRefreshPending, false, '刷新操作落定');
+    assert.equal(mod.state.modelsPending, false, '目录刷新落定');
+    assert.equal(mod.els.popover.refresh.disabled, false, '刷新按钮恢复');
+    assert.equal(mod.els.popover.modelSelect.disabled, false, '刷新完成后下拉恢复');
+    assert.equal(modelOption('model-b'), null, '新目录已移除 model-b');
+    assert.equal(
+        mod.els.popover.modelSelect.children.find((option) => option.value === 'model-b') || null,
+        null,
+        '浮层目录同步移除 model-b',
+    );
+    mod.closePopover(false);
+    mod.stopStatusRefresh();
+});
+
+test('an open confirm dialog cannot submit across a catalog refresh', async () => {
+    // 后台目录刷新可能发生在确认弹窗已打开之后：在途与移除后确认都必须拦截。
+    resetAll();
+    ctx.chatCompletionSettings.chat_completion_source = 'custom';
+    ctx.chatCompletionSettings.custom_url = 'https://user.example/v1';
+    ctx.chatCompletionSettings.custom_model = 'user-model';
+    queryFixtures.models = {
+        items: [
+            { name: 'model-a', protocol_faces: ['chat'] },
+            { name: 'model-b', protocol_faces: ['chat'] },
+        ],
+    };
+    await mod.refreshStatus();
+    await settle();
+    await mod.refreshModels();
+    await settle();
+    mod.openPopover();
+    await settle();
+    const select = mod.els.popover.modelSelect;
+    select.value = 'model-b';
+    for (const handler of select.listeners.change || []) handler({ target: select });
+    assert.equal(mod.modelDialog.open, true, '旧目录条目打开确认弹窗');
+    const beforeSave = saveCount;
+
+    const modelsGate = makeDeferred();
+    queryFixtures.modelsDeferred = [{
+        promise: modelsGate.promise,
+        value: { items: [{ name: 'model-a', protocol_faces: ['chat'] }] },
+    }];
+    const pending = mod.refreshModels();
+    await settle();
+    assert.equal(mod.state.modelsPending, true, '目录刷新在途');
+
+    // 在途时确认：不得写设置、不得请求 /apply-model，弹窗保留可重试。
+    mod.modelDialogConfirm.click();
+    await settle();
+    assert.equal(applyCalls.length, 0, '在途时确认不得请求 /apply-model');
+    assert.equal(saveCount, beforeSave, '在途时确认不得写设置');
+    assert.equal(ctx.chatCompletionSettings.custom_model, 'user-model', 'Custom 模型保持原值');
+    assert.ok(lastToast('warning').message.includes('正在刷新'), '提示等待目录刷新');
+    assert.equal(mod.modelDialogConfirm.disabled, false, '确认按钮恢复可重试');
+    assert.equal(mod.modelDialog.open, true, '等待刷新时弹窗保留');
+
+    // 新目录移除 model-b；刷新落定后再确认仍必须拦截。
+    modelsGate.resolve();
+    await pending;
+    await settle();
+    assert.equal(mod.state.modelsPending, false, '目录刷新落定');
+    assert.equal(modelOption('model-b'), null, '新目录已移除 model-b');
+    mod.modelDialogConfirm.click();
+    await settle();
+    assert.equal(applyCalls.length, 0, '已移除模型确认不得请求 /apply-model');
+    assert.equal(saveCount, beforeSave, '已移除模型确认不得写设置');
+    assert.equal(ctx.chatCompletionSettings.custom_model, 'user-model');
+    assert.equal(mod.modelDialog.open, false, '已移除模型的确认弹窗关闭');
+    assert.ok(lastToast('warning').message.includes('不在当前目录'), '提示模型已不在目录');
+    mod.closePopover(false);
+    mod.stopStatusRefresh();
+});
+
+test('a catalog fetch failure is reported as catalog unavailable, not model removal', async () => {
+    resetAll();
+    ctx.chatCompletionSettings.chat_completion_source = 'custom';
+    ctx.chatCompletionSettings.custom_url = 'https://user.example/v1';
+    ctx.chatCompletionSettings.custom_model = 'user-model';
+    queryFixtures.models = {
+        items: [
+            { name: 'model-a', protocol_faces: ['chat'] },
+            { name: 'model-b', protocol_faces: ['chat'] },
+        ],
+    };
+    await mod.refreshStatus();
+    await settle();
+    await mod.refreshModels();
+    await settle();
+    mod.openPopover();
+    await settle();
+    const select = mod.els.popover.modelSelect;
+    select.value = 'model-b';
+    for (const handler of select.listeners.change || []) handler({ target: select });
+    assert.equal(mod.modelDialog.open, true);
+
+    queryFixtures.modelsFail = 502;
+    await mod.refreshModels();
+    await settle();
+    assert.equal(mod.state.models, null, '目录请求失败清空旧目录');
+    assert.ok(mod.state.modelsError, '记录目录错误');
+    const beforeSave = saveCount;
+    mod.modelDialogConfirm.click();
+    await settle();
+    assert.equal(applyCalls.length, 0, '目录不可用时不得请求 /apply-model');
+    assert.equal(saveCount, beforeSave, '目录不可用时不得写设置');
+    assert.equal(ctx.chatCompletionSettings.custom_model, 'user-model');
+    assert.equal(mod.modelDialog.open, false, '目录不可用时关闭确认弹窗');
+    const warning = lastToast('warning').message;
+    assert.ok(warning.includes('模型目录暂不可用'), `提示目录不可用：${warning}`);
+    assert.equal(warning.includes('不在当前目录'), false, '不得误报模型被移除');
+    mod.closePopover(false);
+    mod.stopStatusRefresh();
+});
+
+test('a dialog spanning logout is rejected with a login-changed message', async () => {
+    resetAll();
+    ctx.chatCompletionSettings.chat_completion_source = 'custom';
+    ctx.chatCompletionSettings.custom_url = 'https://user.example/v1';
+    ctx.chatCompletionSettings.custom_model = 'user-model';
+    queryFixtures.models = {
+        items: [
+            { name: 'model-a', protocol_faces: ['chat'] },
+            { name: 'model-b', protocol_faces: ['chat'] },
+        ],
+    };
+    await mod.refreshStatus();
+    await settle();
+    await mod.refreshModels();
+    await settle();
+    mod.openPopover();
+    await settle();
+    const select = mod.els.popover.modelSelect;
+    select.value = 'model-b';
+    for (const handler of select.listeners.change || []) handler({ target: select });
+    assert.equal(mod.modelDialog.open, true);
+
+    queryFixtures.status = { ...statusPayload(), state: 'not_connected' };
+    await mod.refreshStatus();
+    await settle();
+    const beforeSave = saveCount;
+    mod.modelDialogConfirm.click();
+    await settle();
+    assert.equal(applyCalls.length, 0, '登出后确认不得请求 /apply-model');
+    assert.equal(saveCount, beforeSave, '登出后确认不得写设置');
+    assert.equal(mod.modelDialog.open, false, '登出后确认关闭弹窗');
+    const warning = lastToast('warning').message;
+    assert.ok(warning.includes('登录状态已变化'), `提示登录状态变化：${warning}`);
+    mod.closePopover(false);
+    mod.stopStatusRefresh();
+    // resetAll 不重置 state.status；恢复默认已授权状态，避免污染后续用例。
+    queryFixtures.status = statusPayload();
+    await mod.refreshStatus();
+    await settle();
+});
+
+test('a catalog change during the settings save rolls back and never calls /apply-model', async () => {
+    resetAll();
+    ctx.chatCompletionSettings.chat_completion_source = 'custom';
+    ctx.chatCompletionSettings.custom_url = 'https://user.example/v1';
+    ctx.chatCompletionSettings.custom_model = 'user-model';
+    globalThis.document.nativeInputs.custom_api_url_text.value = 'https://user.example/v1';
+    globalThis.document.nativeInputs.custom_model_id.value = 'user-model';
+    await mod.refreshModels();
+    await settle();
+    const beforeSave = saveCount;
+    const saveGate = makeDeferred();
+    queryFixtures.saveGate = saveGate.promise;
+    queryFixtures.models = { items: [{ name: 'model-b', protocol_faces: ['chat'] }] };
+    modelRow('model-a').click();
+    mod.modelDialogConfirm.click();
+    await settle();
+    assert.equal(applyCalls.length, 0);
+    assert.equal(ctx.chatCompletionSettings.custom_model, 'model-a', '保存前已写入待接入模型');
+
+    // 保存挂起期间新目录完成刷新，model-a 被移除。
+    await mod.refreshModels();
+    await settle();
+    assert.equal(mod.state.modelsPending, false);
+    assert.equal(modelOption('model-a'), null);
+    // 模拟原生展示控件停在本次待接入值，回滚必须把它们同步回快照。
+    globalThis.document.nativeInputs.custom_api_url_text.value = 'https://api.apercus.ai/v1';
+    globalThis.document.nativeInputs.custom_model_id.value = 'model-a';
+
+    saveGate.resolve();
+    await settle();
+    assert.equal(applyCalls.length, 0, '保存后复核发现模型已移除，不请求 /apply-model');
+    assert.equal(ctx.chatCompletionSettings.custom_url, 'https://user.example/v1');
+    assert.equal(ctx.chatCompletionSettings.custom_model, 'user-model');
+    assert.equal(globalThis.document.nativeInputs.custom_api_url_text.value, 'https://user.example/v1');
+    assert.equal(globalThis.document.nativeInputs.custom_model_id.value, 'user-model');
+    assert.equal(saveCount, beforeSave + 2, '第一次保存 + 回滚落盘');
+    assert.equal(mod.modelDialog.open, false, '不可接入时关闭确认弹窗');
+    assert.ok(lastToast('warning').message.includes('不在当前目录'));
+    assert.ok(lastToast('warning').message.includes('已恢复原 Custom 设置'));
+});
+
+test('a catalog refresh still pending after the settings save rolls back and keeps the dialog open', async () => {
+    resetAll();
+    ctx.chatCompletionSettings.chat_completion_source = 'custom';
+    ctx.chatCompletionSettings.custom_url = 'https://user.example/v1';
+    ctx.chatCompletionSettings.custom_model = 'user-model';
+    await mod.refreshModels();
+    await settle();
+    const beforeSave = saveCount;
+    const saveGate = makeDeferred();
+    const modelsGate = makeDeferred();
+    queryFixtures.saveGate = saveGate.promise;
+    queryFixtures.modelsDeferred = [{
+        promise: modelsGate.promise,
+        value: { items: [{ name: 'model-b', protocol_faces: ['chat'] }] },
+    }];
+    modelRow('model-a').click();
+    mod.modelDialogConfirm.click();
+    await settle();
+    const refreshing = mod.refreshModels();
+    await settle();
+    assert.equal(mod.state.modelsPending, true);
+
+    saveGate.resolve();
+    await settle();
+    assert.equal(applyCalls.length, 0, '目录仍在刷新时不请求 /apply-model');
+    assert.equal(ctx.chatCompletionSettings.custom_model, 'user-model');
+    assert.equal(ctx.chatCompletionSettings.custom_url, 'https://user.example/v1');
+    assert.equal(saveCount, beforeSave + 2, '第一次保存 + 回滚落盘');
+    assert.equal(mod.modelDialog.open, true, '刷新在途时保留弹窗等待重试');
+    assert.equal(mod.modelDialogConfirm.disabled, false);
+    assert.ok(lastToast('warning').message.includes('模型目录正在刷新'));
+    assert.ok(lastToast('warning').message.includes('已恢复原 Custom 设置'));
+
+    modelsGate.resolve();
+    await refreshing;
+    await settle();
+    assert.equal(mod.state.modelsPending, false);
+    mod.modelDialogConfirm.click();
+    await settle();
+    assert.equal(applyCalls.length, 0, '新目录已移除该模型，重试仍被拦截');
+    assert.equal(mod.modelDialog.open, false);
+    assert.ok(lastToast('warning').message.includes('不在当前目录'));
+});
+
+test('a render during a pending catalog refresh keeps the loading note in panel and popover', async () => {
+    resetAll();
+    await mod.refreshStatus();
+    await settle();
+    await mod.refreshModels();
+    await settle();
+    mod.openPopover();
+    await settle();
+    const gate = makeDeferred();
+    queryFixtures.modelsDeferred = [{
+        promise: gate.promise,
+        value: { items: [{ name: 'model-a', protocol_faces: ['chat'] }] },
+    }];
+    const pending = mod.refreshModels();
+    await settle();
+    assert.equal(mod.state.modelsPending, true);
+    assert.equal(mod.els.modelsNote.textContent, '正在读取模型目录…');
+    assert.equal(mod.els.popover.modelsNote.textContent, '正在读取模型目录…');
+
+    // 周期 /status 或直接 renderModels 在刷新在途时重画，不得用旧目录数量覆盖加载提示。
+    mod.renderStatus();
+    assert.equal(mod.state.modelsPending, true);
+    assert.equal(mod.els.modelsNote.textContent, '正在读取模型目录…');
+    assert.equal(mod.els.modelsNote.className.includes('ag-warn'), false);
+    assert.equal(mod.els.modelsSelect.disabled, true);
+    assert.equal(mod.els.popover.modelsNote.textContent, '正在读取模型目录…');
+    assert.equal(mod.els.popover.modelSelect.disabled, true);
+    mod.renderModels();
+    assert.equal(mod.els.modelsNote.textContent, '正在读取模型目录…');
+    assert.equal(mod.els.popover.modelsNote.textContent, '正在读取模型目录…');
+
+    gate.resolve();
+    await pending;
+    await settle();
+    assert.equal(mod.state.modelsPending, false);
+    assert.ok(mod.els.modelsNote.textContent.includes('共 1 条'));
+    assert.ok(mod.els.popover.modelsNote.textContent.includes('共 1 条'));
+    mod.closePopover(false);
+    mod.stopStatusRefresh();
+});
+
+test('an empty old catalog shows the loading placeholder while a refresh is pending', async () => {
+    resetAll();
+    ctx.chatCompletionSettings.chat_completion_source = 'custom';
+    ctx.chatCompletionSettings.custom_url = 'https://user.example/v1';
+    ctx.chatCompletionSettings.custom_model = 'user-model';
+    await mod.refreshStatus();
+    await settle();
+    queryFixtures.models = { items: [] };
+    await mod.refreshModels();
+    await settle();
+    mod.openPopover();
+    await settle();
+    const gate = makeDeferred();
+    queryFixtures.modelsDeferred = [{
+        promise: gate.promise,
+        value: { items: [{ name: 'model-a', protocol_faces: ['chat'] }] },
+    }];
+    const pending = mod.refreshModels();
+    await settle();
+    mod.renderModels();
+    const panelPlaceholder = mod.els.modelsSelect.children.find((option) => option.value === '');
+    const popoverPlaceholder = mod.els.popover.modelSelect.children.find((option) => option.value === '');
+    assert.ok(panelPlaceholder, '面板有空目录占位');
+    assert.equal(panelPlaceholder.textContent, '正在读取模型目录…', '面板空目录在途占位用读取文案');
+    assert.ok(popoverPlaceholder, '浮层有空目录占位');
+    assert.equal(popoverPlaceholder.textContent, '正在读取模型目录…', '浮层空目录在途占位用读取文案');
+
+    gate.resolve();
+    await pending;
+    await settle();
+    assert.equal(mod.state.modelsPending, false);
+    mod.closePopover(false);
+    mod.stopStatusRefresh();
+});
+
+test('positionPopover flips below the input bar when there is not enough space above', async () => {
+    resetAll();
+    mod.els.popover.root.hidden = false;
+    const quick = mod.els.quick;
+    let rect = { top: 10, bottom: 60, left: 0, right: 100, width: 100, height: 50 };
+    quick.getBoundingClientRect = () => rect;
+    try {
+        mod.positionPopover();
+        assert.equal(mod.els.popover.root.style.top, '68px', '输入栏贴近顶部时翻到下方');
+        assert.equal(mod.els.popover.root.style.bottom, 'auto');
+        assert.equal(mod.els.popover.root.style.maxHeight, '504px', '低于 70vh 时受 70vh 约束');
+
+        // 上方空间不足但下方更大：翻到下方并按下方可用空间收紧。
+        rect = { top: 40, bottom: 300, left: 0, right: 100, width: 100, height: 260 };
+        mod.positionPopover();
+        assert.equal(mod.els.popover.root.style.top, '308px');
+        assert.equal(mod.els.popover.root.style.maxHeight, '400px');
+
+        // 默认底部输入栏：向上展开，max-height 不超过 70vh。
+        rect = { top: 650, bottom: 700, left: 0, right: 100, width: 100, height: 50 };
+        mod.positionPopover();
+        assert.equal(mod.els.popover.root.style.top, 'auto', '空间足够时回到输入栏上方');
+        assert.equal(mod.els.popover.root.style.bottom, '78px');
+        assert.equal(mod.els.popover.root.style.maxHeight, '504px');
+
+        // 没有布局信息时使用兜底 bottom。
+        delete quick.getBoundingClientRect;
+        mod.positionPopover();
+        assert.equal(mod.els.popover.root.style.bottom, '72px');
+        assert.equal(mod.els.popover.root.style.maxHeight, '504px');
+    } finally {
+        delete quick.getBoundingClientRect;
+        mod.els.popover.root.hidden = true;
+    }
+});
+
+test('pointerdown outside closes the popover; inside and the quick button do not', async () => {
+    resetAll();
+    mod.openPopover();
+    await settle();
+    const pointerdown = globalThis.document.listeners.pointerdown || [];
+    assert.equal(pointerdown.length, 1, '打开浮层注册 pointerdown');
+    pointerdown[0].handler({ target: mod.els.popover.status });
+    assert.equal(mod.els.popover.root.hidden, false, '点击浮层内部不关闭');
+    pointerdown[0].handler({ target: mod.els.quick });
+    assert.equal(mod.els.popover.root.hidden, false, '点击快捷按钮由 click 处理，pointerdown 不抢关');
+    pointerdown[0].handler({ target: mod.els.panel });
+    assert.equal(mod.els.popover.root.hidden, true, '点击外部关闭浮层');
+    assert.equal(mod.els.quick.getAttribute('aria-expanded'), 'false');
+    assert.equal((globalThis.document.listeners.pointerdown || []).length, 0, '关闭后移除 pointerdown 监听');
+    assert.equal((windowListeners.keydown || []).length, 0, '关闭后移除 keydown 监听');
+    mod.stopStatusRefresh();
+});
+
+test('the popover full-panel button closes the popover and opens the panel refresh', async () => {
+    resetAll();
+    mod.openPopover();
+    await settle();
+    const beforeStatus = statusCalls;
+    const root = mod.els.popover.root;
+    const foot = root.children[root.children.length - 1];
+    const panelButton = foot.children.find((child) => child.textContent === '完整面板');
+    assert.ok(panelButton, '悬浮窗有完整面板按钮');
+    panelButton.click();
+    await settle();
+    assert.equal(mod.els.popover.root.hidden, true, '点击完整面板关闭悬浮窗');
+    assert.equal(mod.els.quick.getAttribute('aria-expanded'), 'false');
+    assert.ok(statusCalls > beforeStatus, '完整面板打开触发状态刷新');
+    assert.equal((windowListeners.keydown || []).length, 0, '关闭后清理 keydown 监听');
+    assert.equal((globalThis.document.listeners.pointerdown || []).length, 0, '关闭后清理 pointerdown 监听');
+    mod.stopStatusRefresh();
+});
+
+test('closing the popover with its close button returns focus to the quick button', async () => {
+    resetAll();
+    mod.openPopover();
+    await settle();
+    let focused = false;
+    const originalFocus = mod.els.quick.focus;
+    mod.els.quick.focus = () => { focused = true; };
+    try {
+        mod.els.popover.close.click();
+        assert.equal(mod.els.popover.root.hidden, true, '关闭按钮收起浮层');
+        assert.equal(mod.els.quick.getAttribute('aria-expanded'), 'false');
+        assert.equal(focused, true, '关闭后焦点回到快捷按钮');
+        assert.equal((windowListeners.keydown || []).length, 0);
+        assert.equal((globalThis.document.listeners.pointerdown || []).length, 0);
+    } finally {
+        mod.els.quick.focus = originalFocus;
+        mod.stopStatusRefresh();
+    }
+});
+
+test('popover Escape handling is capture-phase on window and cleaned up on close', async () => {
+    resetAll();
+    if (mod.modelDialog.open) mod.modelDialog.close();
+    mod.openPopover();
+    await settle();
+    const keydown = windowListeners.keydown || [];
+    assert.equal(keydown.length, 1, '打开浮层注册一个 window keydown 监听');
+    assert.equal(keydown[0].capture, true, '必须用捕获阶段，抢在 ST 的 document 处理之前');
+    assert.equal((globalThis.document.listeners.keydown || []).length, 0, '浮层不往 document 挂 keydown');
+    const pointerdown = globalThis.document.listeners.pointerdown || [];
+    assert.equal(pointerdown.length, 1, '打开浮层注册一个 document pointerdown 监听');
+    assert.equal(pointerdown[0].capture, true, 'pointerdown 用捕获阶段以处理点外部');
+    assert.equal((windowListeners.resize || []).length, 1, '打开浮层注册 resize 监听');
+
+    // 确认弹窗打开时 Escape 必须留给弹窗，不能顺手关掉浮层。
+    mod.modelDialog.showModal();
+    let preventedWhileDialog = false;
+    let stoppedWhileDialog = false;
+    keydown[0].handler({
+        key: 'Escape',
+        preventDefault() { preventedWhileDialog = true; },
+        stopPropagation() { stoppedWhileDialog = true; },
+    });
+    assert.equal(mod.els.popover.root.hidden, false, '弹窗打开时 Escape 不关闭浮层');
+    assert.equal(preventedWhileDialog, false, '弹窗打开时不拦截 Escape 默认行为');
+    assert.equal(stoppedWhileDialog, false, '弹窗打开时不吞掉 Escape');
+    assert.equal((windowListeners.keydown || []).length, 1, '监听保持注册');
+    mod.modelDialog.close();
+
+    let prevented = false;
+    let stopped = false;
+    keydown[0].handler({
+        key: 'Escape',
+        preventDefault() { prevented = true; },
+        stopPropagation() { stopped = true; },
+    });
+    assert.equal(mod.els.popover.root.hidden, true, 'Escape 收起浮层');
+    assert.equal(prevented, true, 'Escape 阻止默认行为');
+    assert.equal(stopped, true, 'Escape 不继续传到 ST 的 document 监听');
+    assert.equal((windowListeners.keydown || []).length, 0, '关闭后移除 keydown 监听');
+    assert.equal((windowListeners.resize || []).length, 0, '关闭后移除 resize 监听');
+    assert.equal((globalThis.document.listeners.pointerdown || []).length, 0, '关闭后移除 pointerdown 监听');
+    mod.stopStatusRefresh();
 });
 
 test('a periodic status refresh that preempts the focus check still refreshes the summary', async () => {
@@ -3497,6 +5313,70 @@ test('quota preview falls back to the legacy weekly remaining when the summary i
     assert.equal(mod.els.balanceGroup.hidden, true);
 });
 
+test('the collapsed preview does not flash the legacy weekly remaining while the summary is loading', async () => {
+    // 摘要请求在途、余额先落地：旧钱包的「本周剩余」不是账权权威，不能先闪
+    // 出来再跳成摘要的 total_remaining。
+    resetAll();
+    queryFixtures.status = statusPayload();
+    const summaryGate = {};
+    summaryGate.promise = new Promise((resolve) => { summaryGate.resolve = resolve; });
+    queryFixtures.summaryDeferred = summaryGate.promise;
+    await mod.refreshStatus();
+    await settle();
+    // 保证有一笔摘要在途（refreshStatus 的自动刷新可能已经发起）。
+    void mod.refreshAccountSummary();
+    await mod.refreshBalance();
+    await settle();
+    assert.equal(mod.state.summaryPending, true, '摘要仍在加载');
+    assert.equal(mod.els.quotaPreviewLabel.textContent, '当前剩余额度');
+    assert.equal(mod.els.quotaPreviewValue.textContent, '尚未加载',
+        '摘要加载中显示既有占位文案');
+    assert.equal(mod.els.balanceGroup.hidden, true, '摘要加载中旧钱包明细组隐藏');
+    assert.equal(mod.els.popover.quotaLabel.textContent, mod.els.quotaPreviewLabel.textContent,
+        '悬浮窗同步收起态标签');
+    assert.equal(mod.els.popover.quotaValue.textContent, mod.els.quotaPreviewValue.textContent,
+        '悬浮窗同步收起态数值');
+
+    summaryGate.resolve();
+    await settle();
+    assert.equal(mod.els.quotaPreviewLabel.textContent, '当前剩余额度');
+    assert.equal(mod.els.quotaPreviewValue.textContent, '9.000000');
+});
+
+test('a degraded summary refresh keeps the legacy weekly remaining until it lands', async () => {
+    // 摘要一直不可用、一直回退旧钱包时，再次刷新不得先把回退值抹成
+    // 「尚未加载」再恢复——只在首次加载（还没有落定结果）时隐藏回退值。
+    resetAll();
+    queryFixtures.status = statusPayload();
+    queryFixtures.summaryStatus = 503;
+    queryFixtures.summary = { error: { code: 'quota_unavailable', message: '额度服务暂不可用' } };
+    await mod.refreshStatus();
+    await mod.refreshAccountSummary();
+    await mod.refreshBalance();
+    await settle();
+    assert.equal(mod.els.quotaPreviewLabel.textContent, '本周剩余');
+    assert.equal(mod.els.quotaPreviewValue.textContent, '2.500000');
+    assert.equal(mod.els.balanceGroup.hidden, false);
+
+    const summaryGate = {};
+    summaryGate.promise = new Promise((resolve) => { summaryGate.resolve = resolve; });
+    queryFixtures.summaryDeferred = summaryGate.promise;
+    const pending = mod.refreshAccountSummary();
+    // 余额与摘要并发刷新、余额先落地：这才是真实会触发重绘的时序。
+    await mod.refreshBalance();
+    await settle();
+    assert.equal(mod.state.summaryPending, true);
+    assert.equal(mod.els.quotaPreviewLabel.textContent, '本周剩余',
+        '降级态刷新期间继续显示已落定的回退值');
+    assert.equal(mod.els.quotaPreviewValue.textContent, '2.500000');
+    assert.equal(mod.els.balanceGroup.hidden, false, '降级态刷新期间明细组保持可见');
+
+    summaryGate.resolve();
+    await pending;
+    await settle();
+    assert.equal(mod.els.quotaPreviewLabel.textContent, '本周剩余');
+});
+
 test('a needs_refresh legacy snapshot is not promoted to the collapsed preview', async () => {
     // 旧账本跨周未刷新时，那些字段不是本周可调用余额；收起态只能显示
     // 「暂不可用」，原始值与警告留在展开明细里。
@@ -3700,6 +5580,29 @@ test('query responses carrying another generation never render in the stale tab'
     assert.equal(mod.state.keys, null, '代际不符的 Key 列表必须丢弃');
     assert.equal(textOf(mod.els.keysList).includes('另一个账号的 key'), false,
         '不得把新绑定的 Key 画在旧身份下');
+
+    queryFixtures.modelHealth = {
+        ...defaultQueryFixtures().modelHealth,
+        auth_generation: TEST_GENERATION_B,
+        items: [{
+            name: 'other-binding-health',
+            success_rate: '1.00',
+            sample_count: 10,
+            ttft_ms_p50: 1,
+            tps_p50: 1,
+            last_observed_at: '2026-12-15T00:00:00Z',
+        }],
+    };
+    const statusBeforeHealthStale = statusCalls;
+    await mod.refreshModelHealth();
+    await settle();
+    assert.ok(statusCalls > statusBeforeHealthStale, '代际不符必须触发 /status 复核');
+    assert.equal(mod.state.modelHealth, null, '代际不符的模型表现必须丢弃');
+    assert.equal(mod.state.modelHealthError, null);
+    assert.equal(textOf(mod.els.modelHealthRows).includes('other-binding-health'), false);
+    assert.equal(modelOption('model-a').textContent, 'model-a（当前模型）',
+        '代际不符时旧成功率也不得残留');
+    queryFixtures.modelHealth = defaultQueryFixtures().modelHealth;
 
     queryFixtures.models = {
         ...queryFixtures.models,

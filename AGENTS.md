@@ -19,7 +19,7 @@
 服务端只访问两类编译期常量目标（两个 host），禁止请求方覆盖：
 
 - 数据面 host `https://api.apercus.ai`：`/v1/chat/completions`（B2 规划转发，Bearer 当前 key）
-- 网关 host `https://gateway.apercus.ai`：`/api/connect/*`（连接授权：发起 / 轮询）、`/api/plugin/*`（查询面七端点（含退出登录））
+- 网关 host `https://gateway.apercus.ai`：`/api/connect/*`（连接授权：发起 / 轮询）、`/api/plugin/*`（查询面九端点（含退出登录））
 
 身份只取 SillyTavern 注入的当前用户目录（`req.user.directories`），不读请求体/查询参数/请求头里的 user id，也不回落到默认用户或共享凭据。
 

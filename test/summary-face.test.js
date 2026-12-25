@@ -9,6 +9,7 @@ const assert = require('node:assert/strict');
 const { ReadableStream } = require('node:stream/web');
 
 const { createCore } = require('../server/core.js');
+const { createSecretBindingAdapter } = require('../server/secrets-binding.js');
 
 const GEN_A = 'a'.repeat(32);
 const GEN_B = 'b'.repeat(32);
@@ -2323,4 +2324,386 @@ test('an empty envelope logout with uncertain custom ownership leaves no permane
     assert.equal(logout.json().custom_cleared, false);
     const status = await call(core.handlers.status, makeReq({ root: '/u/alice' }));
     assert.equal(status.json().state, 'not_connected');
+});
+
+// 真实 secrets-binding 适配器 + 简化 ST SecretManager：logout 回归用。
+// 条目数组模拟真实行为：delete(name,id) 删指定条目，删空后删命名空间，
+// 无 active 时重新激活第一条；getAllSecrets 返回全部条目（含 inactive）。
+function realBindingAdapter(store) {
+    let nextCustomId = 100;
+    class Manager {
+        async readSecret(name) {
+            const current = store[name];
+            if (Array.isArray(current)) {
+                const active = current.find((entry) => entry.active);
+                return active ? active.value : '';
+            }
+            return Object.hasOwn(store, name) ? store[name] : null;
+        }
+        async writeSecret(name, value, label) {
+            if (Array.isArray(store[name])) {
+                for (const entry of store[name]) entry.active = false;
+                nextCustomId += 1;
+                store[name].push({ id: nextCustomId, value, label, active: true });
+                return nextCustomId;
+            }
+            store[name] = value;
+            return 1;
+        }
+        deleteSecret(name, id) {
+            if (Array.isArray(store[name])) {
+                const list = store[name];
+                const index = id === undefined
+                    ? list.findIndex((entry) => entry.active)
+                    : list.findIndex((entry) => entry.id === id);
+                if (index !== -1) list.splice(index, 1);
+                if (list.length > 0 && !list.some((entry) => entry.active)) list[0].active = true;
+                if (list.length === 0) delete store[name];
+                return;
+            }
+            if (id === undefined || id === 'legacy') delete store[name];
+        }
+        getAllSecrets() {
+            const snapshot = {};
+            for (const [name, value] of Object.entries(store)) {
+                snapshot[name] = Array.isArray(value)
+                    ? value.map((entry) => ({ ...entry }))
+                    : [{ id: 'legacy', value, label: 'legacy', active: true }];
+            }
+            return snapshot;
+        }
+    }
+    return createSecretBindingAdapter({ stRoot: 'irrelevant', secretManagerLoader: async () => Manager });
+}
+
+test('concurrent logouts with a user-owned Custom entry both report custom_cleared', async () => {
+    // 两笔 logout 并发：先完成的那笔已清掉信封与插件自有 key，后进锁的那笔
+    // 面对空信封 + 用户自己的 api_key_custom 条目。适配器对此保守报 uncertain，
+    // 但同一 root 刚刚确认清干净，结论可复用；否则 UI 会强清用户的 URL/模型。
+    const store = {
+        apercus_gateway: JSON.stringify({
+            version: 1, login_credential: 'cred', key: 'agw_key', username: 'alice',
+        }),
+        api_key_custom: [
+            { id: 1, value: 'agw_key', label: 'Apercus', active: true },
+            { id: 2, value: 'user-own-key', label: 'mine', active: false },
+        ],
+    };
+    const adapter = realBindingAdapter(store);
+    const core = createCore({
+        readBinding: adapter.readBinding,
+        readBindingState: adapter.readBindingState,
+        clearBinding: adapter.clearBinding,
+        fetchImpl: async (url) => (url.endsWith('/logout')
+            ? statusResponse(204)
+            : jsonResponse(validSummary())),
+    });
+    const path = '/api/plugins/apercus-gateway/logout';
+    const [first, second] = await Promise.all([
+        call(core.handlers.logout, postReq(path)),
+        call(core.handlers.logout, postReq(path)),
+    ]);
+    for (const result of [first, second]) {
+        assert.equal(result.statusCode, 200);
+        assert.equal(result.json().custom_cleared, true,
+            '并发 logout 不得让界面误清用户自己的 Custom 配置');
+    }
+    // 用户自己的条目必须保留。
+    assert.deepEqual(store.api_key_custom.map((entry) => entry.value), ['user-own-key']);
+});
+
+test('a lone logout with an empty envelope and remaining Custom entries stays uncertain', async () => {
+    // 没有任何在途/刚完成的清理可复用：空信封判不出 Custom 归属，必须保守
+    // 报 custom_cleared=false，也不删用户条目。
+    const store = {
+        api_key_custom: [{ id: 1, value: 'user-own-key', label: 'mine', active: true }],
+    };
+    const adapter = realBindingAdapter(store);
+    const core = createCore({
+        readBinding: adapter.readBinding,
+        readBindingState: adapter.readBindingState,
+        clearBinding: adapter.clearBinding,
+        fetchImpl: async () => statusResponse(204),
+    });
+    const logout = await call(core.handlers.logout, postReq('/api/plugins/apercus-gateway/logout'));
+    assert.equal(logout.statusCode, 200);
+    assert.equal(logout.json().custom_cleared, false);
+    assert.equal(store.api_key_custom.length, 1);
+});
+
+test('a logout after a completed clean logout reuses the confirmed result', async () => {
+    // 顺序两笔（不并发）：第一笔已清干净，信封为空、只剩用户自有 Custom 条目。
+    // 第二笔若重新判归属同样会误报 custom_cleared=false，故复用已确认的结论。
+    const store = {
+        apercus_gateway: JSON.stringify({
+            version: 1, login_credential: 'cred', key: 'agw_key', username: 'alice',
+        }),
+        api_key_custom: [
+            { id: 1, value: 'agw_key', label: 'Apercus', active: true },
+            { id: 2, value: 'user-own-key', label: 'mine', active: false },
+        ],
+    };
+    const adapter = realBindingAdapter(store);
+    const core = createCore({
+        readBinding: adapter.readBinding,
+        readBindingState: adapter.readBindingState,
+        clearBinding: adapter.clearBinding,
+        fetchImpl: async () => statusResponse(204),
+    });
+    const path = '/api/plugins/apercus-gateway/logout';
+    const first = await call(core.handlers.logout, postReq(path));
+    assert.equal(first.json().custom_cleared, true);
+    const second = await call(core.handlers.logout, postReq(path));
+    assert.equal(second.statusCode, 200);
+    assert.equal(second.json().custom_cleared, true,
+        '已完成一次干净清理后再退出，不得误报 custom_cleared=false');
+    assert.deepEqual(store.api_key_custom.map((entry) => entry.value), ['user-own-key']);
+});
+
+test('a binding rewrite invalidates the confirmed clean conclusion', async () => {
+    // 干净 logout 记下结论后，重新登录写入信封：旧结论不再代表当前绑定。
+    // 之后信封被外部删除、Custom 源仍留条目时，必须回到保守判定，不能借旧
+    // 结论报 custom_cleared=true（UI 会因此保留残留的插件 key）。
+    const dirs = { root: '/u/alice' };
+    const store = {
+        apercus_gateway: JSON.stringify({
+            version: 1, login_credential: 'cred', key: 'agw_key', username: 'alice',
+            auth_generation: 'g1',
+        }),
+        api_key_custom: [
+            { id: 1, value: 'agw_key', label: 'Apercus', active: true },
+            { id: 2, value: 'user-own-key', label: 'mine', active: false },
+        ],
+    };
+    const adapter = realBindingAdapter(store);
+    const core = createCore({
+        readBinding: adapter.readBinding,
+        readBindingState: adapter.readBindingState,
+        clearBinding: adapter.clearBinding,
+        refreshKey: adapter.refreshKey,
+        fetchImpl: async (url) => {
+            if (url.endsWith('/logout')) return statusResponse(204);
+            if (url.endsWith('/api/plugin/me/key')) {
+                return jsonResponse({ key: 'agw_key_next', username: 'alice' });
+            }
+            return jsonResponse(validSummary());
+        },
+    });
+    const logoutPath = '/api/plugins/apercus-gateway/logout';
+    const first = await call(core.handlers.logout, postReq(logoutPath));
+    assert.equal(first.json().custom_cleared, true);
+
+    // 模拟另一客户端已写入的新绑定（这里只直接改存储；真实登录走 writeBinding，
+    // 由后面的 /connect 用例覆盖）。
+    store.apercus_gateway = JSON.stringify({
+        version: 1, login_credential: 'cred2', key: 'agw_key2', username: 'alice',
+        auth_generation: 'g2',
+    });
+    // /status 的机会式探活发现 key 变了 → refreshKey 重写信封（core 的信封写路径）。
+    await call(core.handlers.status, makeReq(dirs));
+    for (let index = 0; index < 10; index += 1) await tick();
+    assert.equal(JSON.parse(store.apercus_gateway).key, 'agw_key_next', '探活必须已重写信封');
+
+    // 信封被外部删除，Custom 源仍留条目。
+    delete store.apercus_gateway;
+    const second = await call(core.handlers.logout, postReq(logoutPath));
+    assert.equal(second.statusCode, 200);
+    assert.equal(second.json().custom_cleared, false,
+        '重新写入绑定后不得复用旧的「已清干净」结论');
+    assert.equal(store.api_key_custom.some((entry) => entry.value === 'user-own-key'), true);
+});
+
+test('a Custom-key write that rewrites the envelope invalidates the confirmed clean conclusion', async () => {
+    // apply-model 会把 key 写进信封 custom_keys：这也是一次绑定写入，旧的
+    // 「已确认清干净」结论必须作废，否则之后信封被删除时会误报 custom_cleared。
+    const store = {
+        apercus_gateway: JSON.stringify({
+            version: 1, login_credential: 'cred', key: 'agw_key', username: 'alice',
+            auth_generation: 'g1',
+        }),
+        api_key_custom: [
+            { id: 1, value: 'agw_key', label: 'Apercus', active: true },
+            { id: 2, value: 'user-own-key', label: 'mine', active: false },
+        ],
+    };
+    const adapter = realBindingAdapter(store);
+    const core = createCore({
+        readBinding: adapter.readBinding,
+        readBindingState: adapter.readBindingState,
+        clearBinding: adapter.clearBinding,
+        writeCustomSourceKey: adapter.writeCustomSourceKey,
+        fetchImpl: async () => statusResponse(204),
+    });
+    const logoutPath = '/api/plugins/apercus-gateway/logout';
+    const first = await call(core.handlers.logout, postReq(logoutPath));
+    assert.equal(first.json().custom_cleared, true);
+
+    // 重新登录后的信封；Custom 源只剩用户自己的条目。
+    store.apercus_gateway = JSON.stringify({
+        version: 1, login_credential: 'cred2', key: 'agw_key2', username: 'alice',
+        auth_generation: 'g2',
+    });
+    const applied = await call(core.handlers.applyModel, makeReq({ root: '/u/alice' }, {
+        method: 'POST',
+        url: '/api/plugins/apercus-gateway/apply-model',
+        headers: { host: 'localhost', 'sec-fetch-site': 'same-origin' },
+        body: JSON.stringify({ model: 'model-a', switchSource: true }),
+    }));
+    assert.equal(applied.statusCode, 200);
+    assert.ok(JSON.parse(store.apercus_gateway).custom_keys.includes('agw_key2'),
+        'apply-model 必须已把归属写进信封');
+
+    delete store.apercus_gateway;
+    const second = await call(core.handlers.logout, postReq(logoutPath));
+    assert.equal(second.statusCode, 200);
+    assert.equal(second.json().custom_cleared, false,
+        'apply-model 重写信封后不得复用旧的「已清干净」结论');
+    assert.equal(store.api_key_custom.some((entry) => entry.value === 'user-own-key'), true);
+});
+
+test('a connect approval that writes the binding invalidates the confirmed clean conclusion', async () => {
+    // 真实登录走 writeBinding（/connect → /connect/status 领取），不是 refreshKey。
+    const store = {
+        apercus_gateway: JSON.stringify({
+            version: 1, login_credential: 'cred', key: 'agw_key', username: 'alice',
+            auth_generation: 'g1',
+        }),
+        api_key_custom: [
+            { id: 1, value: 'agw_key', label: 'Apercus', active: true },
+            { id: 2, value: 'user-own-key', label: 'mine', active: false },
+        ],
+    };
+    const adapter = realBindingAdapter(store);
+    let clock = 1000;
+    const core = createCore({
+        readBinding: adapter.readBinding,
+        readBindingState: adapter.readBindingState,
+        clearBinding: adapter.clearBinding,
+        writeBinding: adapter.writeBinding,
+        gatewayClient: {
+            async startConnect() {
+                return {
+                    requestRef: 'ref-1',
+                    pollingSecret: 'secret-1',
+                    authorizeUrl: 'https://gateway.apercus.ai/portal/connect?request_ref=ref-1',
+                    expiresAt: '2026-11-23T00:15:00Z',
+                };
+            },
+            async pollConnect() {
+                return {
+                    status: 'approved',
+                    connect: { loginCredential: 'cred2', key: 'agw_key2', username: 'alice' },
+                };
+            },
+            async logout() { return { status: 'logged_out' }; },
+            async fetchMeKey() { return { key: 'agw_key2', username: 'alice' }; },
+            async fetchKeys() { return { keys: [] }; },
+            async fetchModels() { return { items: [] }; },
+            async fetchBalance() { return {}; },
+        },
+        now: () => clock,
+        fetchImpl: async () => statusResponse(204),
+    });
+    const logoutPath = '/api/plugins/apercus-gateway/logout';
+    const first = await call(core.handlers.logout, postReq(logoutPath));
+    assert.equal(first.json().custom_cleared, true);
+
+    const connect = await call(core.handlers.connect, postReq('/api/plugins/apercus-gateway/connect'));
+    assert.equal(connect.statusCode, 200);
+    clock += 5500;
+    const polled = await call(core.handlers.connectStatus, makeReq({ root: '/u/alice' }, {
+        url: '/api/plugins/apercus-gateway/connect/status',
+        headers: { host: 'localhost', 'sec-fetch-site': 'same-origin' },
+    }));
+    assert.equal(polled.json().status, 'authorized');
+    assert.equal(JSON.parse(store.apercus_gateway).key, 'agw_key2');
+
+    delete store.apercus_gateway;
+    const second = await call(core.handlers.logout, postReq(logoutPath));
+    assert.equal(second.statusCode, 200);
+    assert.equal(second.json().custom_cleared, false,
+        '领取写库重写信封后不得复用旧的「已清干净」结论');
+    assert.equal(store.api_key_custom.some((entry) => entry.value === 'user-own-key'), true);
+});
+
+test('a generation backfill that rewrites the envelope invalidates the confirmed clean conclusion', async () => {
+    const store = {
+        apercus_gateway: JSON.stringify({
+            version: 1, login_credential: 'cred', key: 'agw_key', username: 'alice',
+            auth_generation: 'g1',
+        }),
+        api_key_custom: [
+            { id: 1, value: 'agw_key', label: 'Apercus', active: true },
+            { id: 2, value: 'user-own-key', label: 'mine', active: false },
+        ],
+    };
+    const adapter = realBindingAdapter(store);
+    const core = createCore({
+        readBinding: adapter.readBinding,
+        readBindingState: adapter.readBindingState,
+        clearBinding: adapter.clearBinding,
+        backfillAuthGeneration: adapter.backfillAuthGeneration,
+        fetchImpl: async (url) => (url.endsWith('/api/plugin/me/key')
+            ? jsonResponse({ key: 'agw_key2', username: 'alice' })
+            : statusResponse(204)),
+    });
+    const logoutPath = '/api/plugins/apercus-gateway/logout';
+    const first = await call(core.handlers.logout, postReq(logoutPath));
+    assert.equal(first.json().custom_cleared, true);
+
+    // 另一个客户端写下的老信封：没有 auth_generation。
+    store.apercus_gateway = JSON.stringify({
+        version: 1, login_credential: 'cred2', key: 'agw_key2', username: 'alice',
+    });
+    await call(core.handlers.status, makeReq({ root: '/u/alice' }));
+    for (let index = 0; index < 20; index += 1) await tick();
+    assert.ok(JSON.parse(store.apercus_gateway).auth_generation,
+        '/status 必须已回填代际并重写信封');
+
+    delete store.apercus_gateway;
+    const second = await call(core.handlers.logout, postReq(logoutPath));
+    assert.equal(second.statusCode, 200);
+    assert.equal(second.json().custom_cleared, false,
+        '回填代际重写信封后不得复用旧的「已清干净」结论');
+    assert.equal(store.api_key_custom.some((entry) => entry.value === 'user-own-key'), true);
+});
+
+test('logging out after a clean login invalidation answers not_connected', async () => {
+    // 登录失效已把信封与插件自有 key 清干净（/status 为 invalid/login_invalidated）；
+    // 用户随后主动点退出：复用清理结论，删除失效标记，/status 回到 not_connected，
+    // 与普通干净退出同一结果。这是有意为之，不是回退。
+    const store = {
+        apercus_gateway: JSON.stringify({
+            version: 1, login_credential: 'cred', key: 'agw_key', username: 'alice',
+            auth_generation: 'g1',
+        }),
+        api_key_custom: [
+            { id: 1, value: 'agw_key', label: 'Apercus', active: true },
+            { id: 2, value: 'user-own-key', label: 'mine', active: false },
+        ],
+    };
+    const adapter = realBindingAdapter(store);
+    const core = createCore({
+        readBinding: adapter.readBinding,
+        readBindingState: adapter.readBindingState,
+        clearBinding: adapter.clearBinding,
+        fetchImpl: async (url) => {
+            if (url.endsWith('/api/plugin/me/key')) return statusResponse(401);
+            if (url.endsWith('/logout')) return statusResponse(204);
+            return jsonResponse(validSummary());
+        },
+    });
+    // /status 的探活拿到 401 → 登录失效清理。
+    await call(core.handlers.status, makeReq({ root: '/u/alice' }));
+    for (let index = 0; index < 20; index += 1) await tick();
+    const invalid = await call(core.handlers.status, makeReq({ root: '/u/alice' }));
+    assert.equal(invalid.json().state, 'invalid');
+    assert.equal(invalid.json().reason, 'login_invalidated');
+
+    const logout = await call(core.handlers.logout, postReq('/api/plugins/apercus-gateway/logout'));
+    assert.equal(logout.statusCode, 200);
+    assert.equal(logout.json().custom_cleared, true);
+
+    const after = await call(core.handlers.status, makeReq({ root: '/u/alice' }));
+    assert.equal(after.json().state, 'not_connected');
 });

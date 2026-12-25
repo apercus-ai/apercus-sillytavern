@@ -212,6 +212,55 @@
     max-width: 100%;
 }
 
+/* 模型表现：纯文字明细，没有健康灯、状态点或分桶图。 */
+.ag-model-health {
+    min-width: 0;
+    margin-top: 4px;
+}
+
+.ag-model-health-summary {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 6px;
+    min-width: 0;
+    padding: 4px 0;
+    cursor: pointer;
+    font-size: 0.86em;
+}
+
+.ag-model-health-title {
+    flex: 1 1 auto;
+    min-width: 0;
+}
+
+.ag-model-health-refresh {
+    flex: none;
+    width: auto;
+    max-width: 100%;
+    padding: 2px 8px;
+    white-space: nowrap;
+    font-size: 0.9em;
+}
+
+.ag-model-health-rows {
+    padding-top: 4px;
+}
+
+.ag-model-health-row {
+    min-width: 0;
+    padding: 3px 0;
+    border-bottom: 1px dotted var(--SmartThemeBorderColor, rgba(127, 127, 127, 0.25));
+    font-size: 0.82em;
+    line-height: 1.5;
+    overflow-wrap: anywhere;
+}
+
+.ag-model-health-footnote {
+    margin-top: 4px;
+    opacity: 0.75;
+}
+
 .ag-balance-row {
     display: flex;
     flex-wrap: wrap;
@@ -379,6 +428,86 @@
     flex: none;
 }
 
+.ag-popover {
+    box-sizing: border-box;
+    /* ST 窄屏布局会把 html 高度压成 0 且保留 transform，fixed 的 bottom 会相对
+       0 高盒子计算而跑到屏幕外；absolute 在窄屏相对 fixed 的 body、桌面相对
+       初始包含块，两边都能贴住输入栏。 */
+    position: absolute;
+    right: 12px;
+    /* bottom / max-height 是脚本定位前的兜底；打开后由 positionPopover 写内联样式覆盖。 */
+    bottom: 72px;
+    z-index: 30000;
+    width: min(360px, calc(100vw - 24px));
+    max-height: 70vh;
+    padding: 10px 12px;
+    overflow-y: auto;
+    border: 1px solid var(--SmartThemeBorderColor, rgba(127, 127, 127, 0.5));
+    border-radius: 10px;
+    background-color: var(--SmartThemeBlurTintColor, rgba(30, 30, 30, 0.96));
+    color: var(--SmartThemeBodyColor, inherit);
+    box-shadow: 0 8px 28px rgba(0, 0, 0, 0.35);
+}
+
+.ag-popover[hidden] {
+    display: none;
+}
+
+.ag-pop-head {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    min-width: 0;
+}
+
+.ag-pop-title {
+    flex: 1 1 auto;
+    min-width: 0;
+    font-size: 0.92em;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+.ag-pop-close {
+    flex: none;
+    padding: 0 6px;
+    font-size: 1em;
+    line-height: 1.5;
+}
+
+.ag-pop-status {
+    margin: 6px 0;
+    font-size: 0.8em;
+    line-height: 1.45;
+    opacity: 0.9;
+    overflow-wrap: anywhere;
+}
+
+.ag-pop-model-select {
+    margin-bottom: 2px;
+}
+
+.ag-pop-quota {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: baseline;
+    gap: 6px;
+    min-width: 0;
+    margin: 8px 0 2px;
+    padding: 4px 0;
+    border-bottom: 1px dotted var(--SmartThemeBorderColor, rgba(127, 127, 127, 0.25));
+    font-size: 0.9em;
+}
+
+.ag-pop-foot {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 6px;
+    margin-top: 10px;
+}
+
 .ag-dialog {
     box-sizing: border-box;
     width: min(92vw, 420px);
@@ -506,6 +635,11 @@
 
     .ag-panel {
         padding: 6px;
+    }
+
+    .ag-popover {
+        right: 8px;
+        width: calc(100vw - 16px);
     }
 
     .ag-actions .ag-btn {

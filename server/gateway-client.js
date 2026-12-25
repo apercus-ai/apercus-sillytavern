@@ -29,6 +29,7 @@ const ME_KEY_PATH = '/api/plugin/me/key';
 const MODELS_PATH = '/api/plugin/me/models';
 const BALANCE_PATH = '/api/plugin/me/balance';
 const SUMMARY_PATH = '/api/plugin/me/account-summary';
+const MODEL_HEALTH_PATH = '/api/plugin/me/model-health';
 
 const GATEWAY_HOST = 'gateway.apercus.ai';
 const DEFAULT_TIMEOUT_MS = 8000;
@@ -45,6 +46,7 @@ const ME_KEY_CODE = 'plugin_key_fetch_failed';
 const MODELS_CODE = 'plugin_models_fetch_failed';
 const BALANCE_CODE = 'plugin_balance_fetch_failed';
 const SUMMARY_CODE = 'plugin_summary_fetch_failed';
+const MODEL_HEALTH_CODE = 'plugin_model_health_fetch_failed';
 
 const MESSAGE_START_FAILED = '连接发起失败：网关不可用或响应无效，请稍后重试。';
 const MESSAGE_POLL_FAILED = '连接状态查询失败：网关不可用或响应无效，请稍后重试。';
@@ -55,6 +57,7 @@ const MESSAGE_ME_KEY_FAILED = '网关 key 刷新失败：网关不可用或响�
 const MESSAGE_MODELS_FAILED = '网关模型目录查询失败：网关不可用或响应无效。';
 const MESSAGE_BALANCE_FAILED = '网关余额查询失败：网关不可用或响应无效。';
 const MESSAGE_SUMMARY_FAILED = '网关账户摘要查询失败：网关不可用或响应无效。';
+const MESSAGE_MODEL_HEALTH_FAILED = '网关模型表现查询失败：网关不可用或响应无效。';
 
 const MAX_QUERY_KEYS = 100;
 const MAX_QUERY_MODELS = 500;
@@ -77,6 +80,7 @@ const PROTOCOL_FACES = new Set([
 const MODALITIES = new Set(['text', 'image', 'embedding', 'tts', 'video']);
 const AMOUNT_RE = /^\d+\.\d{6}$/;
 const QUOTA_DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
+const SUCCESS_RATE_RE = /^(0\.\d{2}|1\.00)$/;
 
 // 错误信封只取 error.code 用于 (status, code) 二元组白名单：账户摘要面的
 // 403/503 降级要靠它决定「透传」还是「折叠」。code 是机器可读标识，形状收紧。
@@ -116,7 +120,7 @@ function isPlainObject(value) {
 
 function isBoundedString(value, maxLength) {
     return typeof value === 'string' && value.length > 0 && value.length <= maxLength
-        && !/[\r\n\x00-\x1f\x7f]/.test(value);
+        && !/[\u0000-\u001f\u007f-\u009f]/.test(value);
 }
 
 function requireBoundedString(value, maxLength, makeInvalid) {
@@ -160,22 +164,45 @@ function requireObservedAt(value, makeInvalid) {
     return value;
 }
 
-// 账户摘要的金额：非负 JSON 整数微度，上界 2^53-1（超出即丢精度）。
-// 字符串形态（余额面的编码）在这里是形态错误，不是可容忍的变体。
-function requireMicro(value, makeInvalid) {
+// 非负 JSON 安全整数：账户摘要的金额微度、模型表现的样本数与 P50 等共用，上界
+// 2^53-1（超出即丢精度）。字符串形态（余额面的编码）在这里是形态错误，
+// 不是可容忍的变体。
+function requireNonNegativeSafeInteger(value, makeInvalid) {
     if (!Number.isSafeInteger(value) || value < 0) throw makeInvalid();
     return value;
+}
+
+function requireNullableSuccessRate(value, makeInvalid) {
+    if (value === null) return null;
+    if (typeof value !== 'string' || !SUCCESS_RATE_RE.test(value)) throw makeInvalid();
+    return value;
+}
+
+function requireNullableNonNegativeNumber(value, makeInvalid) {
+    if (value === null) return null;
+    if (typeof value !== 'number' || !Number.isFinite(value) || value < 0) throw makeInvalid();
+    return value;
+}
+
+function requireNullableNonNegativeSafeInteger(value, makeInvalid) {
+    if (value === null) return null;
+    return requireNonNegativeSafeInteger(value, makeInvalid);
+}
+
+function requireNullableObservedAt(value, makeInvalid) {
+    if (value === null) return null;
+    return requireObservedAt(value, makeInvalid);
 }
 
 // plan_* 四键：契约允许整组为 null（无套餐），但单键 null 与整数混排是契约外
 // 形态——单键合法性在此判，整组一致性由调用方判。
 function requireOptionalMicro(value, makeInvalid) {
     if (value === null) return null;
-    return requireMicro(value, makeInvalid);
+    return requireNonNegativeSafeInteger(value, makeInvalid);
 }
 
 // plan_expires_at 是时间戳，0 表示「未知」而非合法时刻——契约要求 ≥ 1。
-// 复用 requireMicro 的 ≥0 会放行 0，与其余三个金额键的语义对齐时漏掉这一个。
+// 复用 requireNonNegativeSafeInteger 的 ≥0 会放行 0，与其余三个金额键的语义对齐时漏掉这一个。
 function requireOptionalMillis(value, makeInvalid) {
     if (value === null) return null;
     if (!Number.isSafeInteger(value) || value < 1) throw makeInvalid();
@@ -639,6 +666,39 @@ function createGatewayClient(deps) {
         });
     }
 
+    // ponytail: 完整上游带 48 格 success_buckets，超过 512 KiB 时沿用查询面
+    // fail-closed 错误，不改成无界读取；大目录的升级路径是由网关给插件面提供
+    // 同等六键的精简形状。
+    // GET /api/plugin/me/model-health：网关返回 {items: ModelHealthEntry[]}，
+    // 与门户/个人健康入口同源同形状。插件只投影六个必填字段（其余字段忽略
+    // 丢弃，不因多余键拒绝）；缺键或任一键形态不合约整包拒绝（fail-closed）。
+    async function fetchModelHealth(loginCredential) {
+        return queryGet(
+            MODEL_HEALTH_PATH,
+            loginCredential,
+            MODEL_HEALTH_CODE,
+            MESSAGE_MODEL_HEALTH_FAILED,
+            (payload, invalid) => {
+                if (!isPlainObject(payload) || !Array.isArray(payload.items)
+                    || payload.items.length > MAX_QUERY_MODELS) {
+                    throw invalid();
+                }
+                const items = payload.items.map((item) => {
+                    if (!isPlainObject(item)) throw invalid();
+                    return {
+                        name: requireBoundedString(item.name, MAX_MODEL_ID, invalid),
+                        success_rate: requireNullableSuccessRate(item.success_rate, invalid),
+                        sample_count: requireNonNegativeSafeInteger(item.sample_count, invalid),
+                        ttft_ms_p50: requireNullableNonNegativeSafeInteger(item.ttft_ms_p50, invalid),
+                        tps_p50: requireNullableNonNegativeNumber(item.tps_p50, invalid),
+                        last_observed_at: requireNullableObservedAt(item.last_observed_at, invalid),
+                    };
+                });
+                return { items };
+            },
+        );
+    }
+
     // GET /api/plugin/me/balance：BalanceSnapshot（query §2 字段集 + BILL-08
     // 两必填字段）。H/K 仅要求存在且为 string（S9 降级；非法值由 UI 显示
     // “未知”），不因 H/K 非法整包拒绝。其余数值字段仍严格。
@@ -680,14 +740,14 @@ function createGatewayClient(deps) {
             (payload, invalid) => {
                 if (!isPlainObject(payload)) throw invalid();
                 const money = {
-                    paid_balance: requireMicro(payload.paid_balance, invalid),
-                    project_free_balance: requireMicro(payload.project_free_balance, invalid),
-                    reserved: requireMicro(payload.reserved, invalid),
-                    debt: requireMicro(payload.debt, invalid),
-                    pending_topup: requireMicro(payload.pending_topup, invalid),
-                    issuable: requireMicro(payload.issuable, invalid),
-                    last_updated: requireMicro(payload.last_updated, invalid),
-                    total_remaining: requireMicro(payload.total_remaining, invalid),
+                    paid_balance: requireNonNegativeSafeInteger(payload.paid_balance, invalid),
+                    project_free_balance: requireNonNegativeSafeInteger(payload.project_free_balance, invalid),
+                    reserved: requireNonNegativeSafeInteger(payload.reserved, invalid),
+                    debt: requireNonNegativeSafeInteger(payload.debt, invalid),
+                    pending_topup: requireNonNegativeSafeInteger(payload.pending_topup, invalid),
+                    issuable: requireNonNegativeSafeInteger(payload.issuable, invalid),
+                    last_updated: requireNonNegativeSafeInteger(payload.last_updated, invalid),
+                    total_remaining: requireNonNegativeSafeInteger(payload.total_remaining, invalid),
                 };
                 const plan = {
                     plan_total: requireOptionalMicro(payload.plan_total, invalid),
@@ -719,6 +779,7 @@ function createGatewayClient(deps) {
         fetchModels,
         fetchBalance,
         fetchAccountSummary,
+        fetchModelHealth,
     };
 }
 

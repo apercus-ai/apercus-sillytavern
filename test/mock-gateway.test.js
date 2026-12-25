@@ -115,6 +115,14 @@ test('mock: query face accepts the delivered credential and projects contract sh
     assert.equal(typeof balance.payload.penalty_input_threshold, 'string');
     assert.equal(typeof balance.payload.penalty_multiplier, 'string');
 
+    const modelHealth = await jsonCall(base, '/api/plugin/me/model-health', {
+        headers: { authorization: `Bearer ${credential}` },
+    });
+    assert.equal(modelHealth.status, 200);
+    assert.ok(Array.isArray(modelHealth.payload.items));
+    assert.ok(modelHealth.payload.items.some((item) => item.success_rate === null
+        && item.ttft_ms_p50 === null && item.tps_p50 === null));
+
     const meKey = await jsonCall(base, '/api/plugin/me/key', {
         headers: { authorization: `Bearer ${credential}` },
     });
@@ -217,7 +225,7 @@ test('mock: logout revokes only the current credential; revoke-all revokes all',
     assert.equal(afterRevokeAll.status, 401);
 });
 
-test('mock: data plane answers sections/layers prompts and rejects a wrong key', async (t) => {
+test('mock: data plane answers the single sections/layers prompt and rejects a wrong key', async (t) => {
     const { gateway, base } = await startGateway();
     t.after(() => gateway.close());
     const next = await jsonCall(base, '/api/connect/requests', {
@@ -247,23 +255,19 @@ test('mock: data plane answers sections/layers prompts and rejects a wrong key',
     });
     const key = claimed.payload.connect.key;
 
-    const sections = await jsonCall(base, '/v1/chat/completions', {
+    const plan = await jsonCall(base, '/v1/chat/completions', {
         method: 'POST',
         headers: { 'content-type': 'application/json', authorization: `Bearer ${key}` },
         body: JSON.stringify({ model: 'mock-chat-a', messages: [{ role: 'user', content: '你是分节配置器' }] }),
     });
-    assert.equal(sections.status, 200);
-    const content = JSON.parse(sections.payload.choices[0].message.content);
+    assert.equal(plan.status, 200);
+    const content = JSON.parse(plan.payload.choices[0].message.content);
     assert.ok(Array.isArray(content.sections));
     assert.ok(content.sections.length >= 2);
-
-    const layers = await jsonCall(base, '/v1/chat/completions', {
-        method: 'POST',
-        headers: { 'content-type': 'application/json', authorization: `Bearer ${key}` },
-        body: JSON.stringify({ model: 'mock-chat-a', messages: [{ role: 'user', content: '你是分类器' }] }),
-    });
-    assert.equal(layers.status, 200);
-    assert.equal(JSON.parse(layers.payload.choices[0].message.content).layers['1'], 'structural');
+    // 同一次调用就带 layers，且是对象（插件 parsePlan 的要求）。
+    assert.equal(typeof content.layers, 'object');
+    assert.equal(Array.isArray(content.layers), false);
+    assert.equal(content.layers['1'], 'structural');
 
     const denied = await jsonCall(base, '/v1/chat/completions', {
         method: 'POST',
