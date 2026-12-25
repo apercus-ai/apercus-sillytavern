@@ -20,9 +20,9 @@ import { applyRosterOps, findRosterCharacter, renderRosterLines, validateRoster 
 import { buildAnalysisSnapshot, guardAnalysisWriteback } from './state-guard.mjs';
 import { DEFAULT_OUTPUT_RESERVE_TOKENS } from './compression.mjs';
 
-// Consecutive failed runs before the panel shows an error.
+// Consecutive failed runs before a run is flagged `error`.
 export const STATE_FAILURE_ERROR_THRESHOLD = 3;
-// One automatic retry per window, shared with the summary channel.
+// One automatic resend per window, for an invalid model answer only.
 export const STATE_ANALYSIS_MAX_ATTEMPTS = 2;
 // A whole-request count the analysis is admitted on (`memory-retrieval.md` §5.5).
 // An approximation is used as it is; anything else is no count.
@@ -474,6 +474,9 @@ export function createStateAnalysisRunner(deps) {
 
     let consecutiveFailures = 0;
     let running = false;
+    // A failed analysis pauses automatic triggers until the user retries
+    // manually (`long-term-state.md` §4「重发与失败」).
+    let paused = false;
 
     async function callSafely(hook, ...args) {
         try {
@@ -490,8 +493,9 @@ export function createStateAnalysisRunner(deps) {
         return { ...context, progress: context.progress ?? null };
     }
 
-    // One window: build, admit, request, validate, commit. Retries only what a
-    // second attempt can fix (a failed request or an invalid answer).
+    // One window: build, admit, request, validate, commit. Only an invalid
+    // model answer gets the one automatic resend; a failed request is never
+    // resent.
     async function analyzeWindow(context, floors, window) {
         const built = await buildStateAnalysisRequest({
             floors: floors.slice(window.start, window.end + 1),
@@ -532,12 +536,12 @@ export function createStateAnalysisRunner(deps) {
             snapshot: built.snapshot,
             window,
         };
-        let failure = 'request_failed';
         for (let attempt = 1; attempt <= STATE_ANALYSIS_MAX_ATTEMPTS; attempt += 1) {
             const response = await callSafely(deps.requestAnalysis, built.request);
+            // A request that did not come back with an answer is a failed
+            // request: resending it is left to the user.
             if (!response || response.ok !== true || typeof response.text !== 'string') {
-                failure = 'request_failed';
-                continue;
+                return { ok: false, kind: 'request_failed' };
             }
             const result = applyStateAnalysisResult({
                 characters: context.characters,
@@ -549,8 +553,8 @@ export function createStateAnalysisRunner(deps) {
                 generateId: deps.generateId,
             });
             if (!result.ok) {
-                failure = 'invalid_output';
-                continue;
+                if (attempt < STATE_ANALYSIS_MAX_ATTEMPTS) continue;
+                return { ok: false, kind: 'invalid_output' };
             }
             // The hook guards and writes under its own lock. `pause: false`
             // means the result was discarded because the state moved on.
@@ -563,19 +567,37 @@ export function createStateAnalysisRunner(deps) {
             }
             return { ok: false, kind: commit?.kind ?? 'apply_failed' };
         }
-        return { ok: false, kind: failure };
+        return { ok: false, kind: 'invalid_output' };
     }
 
     /**
      * Analyze what is unanalyzed, N floors per request, back to back until
      * fewer than N floors remain (a manual `force` run reads them all). Stops
      * at the first failure, discard or missing token count (`stop` is then
-     * `'unavailable'`, which is not a failure).
+     * `'unavailable'`, which is not a failure). A failure pauses automatic
+     * runs until a manual `force` run succeeds or finds nothing to do.
      */
     async function run(options = {}) {
         if (running) return { ok: false, reason: 'busy' };
-        running = true;
         const force = isPlainObject(options) && options.force === true;
+        // Automatic triggers stay off while paused; nothing is read or sent.
+        if (!force && paused) {
+            return {
+                ok: true,
+                force: false,
+                start: null,
+                end: null,
+                ran: 0,
+                discarded: 0,
+                estimated: false,
+                progressMismatch: false,
+                stop: 'paused',
+                kind: null,
+                consecutiveFailures,
+                error: consecutiveFailures >= STATE_FAILURE_ERROR_THRESHOLD,
+            };
+        }
+        running = true;
         const result = {
             ok: true,
             force,
@@ -594,12 +616,16 @@ export function createStateAnalysisRunner(deps) {
         };
         const finish = () => {
             running = false;
+            // A manual run that did not fail resumes automatic triggers: it
+            // either succeeded or found nothing to do / an unmet prerequisite.
+            if (force && result.stop !== 'failure') paused = false;
             result.consecutiveFailures = consecutiveFailures;
             result.error = consecutiveFailures >= STATE_FAILURE_ERROR_THRESHOLD;
             return result;
         };
         const fail = (kind) => {
             consecutiveFailures += 1;
+            paused = true;
             result.stop = 'failure';
             result.kind = kind;
             return finish();
@@ -636,6 +662,7 @@ export function createStateAnalysisRunner(deps) {
                 const outcome = await analyzeWindow(context, floors, window);
                 if (outcome.ok) {
                     consecutiveFailures = 0;
+                    paused = false;
                     result.ran += 1;
                     result.end = window.end;
                     result.estimated = result.estimated || outcome.estimated === true;
@@ -670,6 +697,7 @@ export function createStateAnalysisRunner(deps) {
                 running,
                 consecutiveFailures,
                 error: consecutiveFailures >= STATE_FAILURE_ERROR_THRESHOLD,
+                paused,
             };
         },
     };

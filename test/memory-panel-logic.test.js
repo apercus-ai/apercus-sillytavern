@@ -293,7 +293,7 @@ test('state config draft validates the interval and the commit cap through the s
     assert.equal(P.validateStateConfigDraft({ enabled: 1, maxCommit: '1.5', analysisInterval: '-1' }).ok, false);
 });
 
-test('state analysis view shows an error only after three consecutive failures', () => {
+test('state analysis view shows the last failure at once and says to retry manually', () => {
     assert.deepEqual(P.stateAnalysisView(null), { level: 'idle', text: '尚未分析。', mismatch: '' });
     assert.deepEqual(P.stateAnalysisView({ progress: { messageid: 39, hash: '0123456789abcdef' } }), {
         level: 'idle', text: '已分析到第 39 楼。', mismatch: '',
@@ -301,6 +301,47 @@ test('state analysis view shows an error only after three consecutive failures',
     assert.deepEqual(P.stateAnalysisView({ progress: { messageid: 'x' } }), {
         level: 'idle', text: '尚未分析。', mismatch: '',
     });
+    assert.equal(P.STATE_FAILURE_TEXT.request_failed,
+        '状态分析请求没成功（网络错误或网关暂时不可用），这次没有写回。点「立即分析」重试。');
+    assert.equal(P.STATE_FAILURE_TEXT.invalid_output,
+        '模型这次的分析输出不合格，重发一次仍不合格，没有写回。点「立即分析」重试。');
+
+    // A failed run shows its reason right away, not after three failures.
+    assert.deepEqual(P.stateAnalysisView({
+        lastFailure: 'request_failed', progress: null,
+    }), {
+        level: 'error',
+        text: '状态分析请求没成功（网络错误或网关暂时不可用），这次没有写回。点「立即分析」重试。尚未分析。',
+        mismatch: '',
+    });
+    assert.deepEqual(P.stateAnalysisView({
+        lastFailure: 'invalid_output', progress: { messageid: 39 },
+    }), {
+        level: 'error',
+        text: '模型这次的分析输出不合格，重发一次仍不合格，没有写回。点「立即分析」重试。已分析到第 39 楼。',
+        mismatch: '',
+    });
+    // Another failure kind falls back to a generic line; unknown names are safe.
+    for (const kind of ['storage_failed', 'apply_failed', 'constructor', 'toString']) {
+        assert.deepEqual(P.stateAnalysisView({ lastFailure: kind, progress: null }), {
+            level: 'error', text: '状态分析没成功，没有写回。点「立即分析」重试。尚未分析。', mismatch: '',
+        }, kind);
+    }
+    assert.equal(P.stateAnalysisView({ lastFailure: '' }).level, 'idle');
+    assert.equal(P.stateAnalysisView({ lastFailure: 7 }).level, 'idle');
+
+    // Repeated failures put the count in front of the same reason.
+    assert.equal(P.stateAnalysisView({
+        status: { consecutiveFailures: 1 }, lastFailure: 'request_failed',
+    }).text, '状态分析请求没成功（网络错误或网关暂时不可用），这次没有写回。点「立即分析」重试。尚未分析。');
+    assert.equal(P.stateAnalysisView({
+        status: { consecutiveFailures: 2 }, lastFailure: 'request_failed',
+    }).text, '已连续失败 2 次。状态分析请求没成功（网络错误或网关暂时不可用），这次没有写回。点「立即分析」重试。尚未分析。');
+    assert.equal(P.stateAnalysisView({
+        status: { consecutiveFailures: 4 }, lastFailure: 'invalid_output',
+    }).text, '已连续失败 4 次。模型这次的分析输出不合格，重发一次仍不合格，没有写回。点「立即分析」重试。尚未分析。');
+
+    // Without a known failure kind, the count threshold still says something.
     const failing = (consecutiveFailures) => P.stateAnalysisView({
         status: { running: false, consecutiveFailures },
         progress: null,
@@ -308,7 +349,7 @@ test('state analysis view shows an error only after three consecutive failures',
     assert.equal(failing(0).level, 'idle');
     assert.equal(failing(2).level, 'idle');
     assert.deepEqual(failing(3), {
-        level: 'error', text: '状态分析已连续失败 3 次，下一次触发时会重试。尚未分析。', mismatch: '',
+        level: 'error', text: '状态分析已连续失败 3 次。点「立即分析」重试。尚未分析。', mismatch: '',
     });
     assert.deepEqual(P.stateAnalysisView({ status: { running: true, consecutiveFailures: 3 } }), {
         level: 'running', text: '状态分析进行中。', mismatch: '',
@@ -327,13 +368,17 @@ test('state analysis view says plainly when a run sent nothing, and does not cal
     });
     assert.deepEqual(P.stateAnalysisView({ lastKind: 'request_too_large', progress: { messageid: 39 } }), {
         level: 'unavailable',
-        text: '这一段的内容超过了记忆后台请求的上限，状态分析没运行。把分析间隔调小就能继续。已分析到第 39 楼。',
+        text: '这一段的内容超过了记忆后台请求的上限，状态分析没运行。可以试试把分析间隔调小。已分析到第 39 楼。',
         mismatch: '',
     });
     // Kinds that are failures or unknown do not use those lines.
     assert.equal(P.stateAnalysisView({ lastKind: 'request_failed' }).level, 'idle');
     assert.equal(P.stateAnalysisView({ lastKind: 'constructor' }).level, 'idle');
     assert.equal(P.stateAnalysisView({ lastKind: null }).text, '尚未分析。');
+    // An unmet prerequisite is said before a failure from an earlier run.
+    assert.deepEqual(P.stateAnalysisView({
+        lastKind: 'count_unavailable', lastFailure: 'request_failed', progress: { messageid: 39 },
+    }), { level: 'unavailable', text: '拿不到完整请求的计数，状态分析没运行。已分析到第 39 楼。', mismatch: '' });
     // A run admitted on an approximate count is said to be, next to where it got.
     assert.equal(P.stateAnalysisView({
         estimated: true, progress: { messageid: 39 },
@@ -357,6 +402,7 @@ test('state analysis view keeps the progress mismatch on its own line next to an
     // Said once per mismatched floor; the toast differs by whether the re-read then ran.
     assert.equal(P.STATE_MISMATCH_DONE_TEXT, '上次分析到的楼层和记录对不上（可能删过楼、编辑过或切换过回复），已从那一楼重新分析。');
     assert.equal(P.stateAnalysisView({ progressMismatch: true, lastKind: 'count_unavailable' }).mismatch, P.STATE_MISMATCH_TEXT);
+    assert.equal(P.stateAnalysisView({ progressMismatch: true, lastFailure: 'request_failed' }).mismatch, P.STATE_MISMATCH_TEXT);
     assert.equal(P.stateAnalysisView({ progressMismatch: true, status: { running: true } }).mismatch, '');
 });
 

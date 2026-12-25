@@ -69,6 +69,10 @@ export function createStatePanel(input) {
 
     const analysisLine = h('p', 'ag-note');
     const mismatchLine = h('p', 'ag-note ag-warn');
+    const analyzeButton = h('button', 'menu_button ag-btn', '立即分析');
+    analyzeButton.type = 'button';
+    const analysisActions = h('div', 'ag-actions');
+    analysisActions.append(analyzeButton);
     const rosterNote = h('p', 'ag-note');
     const rosterList = h('div', 'ag-list');
     const rosterError = h('p', 'ag-note ag-warn');
@@ -131,6 +135,7 @@ export function createStatePanel(input) {
         h('h5', 'ag-section-title', '长期状态'),
         analysisLine,
         mismatchLine,
+        analysisActions,
         h('h5', 'ag-section-title', '人物名册'),
         rosterNote,
         rosterList,
@@ -214,19 +219,42 @@ export function createStatePanel(input) {
     }
 
     /**
-     * Runs after SillyTavern ends a generation. Never throws into the host.
+     * Runs one analysis: automatic triggers pass `force: false`, the manual
+     * button passes `true`. Automatic triggers run only while the analysis is
+     * switched on and the runner is not paused by a failure; the manual button
+     * reads whatever is left and resumes the automatic rhythm. Never throws
+     * into the host.
      */
-    async function afterGeneration() {
+    async function runAnalysis(force) {
         try {
             const owner = metadata();
             const read = Store.readAnalysisContext(owner, contextOptions());
-            // Nothing runs while the user has it switched off.
-            if (!read.ok || read.context.config.enabled !== true) return;
+            if (!read.ok) {
+                if (force) {
+                    analysisLine.textContent = '长期状态数据无效，状态分析没运行。';
+                    analysisLine.classList.add('ag-warn');
+                    mismatchLine.hidden = true;
+                }
+                return;
+            }
+            // Nothing runs automatically while the user has it switched off.
+            if (!force && read.context.config.enabled !== true) return;
             const box = runnerFor(owner);
-            const result = await box.runner.run();
+            // A failed analysis pauses automatic triggers until the user retries.
+            if (!force && box.runner.status().paused === true) return;
+            const pending = box.runner.run(force ? { force: true } : undefined);
+            // The manual run says it is under way and cannot start a second one.
+            if (force) renderAnalysis();
+            const result = await pending;
             // The run outlived its chat: the panel of another chat shows nothing of it.
-            if (runnerBox !== box || result.ok !== true) return;
-            const quiet = result.stop === null || result.stop === 'nothing_pending';
+            if (runnerBox !== box) return;
+            if (result.ok !== true) {
+                // `busy`: another run is already in flight; show its state.
+                if (force) renderAnalysis();
+                return;
+            }
+            const quiet = result.stop === null || result.stop === 'nothing_pending'
+                || result.stop === 'paused';
             lastOutcome = quiet ? null : {
                 stop: result.stop,
                 kind: result.kind,
@@ -249,18 +277,32 @@ export function createStatePanel(input) {
         }
     }
 
+    /**
+     * Runs after SillyTavern ends a generation. Never throws into the host.
+     */
+    async function afterGeneration() {
+        await runAnalysis(false);
+    }
+
     function renderAnalysis() {
         const read = Store.readAnalysisState(metadata());
         if (!read.ok) {
             analysisLine.textContent = '存着的长期状态数据无效，状态分析没运行。';
             analysisLine.classList.add('ag-warn');
             mismatchLine.hidden = true;
+            analyzeButton.disabled = false;
             return;
         }
+        const status = runnerBox
+            ? runnerBox.runner.status()
+            : { running: false, consecutiveFailures: 0, paused: false };
         const view = MP.stateAnalysisView({
-            status: runnerBox ? runnerBox.runner.status() : { running: false, consecutiveFailures: 0 },
+            status,
             progress: read.state.progress,
             lastKind: lastOutcome !== null && lastOutcome.stop === 'unavailable' ? lastOutcome.kind : null,
+            lastFailure: lastOutcome !== null && lastOutcome.stop === 'failure'
+                ? (lastOutcome.kind ?? 'unknown')
+                : null,
             progressMismatch: lastOutcome !== null && lastOutcome.progressMismatch,
             estimated: lastEstimated,
         });
@@ -268,6 +310,7 @@ export function createStatePanel(input) {
         analysisLine.classList.toggle('ag-warn', view.level === 'error' || view.level === 'unavailable');
         mismatchLine.textContent = view.mismatch;
         mismatchLine.hidden = view.mismatch === '';
+        analyzeButton.disabled = status.running === true;
     }
 
     function markRosterDirty() {
@@ -544,6 +587,7 @@ export function createStatePanel(input) {
         renderAll();
     }
 
+    analyzeButton.addEventListener('click', () => { void runAnalysis(true); });
     saveRosterButton.addEventListener('click', () => { void saveRoster(); });
     saveConfigButton.addEventListener('click', () => { void saveConfig(); });
     saveSummaryButton.addEventListener('click', () => { void saveSummary(); });

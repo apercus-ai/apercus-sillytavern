@@ -549,8 +549,16 @@ export function validateStateConfigDraft(draft) {
 const STATE_STOP_TEXT = Object.freeze({
     count_unavailable: '拿不到完整请求的计数，状态分析没运行。',
     over_budget: '要分析的内容超过了一次请求的预算，状态分析没运行。可以试试把分析间隔调小。',
-    request_too_large: '这一段的内容超过了记忆后台请求的上限，状态分析没运行。把分析间隔调小就能继续。',
+    request_too_large: '这一段的内容超过了记忆后台请求的上限，状态分析没运行。可以试试把分析间隔调小。',
 });
+// Why a failed state analysis stopped, by the kind the run failed with. A
+// failure is shown at once and retried only by the user.
+export const STATE_FAILURE_TEXT = Object.freeze({
+    request_failed: '状态分析请求没成功（网络错误或网关暂时不可用），这次没有写回。点「立即分析」重试。',
+    invalid_output: '模型这次的分析输出不合格，重发一次仍不合格，没有写回。点「立即分析」重试。',
+});
+// Said for any other failure kind.
+const STATE_FAILURE_FALLBACK_TEXT = '状态分析没成功，没有写回。点「立即分析」重试。';
 // Said after the progress line while the last run that analyzed something was
 // admitted on an approximate count.
 export const STATE_ESTIMATED_TEXT = '按估算计数。';
@@ -561,13 +569,16 @@ export const STATE_MISMATCH_TEXT = '上次分析到的楼层和记录对不上�
 export const STATE_MISMATCH_DONE_TEXT = '上次分析到的楼层和记录对不上（可能删过楼、编辑过或切换过回复），已从那一楼重新分析。';
 
 /**
- * Line for the state panel about automatic analysis: how the last run that
- * sent nothing stopped, an error after three consecutive failed runs, and the
- * last analyzed floor. `mismatch` is a separate line for a run that re-read a
- * floor no longer matching the recorded progress. `estimated` adds a note when
- * the last run that analyzed something was counted approximately.
+ * Line for the state panel about automatic analysis: why the last run that
+ * sent nothing stopped (`lastKind`), why the last analysis failed (`lastFailure`,
+ * shown at once and retried only by the user), the count fallback after
+ * `STATE_FAILURE_ERROR_THRESHOLD` failures, and the last analyzed floor.
+ * `mismatch` is a separate line for a run that re-read a floor no longer
+ * matching the recorded progress. `estimated` adds a note when the last run
+ * that analyzed something was counted approximately.
  * @param {{status?: {running?: boolean, consecutiveFailures?: number}, progress?: unknown,
- *          lastKind?: string|null, progressMismatch?: boolean, estimated?: boolean}} input
+ *          lastKind?: string|null, lastFailure?: string|null,
+ *          progressMismatch?: boolean, estimated?: boolean}} input
  */
 export function stateAnalysisView(input) {
     const status = isPlainObject(input?.status) ? input.status : {};
@@ -580,10 +591,16 @@ export function stateAnalysisView(input) {
     let view;
     if (typeof input?.lastKind === 'string' && Object.hasOwn(STATE_STOP_TEXT, input.lastKind)) {
         view = { level: 'unavailable', text: `${STATE_STOP_TEXT[input.lastKind]}${progressLine}` };
+    } else if (typeof input?.lastFailure === 'string' && input.lastFailure.length > 0) {
+        const reason = Object.hasOwn(STATE_FAILURE_TEXT, input.lastFailure)
+            ? STATE_FAILURE_TEXT[input.lastFailure]
+            : STATE_FAILURE_FALLBACK_TEXT;
+        const count = failures >= 2 ? `已连续失败 ${failures} 次。` : '';
+        view = { level: 'error', text: `${count}${reason}${progressLine}` };
     } else if (failures >= STATE_FAILURE_ERROR_THRESHOLD) {
         view = {
             level: 'error',
-            text: `状态分析已连续失败 ${failures} 次，下一次触发时会重试。${progressLine}`,
+            text: `状态分析已连续失败 ${failures} 次。点「立即分析」重试。${progressLine}`,
         };
     } else {
         view = { level: 'idle', text: progressLine };

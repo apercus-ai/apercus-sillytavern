@@ -638,7 +638,7 @@ async function loadUiModule() {
         + 'renderContextMeter, estimateContextMeter, onGenerateAfterData, openModelDialog, '
         + 'applyModelSelection, modelDialog, modelDialogLine, modelDialogSourceLine, '
         + 'modelDialogConfirm, modelDialogCancel, renderStatus, doLogout, doConnect, '
-        + 'readContextLimit, switchToCustomSource, refreshStatus, persistSettings, memoryHooks, currentRequestTokenBudget, '
+        + 'readContextLimit, switchToCustomSource, refreshStatus, persistSettings, memoryHooks, currentRequestTokenBudget, statePanel, '
         + 'cleanupCustomKey, stopStatusRefresh, stopConnectPolling, startConnectPolling, openPanel, '
         + 'openPopover, closePopover, positionPopover, refreshPopover, pollConnectOnce, cleanupTimers };\n'
         // data: URL 模块缓存按 URL 缓存；追加实例注释让每次加载都是新模块。
@@ -6031,6 +6031,102 @@ test('memory: saving the summary settings from the panel writes the chat, and th
     assert.equal(budgetInput.value, '50000');
     assert.equal(mod.currentRequestTokenBudget(), 50000);
     assert.equal(saves, 1);
+    delete ctx.chatMetadata;
+    delete ctx.saveMetadata;
+});
+
+test('memory: a failed state analysis stops automatic triggers until the panel button retries', async () => {
+    resetAll();
+    ctx.chatId = 'chat-1';
+    ctx.chat = Array.from({ length: 20 }, (_, index) => ({
+        mes: `第 ${index} 楼的内容`,
+        is_user: index % 2 === 1,
+        name: index % 2 === 1 ? '我' : '周伯',
+    }));
+    ctx.chatMetadata = {
+        apercus_state: {
+            schema: 1,
+            epoch: 0,
+            blocks: {},
+            recentDiffs: [],
+            previous: null,
+            history: [],
+            config: { rev: 1, enabled: true, maxCommit: 12, analysisInterval: 20 },
+            progress: null,
+        },
+        apercus_memory: {
+            config: {
+                schema: 1,
+                rev: 1,
+                enabled: false,
+                prompt: '请把剧情压成事件摘要。',
+                contextTokenBudget: 63000,
+                requestTokenBudget: 70000,
+                compressionTriggerRatio: 0.95,
+                compressionTargetTokens: 40000,
+                maxInjectMessages: 16,
+                maxInjectTokens: 24000,
+            },
+        },
+    };
+    let saves = 0;
+    ctx.saveMetadata = async () => { saves += 1; };
+    // 状态面板显示当前聊天。直接驱动本模块实例的面板：前面的用例留下的模块
+    // 实例也在同一个 ctx 上登记了事件监听，不能靠事件广播。
+    mod.statePanel.refresh();
+    const button = findButton(mod.els.root, '立即分析');
+    assert.ok(button, '状态面板没有渲染「立即分析」按钮');
+
+    // 第一窗计数成功，模型请求失败。
+    const countReply = {
+        payload: {
+            status: 'ok',
+            model: 'model-a',
+            total: 10,
+            accuracy: 'exact',
+            scope: 'request',
+            countedBy: 'official_count',
+            tokenizer: {},
+        },
+    };
+    memoryQueue.push(
+        countReply,
+        { fail: true, status: 502, code: 'upstream_unavailable', message: '网关暂时不可用，请稍后重试。' },
+    );
+    await mod.statePanel.afterGeneration();
+    assert.ok(
+        await waitFor(() => textOf(mod.els.root).includes('状态分析请求没成功')),
+        '失败原因要立即显示在面板',
+    );
+    assert.ok(textOf(mod.els.root).includes('点「立即分析」重试。'));
+    // 一窗一次请求：失败的请求不自动重发，进度不推进，不写回。
+    assert.deepEqual(memoryCalls.map((call) => call.path), ['/memory/count', '/memory/chat']);
+    assert.equal(ctx.chatMetadata.apercus_state.progress, null);
+    assert.equal(saves, 0);
+
+    // 下一次生成结束不再发请求：自动触发已暂停。
+    await mod.statePanel.afterGeneration();
+    await settle();
+    assert.equal(memoryCalls.length, 2);
+    assert.ok(textOf(mod.els.root).includes('状态分析请求没成功'));
+
+    // 点「立即分析」从同一位置重试并成功。
+    memoryQueue.push(
+        { ...countReply },
+        { payload: { text: '{"roster":[],"characters":[]}' } },
+    );
+    button.click();
+    assert.ok(
+        await waitFor(() => textOf(mod.els.root).includes('已分析到第 19 楼。')),
+        '手动重试成功后显示已分析到的楼层',
+    );
+    assert.deepEqual(memoryCalls.map((call) => call.path), [
+        '/memory/count', '/memory/chat', '/memory/count', '/memory/chat',
+    ]);
+    assert.equal(ctx.chatMetadata.apercus_state.progress.messageid, 19);
+    assert.equal(saves, 1);
+    assert.equal(button.disabled, false);
+
     delete ctx.chatMetadata;
     delete ctx.saveMetadata;
 });

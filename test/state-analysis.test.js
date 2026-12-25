@@ -525,7 +525,7 @@ test('a manual run on a short chat reads everything in one window; nothing is se
     assert.equal(empty.log.requests.length, 0);
 });
 
-test('an invalid answer gets one automatic retry; two stop the chain without advancing progress', async () => {
+test('an invalid answer gets one automatic retry; two stop the chain and pause automatic triggers', async () => {
     const replies = ['这不是 JSON', '{"roster":[],"characters":[]}'];
     const flaky = harness({
         chat: floors(20),
@@ -535,6 +535,7 @@ test('an invalid answer gets one automatic retry; two stop the chain without adv
     assert.equal(recovered.ran, 1);
     assert.equal(flaky.log.requests.length, 2);
     assert.equal(flaky.log.commits.length, 1);
+    assert.equal(flaky.runner.status().paused, false);
 
     const broken = harness({ reply: () => ({ ok: true, text: '```json\n{"roster":[],"characters":[{"name":"路人甲"}]}\n```' }) });
     const failed = await broken.runner.run();
@@ -546,20 +547,41 @@ test('an invalid answer gets one automatic retry; two stop the chain without adv
     assert.equal(broken.state.progress, null);
     assert.equal(failed.consecutiveFailures, 1);
     assert.equal(failed.error, false);
-    // The panel shows an error only after three consecutive failed runs.
-    await broken.runner.run();
-    const third = await broken.runner.run();
+    assert.deepEqual(broken.runner.status(), {
+        running: false, consecutiveFailures: 1, error: false, paused: true,
+    });
+
+    // Automatic triggers are paused: nothing is read, counted or sent.
+    const paused = await broken.runner.run();
+    assert.deepEqual(paused, {
+        ok: true, force: false, start: null, end: null, ran: 0, discarded: 0, estimated: false,
+        progressMismatch: false, stop: 'paused', kind: null, consecutiveFailures: 1, error: false,
+    });
+    assert.equal(broken.log.requests.length, 2);
+    assert.equal(broken.log.counts, 1);
+
+    // A manual retry runs the window again; it is invalid again, so it fails again.
+    const retried = await broken.runner.run({ force: true });
+    assert.equal(retried.stop, 'failure');
+    assert.equal(retried.kind, 'invalid_output');
+    assert.equal(retried.consecutiveFailures, 2);
+    assert.equal(retried.error, false);
+    assert.equal(broken.log.requests.length, 4);
+    assert.equal(broken.runner.status().paused, true);
+    const third = await broken.runner.run({ force: true });
     assert.equal(third.consecutiveFailures, 3);
     assert.equal(third.error, true);
     assert.equal(broken.runner.status().error, true);
 });
 
-test('a failure mid-chain stops there and a later success resets the failure count', async () => {
+test('a failed request mid-chain is not resent, stops there and pauses automatic triggers', async () => {
+    const chat = floors(45);
     let calls = 0;
-    const { runner, state } = harness({
+    const { runner, state, log } = harness({
+        chat,
         reply: () => {
             calls += 1;
-            return calls === 2 || calls === 3
+            return calls === 2
                 ? { ok: false, kind: 'quota_unavailable' }
                 : { ok: true, text: '{"roster":[],"characters":[]}' };
         },
@@ -571,11 +593,159 @@ test('a failure mid-chain stops there and a later success resets the failure cou
     assert.equal(stopped.kind, 'request_failed');
     assert.equal(state.progress.messageid, 19);
     assert.equal(stopped.consecutiveFailures, 1);
+    // Window 1 succeeded, window 2 failed once: two requests, not three.
+    assert.equal(log.requests.length, 2);
+    assert.equal(runner.status().paused, true);
 
+    // An automatic run sends nothing while paused.
+    const paused = await runner.run();
+    assert.equal(paused.stop, 'paused');
+    assert.equal(paused.ran, 0);
+    assert.equal(log.requests.length, 2);
+
+    // A manual retry reads from the same position and clears the pause.
+    const manual = await runner.run({ force: true });
+    assert.equal(manual.ran, 2);
+    assert.equal(manual.end, 44);
+    assert.equal(manual.consecutiveFailures, 0);
+    assert.deepEqual(runner.status(), {
+        running: false, consecutiveFailures: 0, error: false, paused: false,
+    });
+    assert.equal(state.progress.messageid, 44);
+    assert.equal(log.requests.length, 4);
+
+    // New floors arrive: automatic triggers work again.
+    chat.push(...floors(20).map((floor, index) => ({ ...floor, messageid: 45 + index })));
     const next = await runner.run();
+    assert.equal(next.stop, null);
+    assert.equal(next.force, false);
     assert.equal(next.ran, 1);
+    assert.equal(next.end, 64);
     assert.equal(next.consecutiveFailures, 0);
-    assert.equal(runner.status().error, false);
+    assert.equal(runner.status().paused, false);
+});
+
+test('a failed request sends one request only, leaves progress alone and pauses automatic triggers', async () => {
+    const chat = floors(20);
+    const calls = { floors: 0, state: 0, counts: 0, requests: 0 };
+    const { runner, state } = harness({
+        chat,
+        getFloors: async () => {
+            calls.floors += 1;
+            return chat;
+        },
+        getState: async () => {
+            calls.state += 1;
+            return {
+                epoch: 1,
+                characters: [lin],
+                blocks: {},
+                progress: null,
+                config: { rev: 1, enabled: true, maxCommit: 12, analysisInterval: 20 },
+                requestTokenBudget: 70000,
+                analysisProfile: '',
+            };
+        },
+        countRequestTokens: async () => {
+            calls.counts += 1;
+            return { status: 'ok', accuracy: 'exact', scope: 'request', total: 1000 };
+        },
+        reply: () => {
+            calls.requests += 1;
+            return { ok: false, kind: 'quota_unavailable' };
+        },
+    });
+    const failed = await runner.run();
+    assert.equal(failed.stop, 'failure');
+    assert.equal(failed.kind, 'request_failed');
+    assert.equal(failed.ran, 0);
+    assert.equal(failed.consecutiveFailures, 1);
+    // One window, one request: a failed request is not resent.
+    assert.equal(calls.requests, 1);
+    assert.equal(calls.counts, 1);
+    assert.equal(state.progress, null);
+    assert.equal(runner.status().paused, true);
+
+    // Automatic triggers are paused and touch no dependency at all.
+    const before = { ...calls };
+    const paused = await runner.run();
+    assert.equal(paused.ok, true);
+    assert.equal(paused.stop, 'paused');
+    assert.equal(paused.ran, 0);
+    assert.deepEqual(calls, before);
+    assert.equal(runner.status().consecutiveFailures, 1);
+});
+
+test('a successful manual retry clears the pause and automatic triggers resume', async () => {
+    const chat = floors(40);
+    let fail = true;
+    const { runner, state, log } = harness({
+        chat,
+        reply: () => (fail
+            ? { ok: false, kind: 'quota_unavailable' }
+            : { ok: true, text: '{"roster":[],"characters":[]}' }),
+    });
+    assert.equal((await runner.run()).kind, 'request_failed');
+    assert.equal(runner.status().paused, true);
+    assert.equal(log.requests.length, 1);
+
+    fail = false;
+    const manual = await runner.run({ force: true });
+    assert.equal(manual.ran, 2);
+    assert.equal(manual.end, 39);
+    assert.equal(manual.consecutiveFailures, 0);
+    assert.deepEqual(runner.status(), {
+        running: false, consecutiveFailures: 0, error: false, paused: false,
+    });
+
+    // Twenty new floors make an automatic run due again; it goes through.
+    chat.push(...floors(20).map((floor, index) => ({ ...floor, messageid: 40 + index })));
+    const auto = await runner.run();
+    assert.equal(auto.stop, null);
+    assert.equal(auto.force, false);
+    assert.equal(auto.ran, 1);
+    assert.equal(auto.end, 59);
+    assert.equal(auto.consecutiveFailures, 0);
+    assert.equal(state.progress.messageid, 59);
+    assert.equal(log.requests.length, 4);
+});
+
+test('a manual run that sends nothing or hits an unmet prerequisite clears the pause', async () => {
+    // Nothing to read at all: the failure stops the run, a manual click finds
+    // nothing pending and lifts the pause so automatic triggers are not stuck.
+    let floorsValue = null;
+    const broken = harness({ getFloors: async () => floorsValue });
+    assert.equal((await broken.runner.run()).kind, 'floors_invalid');
+    assert.equal(broken.runner.status().paused, true);
+    floorsValue = [];
+    const nothing = await broken.runner.run({ force: true });
+    assert.equal(nothing.stop, 'nothing_pending');
+    assert.equal(broken.runner.status().paused, false);
+
+    // An unmet prerequisite on the manual retry is not a failure either.
+    const options = {
+        chat: floors(20),
+        count: { status: 'ok', accuracy: 'exact', scope: 'request', total: 1000 },
+        reply: () => ({ ok: false, kind: 'quota_unavailable' }),
+    };
+    const unavailable = harness(options);
+    assert.equal((await unavailable.runner.run()).kind, 'request_failed');
+    assert.equal(unavailable.runner.status().paused, true);
+    options.count = { status: 'unavailable', reason: 'tokenizer_unavailable' };
+    const manual = await unavailable.runner.run({ force: true });
+    assert.equal(manual.stop, 'unavailable');
+    assert.equal(manual.kind, 'count_unavailable');
+    assert.equal(unavailable.runner.status().paused, false);
+    assert.equal(unavailable.runner.status().consecutiveFailures, 1);
+
+    // The count is back: an automatic run goes through again.
+    options.count = { status: 'ok', accuracy: 'exact', scope: 'request', total: 1000 };
+    options.reply = () => ({ ok: true, text: '{"roster":[],"characters":[]}' });
+    const auto = await unavailable.runner.run();
+    assert.equal(auto.stop, null);
+    assert.equal(auto.ran, 1);
+    assert.equal(auto.consecutiveFailures, 0);
+    assert.equal(unavailable.runner.status().paused, false);
 });
 
 test('a discarded result is not a failure: no retry, chain stops, same floors next time', async () => {

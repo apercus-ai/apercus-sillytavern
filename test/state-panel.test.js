@@ -130,6 +130,7 @@ function mount(world) {
         configError,
         rosterList,
         configForm,
+        analyzeButton: byText('立即分析')[0],
         saveRosterButton: byText('保存名册')[0],
         saveConfigButton: byText('保存设置')[0],
         enabledInput: configForm.children[0].children[1],
@@ -428,7 +429,9 @@ test('an estimate is admitted and the line says so, until an exact count or anot
     assert.equal(view.analysisLine.textContent, '尚未分析。');
 });
 
-test('a failing analysis shows an error after three runs and clears when one succeeds', async () => {
+const REQUEST_FAILED = '状态分析请求没成功（网络错误或网关暂时不可用），这次没有写回。点「立即分析」重试。';
+
+test('a failed request shows its reason at once, pauses automatic triggers and retries from the button', async () => {
     const world = worldOf({
         chat: floors(20),
         budget: 70000,
@@ -436,22 +439,99 @@ test('a failing analysis shows an error after three runs and clears when one suc
         reply: () => ({ ok: false, kind: 'request_failed' }),
     });
     const view = mount(world);
-    // Each failing run makes two attempts.
     await view.panel.afterGeneration();
-    assert.equal(view.world.requests, 2);
-    assert.equal(view.analysisLine.textContent, '尚未分析。');
-    await view.panel.afterGeneration();
-    assert.equal(view.analysisLine.textContent, '尚未分析。');
-    await view.panel.afterGeneration();
-    assert.equal(view.analysisLine.textContent, '状态分析已连续失败 3 次，下一次触发时会重试。尚未分析。');
+    // A failed request is not resent: one window, one request.
+    assert.equal(world.requests, 1);
+    assert.equal(world.counts, 1);
+    assert.equal(view.analysisLine.textContent, `${REQUEST_FAILED}尚未分析。`);
     assert.equal(view.analysisLine.classList.contains('ag-warn'), true);
-    // An error is a panel line only.
-    assert.deepEqual(view.world.toasts, []);
+    // A failure is a panel line only.
+    assert.deepEqual(world.toasts, []);
 
-    world.reply = () => EMPTY_RESULT;
+    // While paused, later generations send nothing and keep saying why.
     await view.panel.afterGeneration();
+    await view.panel.afterGeneration();
+    assert.equal(world.requests, 1);
+    assert.equal(world.counts, 1);
+    assert.equal(view.analysisLine.textContent, `${REQUEST_FAILED}尚未分析。`);
+
+    // The button retries; a second failure counts up in front of the reason.
+    await click(view.analyzeButton);
+    assert.equal(world.requests, 2);
+    assert.equal(view.analysisLine.textContent, `已连续失败 2 次。${REQUEST_FAILED}尚未分析。`);
+
+    // A successful retry writes back and resumes the automatic rhythm.
+    world.reply = () => EMPTY_RESULT;
+    await click(view.analyzeButton);
+    assert.equal(world.requests, 3);
+    assert.equal(world.saves, 1);
+    assert.equal(world.metadata[STATE].progress.messageid, 19);
     assert.equal(view.analysisLine.textContent, '已分析到第 19 楼。');
-    assert.equal(view.world.saves, 1);
+    assert.equal(view.analysisLine.classList.contains('ag-warn'), false);
+
+    // Not paused any more: a full interval of new floors runs automatically.
+    world.chat = floors(40);
+    await view.panel.afterGeneration();
+    assert.equal(world.requests, 4);
+    assert.equal(view.analysisLine.textContent, '已分析到第 39 楼。');
+});
+
+test('the analyze button runs even with the analysis switch off or below the interval', async () => {
+    const world = worldOf({
+        metadata: { [STATE]: container({ config: { rev: 1, enabled: false, maxCommit: 12, analysisInterval: 20 } }) },
+        chat: floors(3),
+        budget: 70000,
+        count: () => ({ status: 'ok', accuracy: 'exact', scope: 'request', total: 10 }),
+        reply: () => EMPTY_RESULT,
+    });
+    const view = mount(world);
+    assert.equal(view.analyzeButton.textContent, '立即分析');
+    assert.equal(view.analyzeButton.type, 'button');
+    assert.equal(view.analyzeButton.disabled, false);
+    await click(view.analyzeButton);
+    // Three floors are under the interval and the switch is off: the manual
+    // run still reads all of them in one shorter window.
+    assert.equal(world.requests, 1);
+    assert.equal(world.saves, 1);
+    assert.equal(world.metadata[STATE].progress.messageid, 2);
+    assert.equal(view.analysisLine.textContent, '已分析到第 2 楼。');
+});
+
+test('the analyze button is disabled while a manual run is in flight', async () => {
+    let release;
+    const gate = new Promise((resolve) => { release = resolve; });
+    const world = worldOf({
+        chat: floors(20),
+        budget: 70000,
+        count: () => gate,
+        reply: () => EMPTY_RESULT,
+    });
+    const view = mount(world);
+    assert.equal(view.analyzeButton.disabled, false);
+    view.analyzeButton.click();
+    await settle();
+    // The run is waiting for its token count: the line says so and the button is off.
+    assert.equal(view.analysisLine.textContent, '状态分析进行中。');
+    assert.equal(view.analyzeButton.disabled, true);
+    // A click while running does not start a second run.
+    view.analyzeButton.click();
+    await settle();
+    assert.equal(world.counts, 1);
+    release({ status: 'ok', accuracy: 'exact', scope: 'request', total: 10 });
+    await settle();
+    assert.equal(world.requests, 1);
+    assert.equal(view.analyzeButton.disabled, false);
+    assert.equal(view.analysisLine.textContent, '已分析到第 19 楼。');
+});
+
+test('the analyze button with unusable stored data says why nothing ran', async () => {
+    const view = mount(worldOf({ metadata: { [STATE]: { schema: 2 } }, chat: floors(20) }));
+    assert.equal(view.analysisLine.textContent, '存着的长期状态数据无效，状态分析没运行。');
+    await click(view.analyzeButton);
+    assert.equal(view.analysisLine.textContent, '长期状态数据无效，状态分析没运行。');
+    assert.equal(view.analysisLine.classList.contains('ag-warn'), true);
+    assert.equal(view.world.counts, 0);
+    assert.equal(view.world.requests, 0);
 });
 
 test('unsaved panel edits keep an analysis result from being written', async () => {
@@ -566,27 +646,29 @@ test('broken stored data is reported and left alone', async () => {
 
 test('a hook that throws never reaches the host', async () => {
     const view = mount(worldOf({ chat: floors(30) }));
-    // The chat cannot be read: the run fails inside and the line stays quiet.
+    // The chat cannot be read: the run fails inside and the line says so.
     view.world.chat = 'not a chat';
     await view.panel.afterGeneration();
-    assert.equal(view.analysisLine.textContent, '尚未分析。');
+    assert.equal(view.analysisLine.textContent, '状态分析没成功，没有写回。点「立即分析」重试。尚未分析。');
     assert.deepEqual(view.world.toasts, []);
 
     // A count hook that throws is no exact count.
-    view.world.chat = floors(30);
-    view.world.count = () => { throw new Error('tokenizer broke'); };
-    await view.panel.afterGeneration();
-    assert.equal(view.analysisLine.textContent, `${UNAVAILABLE}尚未分析。`);
+    const counted = mount(worldOf({ chat: floors(30), budget: 70000 }));
+    counted.world.count = () => { throw new Error('tokenizer broke'); };
+    await counted.panel.afterGeneration();
+    assert.equal(counted.analysisLine.textContent, `${UNAVAILABLE}尚未分析。`);
 
     // A chat that cannot be saved after a result: no throw, no success toast.
-    Object.assign(view.world.metadata, mismatched());
-    view.world.budget = 70000;
-    view.world.count = () => ({ status: 'ok', accuracy: 'exact', scope: 'request', total: 10 });
-    view.world.reply = () => EMPTY_RESULT;
-    view.world.saveError = new Error('disk full');
-    view.panel.refresh();
-    await view.panel.afterGeneration();
-    assert.deepEqual(view.world.toasts.filter((item) => item.kind === 'success'), []);
+    const unsaved = mount(worldOf({
+        metadata: mismatched(),
+        chat: floors(30),
+        budget: 70000,
+        count: () => ({ status: 'ok', accuracy: 'exact', scope: 'request', total: 10 }),
+        reply: () => EMPTY_RESULT,
+    }));
+    unsaved.world.saveError = new Error('disk full');
+    await unsaved.panel.afterGeneration();
+    assert.deepEqual(unsaved.world.toasts.filter((item) => item.kind === 'success'), []);
 });
 
 // ---- 摘要设置 ----
