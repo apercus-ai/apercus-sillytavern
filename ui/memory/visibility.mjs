@@ -295,6 +295,26 @@ export function markEntryStale(entry, currentIdentities = null) {
 }
 
 /**
+ * Mark an entry stale without clearing the recorded `hiddenByMemory` flags.
+ * Metadata-first unhide uses this so a failed/rolled-back unhide still lets a
+ * later deletion rollback find and unhide floors left hidden by this plugin.
+ *
+ * @param {object} entry
+ */
+export function markEntryStalePreserveHidden(entry) {
+    if (!validEntry(entry)) return { ok: false, reason: 'entry_invalid' };
+    return {
+        ok: true,
+        entry: {
+            ...entry,
+            status: 'stale',
+            rev: entry.rev + 1,
+            sources: entry.sources.map((source) => ({ ...source })),
+        },
+    };
+}
+
+/**
  * Merge covered source messageids into inclusive consecutive ranges for
  * hideChatMessageRange. Gaps are never bridged; order is ascending.
  */
@@ -319,11 +339,13 @@ export function planHideRanges(messageIds) {
 /**
  * Story message visibility: !is_system and not runtime-ignored. Tool invocation
  * messages written by ST 1.17.0 are is_system with extra.tool_invocations; they
- * are excluded by is_system and the explicit tool_invocations check.
+ * are excluded by is_system and the explicit tool_invocations check. Any
+ * `role:'tool'` message view is excluded uniformly as well.
  */
 export function isVisibleStoryMessage(message) {
     if (!message || typeof message !== 'object') return false;
     if (message.is_system === true) return false;
+    if (message.role === 'tool') return false;
     const extra = message.extra;
     if (extra && typeof extra === 'object') {
         if (extra[Symbol.for('ignore')]) return false;

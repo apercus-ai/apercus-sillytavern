@@ -13,7 +13,7 @@
  *   getEntries: () => Array,              // stored summary entries of the chat
  *   getRequestTokenBudget?: () => number|undefined,
  *   getAnalysisProfile?: () => string,
- *   save: () => Promise,                  // persists chat_metadata
+ *   writeMetadata: (operation: {namespaces: string|string[], apply: Function}) => Promise,
  *   countRequestTokens: Function,         // the analysis runner's hooks
  *   requestAnalysis: Function,
  * }} input
@@ -189,12 +189,18 @@ export function createStatePanel(input) {
     }
 
     function createRunner(key, owner) {
+        // Captured synchronously with getState, before any count/model await,
+        // so a writeback cannot overwrite a namespace that moved on meanwhile.
+        let expectedBase = null;
         return createStateAnalysisRunner({
             getFloors: async () => readFloors(),
             getState: async () => {
                 if (metadata() !== owner) throw new Error('epoch_changed');
                 const read = Store.readAnalysisContext(owner, contextOptions());
                 if (!read.ok) throw new Error(read.reason);
+                const snapshot = Store.snapshotExpectedBase(owner);
+                if (!snapshot) throw new Error('metadata_invalid');
+                expectedBase = snapshot;
                 return read.context;
             },
             countRequestTokens: input.countRequestTokens,
@@ -203,16 +209,26 @@ export function createStatePanel(input) {
                 if (chatKey() !== key || metadata() !== owner) {
                     return { ok: false, pause: false, kind: 'epoch_changed' };
                 }
-                const committed = await Store.commitAnalysis(owner, {
-                    base,
-                    next,
-                    floors: readFloors(),
-                    // The user has unsaved edits: nothing is written under them.
-                    editing: rosterDirty || configDirty,
-                    at: Date.now(),
-                });
-                if (committed.ok) await input.save();
-                return committed;
+                const outcome = await writeMetadata(
+                    [Store.MEMORY_KEY, Store.STATE_KEY],
+                    (draft) => Store.commitAnalysis(draft, {
+                        base,
+                        next,
+                        floors: readFloors(),
+                        // The user has unsaved edits: nothing is written under them.
+                        editing: rosterDirty || configDirty,
+                        at: Date.now(),
+                    }),
+                    expectedBase ? { expectedBase } : {},
+                );
+                if (outcome.ok === true && outcome.applied === true) return { ok: true };
+                if (outcome.discarded === true || outcome.reason === 'context_changed'
+                    || outcome.localConflict === true) {
+                    return { ok: false, pause: false, kind: 'epoch_changed' };
+                }
+                const inner = outcome.value && typeof outcome.value === 'object' ? outcome.value : null;
+                if (inner && inner.ok === false) return inner;
+                return { ok: false, kind: outcome.reason || 'metadata_write_failed' };
             },
             generateId: Store.createStateId,
         });
@@ -358,13 +374,23 @@ export function createStatePanel(input) {
         saveRosterButton.disabled = !read.ok || view.total === 0;
     }
 
-    // True when the chat was saved. A failed save leaves the edit on screen.
-    async function persist() {
+    // Every metadata write goes through the one metadata route; this panel
+    // never mutates the live chat_metadata before the route accepts the patch.
+    async function writeMetadata(namespaces, apply, options = {}) {
+        if (typeof input.writeMetadata !== 'function') {
+            return { ok: false, applied: false, reason: 'writer_unavailable' };
+        }
         try {
-            await input.save();
-            return true;
+            const operation = { namespaces, apply };
+            if (options && typeof options === 'object' && options.expectedBase !== undefined) {
+                operation.expectedBase = options.expectedBase;
+            }
+            const outcome = await input.writeMetadata(operation);
+            return outcome && typeof outcome === 'object'
+                ? outcome
+                : { ok: false, applied: false, reason: 'metadata_write_failed' };
         } catch {
-            return false;
+            return { ok: false, applied: false, reason: 'metadata_write_failed' };
         }
     }
 
@@ -385,14 +411,21 @@ export function createStatePanel(input) {
             showRosterError(MP.rosterErrorText(checked.errors));
             return;
         }
-        const written = Store.writeRoster(owner, checked.characters);
-        if (!written.ok) {
+        const expectedBase = Store.snapshotExpectedBase(owner);
+        if (!expectedBase) {
             showRosterError('名册没有保存上，请重试。');
             return;
         }
-        const saved = await persist();
-        if (!saved) {
-            showRosterError('名册没能写进聊天文件，请重试。');
+        const written = await writeMetadata(
+            [Store.MEMORY_KEY],
+            (draft) => Store.writeRoster(draft, checked.characters),
+            { expectedBase },
+        );
+        if (!written.ok || written.applied !== true) {
+            const inner = written.value && typeof written.value === 'object' ? written.value : null;
+            showRosterError(inner && inner.ok === false
+                ? '名册没有保存上，请重试。'
+                : '名册没能写进聊天文件，请重试。');
             return;
         }
         rosterDirty = false;
@@ -439,29 +472,28 @@ export function createStatePanel(input) {
             configError.hidden = false;
             return;
         }
-        const written = Store.writeStateConfig(owner, checked.config, configBaseRev);
-        if (!written.ok) {
-            if (written.reason === 'rev_changed') {
+        const written = await writeMetadata(
+            [Store.STATE_KEY],
+            (draft) => Store.writeStateConfig(draft, checked.config, configBaseRev),
+        );
+        if (!written.ok || written.applied !== true) {
+            const inner = written.value && typeof written.value === 'object' ? written.value : null;
+            const reason = inner && inner.ok === false ? inner.reason : written.reason;
+            if (reason === 'rev_changed') {
                 // Changed elsewhere since the form was filled: show what is
                 // stored now and let the user make the edit again.
                 configDirty = false;
                 renderConfig();
             }
-            configError.textContent = written.reason === 'rev_changed'
+            configError.textContent = reason === 'rev_changed'
                 ? '分析设置在别处被改过了，已重新载入最新的设置。你的修改没有保存，请再改一次。'
-                : '设置没保存上，请重新填写后再试。';
+                : (inner && inner.ok === false
+                    ? '设置没保存上，请重新填写后再试。'
+                    : '设置没能写进聊天文件，请重试。');
             configError.hidden = false;
             return;
         }
-        const saved = await persist();
-        if (!saved) {
-            // The config in memory already moved on with the edit: a retry is
-            // based on that, not on the rev the form was first filled from.
-            configBaseRev = written.config.rev;
-            configError.textContent = '设置没能写进聊天文件，请重试。';
-            configError.hidden = false;
-            return;
-        }
+        configBaseRev = written.value.config.rev;
         configDirty = false;
         configError.hidden = true;
         renderAll();
@@ -518,28 +550,28 @@ export function createStatePanel(input) {
             summaryError.hidden = false;
             return;
         }
-        const written = Store.writeSummaryConfig(owner, checked.config, summaryBaseRev);
-        if (!written.ok) {
-            if (written.reason === 'rev_changed') {
+        const written = await writeMetadata(
+            [Store.MEMORY_KEY],
+            (draft) => Store.writeSummaryConfig(draft, checked.config, summaryBaseRev),
+        );
+        if (!written.ok || written.applied !== true) {
+            const inner = written.value && typeof written.value === 'object' ? written.value : null;
+            const reason = inner && inner.ok === false ? inner.reason : written.reason;
+            if (reason === 'rev_changed') {
                 // Changed elsewhere since the form was filled: show what is
                 // stored now and let the user make the edit again.
                 summaryDirty = false;
                 renderSummary();
             }
-            summaryError.textContent = written.reason === 'rev_changed'
+            summaryError.textContent = reason === 'rev_changed'
                 ? '摘要设置在别处被改过了，已重新载入最新的设置。你的修改没有保存，请再改一次。'
-                : '摘要设置没保存上，请重新填写后再试。';
+                : (inner && inner.ok === false
+                    ? '摘要设置没保存上，请重新填写后再试。'
+                    : '摘要设置没能写进聊天文件，请重试。');
             summaryError.hidden = false;
             return;
         }
-        const saved = await persist();
-        if (!saved) {
-            // Same as the analysis settings: a retry is based on what is in memory now.
-            summaryBaseRev = written.config.rev;
-            summaryError.textContent = '摘要设置没能写进聊天文件，请重试。';
-            summaryError.hidden = false;
-            return;
-        }
+        summaryBaseRev = written.value.config.rev;
         summaryDirty = false;
         summaryError.hidden = true;
         renderAll();
@@ -573,8 +605,12 @@ export function createStatePanel(input) {
      * chat state is discarded, and unsaved edits are dropped with it.
      */
     function chatChanged() {
-        Store.bumpStateEpoch(metadata());
+        const owner = metadata();
         refresh();
+        if (!owner || owner[Store.STATE_KEY] === undefined) return Promise.resolve();
+        return writeMetadata([Store.STATE_KEY], (draft) => Store.bumpStateEpoch(draft)).then(() => {
+            refresh();
+        });
     }
 
     function refresh() {

@@ -597,3 +597,171 @@ test('MESSAGE_DELETED clears a mounted recall prompt before rollback', async () 
     await st.deleteMessage(st.chat.length - 1);
     assert.notEqual(st.extensionPrompts.apercus_recall?.value, 'RECALL BLOCK');
 });
+
+test('runtime forwards raw generation, prompt, dry-run and settings-ready events to observer callbacks', async () => {
+    const st = createStMock();
+    const p = createProvider();
+    const seen = [];
+    p.provider.onGenerationStarted = (type, options, dryRun) => {
+        seen.push(['start', type, Boolean(options && options.automatic_trigger), dryRun]);
+    };
+    p.provider.onCompletionPromptReady = (...args) => seen.push(['prompt', ...args]);
+    p.provider.onGenerateAfterData = (generateData, dryRun) => {
+        seen.push(['after', Array.isArray(generateData.prompt), dryRun]);
+    };
+    p.provider.onCompletionSettingsReady = (generateData) => {
+        seen.push(['settings', generateData.model]);
+    };
+    p.provider.onGenerationFinished = (kind) => seen.push(['finish', kind]);
+    const runtime = Runtime.createMemoryRuntime({ st, providers: p.provider });
+    await runtime.start();
+
+    const settingsData = { model: 'model-a', messages: [] };
+    const afterData = { prompt: [{ role: 'user', content: 'hi' }] };
+    await st.emit(st.eventTypes.GENERATION_STARTED, 'swipe', { automatic_trigger: true }, false);
+    await st.emit(st.eventTypes.CHAT_COMPLETION_PROMPT_READY, { chat: [], dryRun: false });
+    await st.emit(st.eventTypes.GENERATE_AFTER_DATA, afterData, true);
+    await st.emit(st.eventTypes.CHAT_COMPLETION_SETTINGS_READY, settingsData);
+    await st.emit(st.eventTypes.GENERATION_ENDED, 0);
+    assert.deepEqual(seen, [
+        ['start', 'swipe', true, false],
+        ['prompt', { chat: [], dryRun: false }],
+        ['after', true, true],
+        ['settings', 'model-a'],
+        ['finish', 'ended'],
+    ]);
+});
+
+test('runtime starts when observation-only event keys are absent', async () => {
+    const st = createStMock();
+    const trimmed = { ...st.eventTypes };
+    for (const key of [
+        'CHAT_COMPLETION_PROMPT_READY',
+        'GENERATE_AFTER_DATA',
+        'CHAT_COMPLETION_SETTINGS_READY',
+        'GENERATE_AFTER_COMBINE_PROMPTS',
+    ]) {
+        delete trimmed[key];
+    }
+    st.eventTypes = trimmed;
+    const p = createProvider({
+        recall: readyRecall('r1', 1),
+        stateBlocks: { 'alice.png': 'STATE ALICE' },
+    });
+    const runtime = Runtime.createMemoryRuntime({ st, providers: p.provider });
+    await runtime.start();
+
+    const result = await st.generate({ type: 'normal', userText: '你好', replyText: '回复' });
+    assert.equal(result.messageId, 1);
+    assert.equal(p.getRecall().consumed, true);
+    assert.equal(p.log.recallWrites.length, 1);
+    assert.equal(st.extensionPrompts.apercus_recall.value, '');
+    assert.equal(st.extensionPrompts['apercus_state_alice.png'].value, 'STATE ALICE');
+});
+
+test('runtime requires cleanup events GENERATION_STOPPED and GROUP_WRAPPER_FINISHED', () => {
+    for (const key of ['GENERATION_STOPPED', 'GROUP_WRAPPER_FINISHED']) {
+        const st = createStMock();
+        const eventTypes = { ...st.eventTypes };
+        delete eventTypes[key];
+        st.eventTypes = eventTypes;
+        const p = createProvider();
+        assert.throws(
+            () => Runtime.createMemoryRuntime({ st, providers: p.provider }),
+            new RegExp(`eventTypes\.${key} is required`),
+        );
+    }
+});
+
+test('calibration dry-run marker skips injection lifecycle cleanup and finish handlers', async () => {
+    const st = createStMock();
+    const p = createProvider({
+        recall: readyRecall('r1', 1),
+        stateBlocks: { 'alice.png': 'STATE ALICE' },
+    });
+    const runtime = Runtime.createMemoryRuntime({ st, providers: p.provider });
+    await runtime.start();
+
+    await st.generate({
+        type: 'normal',
+        userText: '你好',
+        replyText: '回复',
+        emitEnd: false,
+    });
+    assert.equal(st.extensionPrompts.apercus_recall.value, 'RECALL BLOCK');
+    assert.equal(st.extensionPrompts['apercus_state_alice.png'].value, 'STATE ALICE');
+    const beforeState = runtime.getInjectionState();
+    let startedNotifications = 0;
+    p.provider.onGenerationStarted = () => { startedNotifications += 1; };
+
+    runtime.setCalibrationDryRun(true);
+    await st.emit(st.eventTypes.GENERATION_STARTED, 'normal', { automatic_trigger: false }, true);
+    assert.equal(startedNotifications, 0, 'calibration dry-run never notifies the observer');
+    assert.equal(st.extensionPrompts.apercus_recall.value, 'RECALL BLOCK');
+    assert.equal(st.extensionPrompts['apercus_state_alice.png'].value, 'STATE ALICE');
+    assert.equal(runtime.getInjectionState(), beforeState);
+    await st.emit(st.eventTypes.GENERATION_ENDED, st.chat.length);
+    await st.emit(st.eventTypes.GENERATION_STOPPED);
+    assert.equal(st.extensionPrompts.apercus_recall.value, 'RECALL BLOCK');
+    assert.equal(runtime.getInjectionState(), beforeState);
+
+    runtime.setCalibrationDryRun(false);
+    await st.emit(st.eventTypes.GENERATION_ENDED, st.chat.length);
+    assert.equal(st.extensionPrompts.apercus_recall.value, '');
+});
+
+test('a chat switch while buildRecallBlock is pending returns without injecting or consuming recall B', async () => {
+    const st = createStMock({ chatId: 'chat-A' });
+    const p = createProvider({ recall: readyRecall('rA', 1), epoch: 1 });
+    let buildStarted;
+    const started = new Promise((resolve) => { buildStarted = resolve; });
+    let releaseBuild;
+    const gate = new Promise((resolve) => { releaseBuild = resolve; });
+    p.provider.buildRecallBlock = async () => {
+        buildStarted();
+        await gate;
+        return { block: 'A BLOCK' };
+    };
+    const runtime = Runtime.createMemoryRuntime({ st, providers: p.provider });
+    await runtime.start();
+    await st.emit(st.eventTypes.GENERATION_STARTED, 'normal', { automatic_trigger: false }, false);
+    const sending = st.sendUserMessage('你好 A');
+    await started;
+    const recallB = readyRecall('rB', 1);
+    p.setRecall(recallB);
+    await st.switchChat({ chatId: 'chat-B', chat: [], chatMetadata: {} });
+    releaseBuild();
+    await sending;
+    assert.equal(st.activePrompts().apercus_recall, undefined);
+    assert.equal(p.log.recallWrites.length, 0);
+    assert.deepEqual(p.getRecall(), recallB);
+    assert.equal(p.getRecall().consumed, false);
+});
+
+test('a recall identity change while buildRecallBlock is pending leaves the recall untouched', async () => {
+    const st = createStMock({ chatId: 'chat-A' });
+    const p = createProvider({ recall: readyRecall('rA', 1), epoch: 1 });
+    let buildStarted;
+    const started = new Promise((resolve) => { buildStarted = resolve; });
+    let releaseBuild;
+    const gate = new Promise((resolve) => { releaseBuild = resolve; });
+    p.provider.buildRecallBlock = async () => {
+        buildStarted();
+        await gate;
+        return { block: 'STALE A BLOCK' };
+    };
+    const runtime = Runtime.createMemoryRuntime({ st, providers: p.provider });
+    await runtime.start();
+    await st.emit(st.eventTypes.GENERATION_STARTED, 'normal', { automatic_trigger: false }, false);
+    const sending = st.sendUserMessage('你好 A');
+    await started;
+    const recallB = readyRecall('rB', 1);
+    p.setRecall(recallB);
+    releaseBuild();
+    await sending;
+    assert.equal(st.activePrompts().apercus_recall, undefined);
+    assert.equal(p.log.recallWrites.length, 0);
+    assert.deepEqual(p.getRecall(), recallB);
+    assert.equal(p.getRecall().consumed, false);
+    assert.equal(runtime.getInjectionState().armedRecall, true, 'the stale onMessageSent did not consume the round');
+});

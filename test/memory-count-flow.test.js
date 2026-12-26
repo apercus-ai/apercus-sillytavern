@@ -199,6 +199,7 @@ test('count through the plugin route comes back as the plugin projection of the 
     assert.deepEqual(await world.hooks.countRequestTokens(request), {
         status: 'ok',
         model: 'mock-chat-a',
+        source: 'gateway',
         total: 300,
         accuracy: 'exact',
         scope: 'request',
@@ -260,20 +261,30 @@ test('a run counts, sends the very same request, and writes the state back windo
     assert.equal(world.chats(), 2);
 });
 
-test('a model the gateway cannot count is reported unsupported for source gateway, while auto falls back to bytes rough', async () => {
+test('a model the gateway cannot count stays unavailable for gateway, while explicit bytes is diagnostic', async () => {
     const world = await start('mock-uncountable');
-    // auto 先走网关，网关答不支持后退回字节粗估。
-    const auto = await world.hooks.countRequestTokens({ messages: [{ role: 'user', content: '甲' }] });
-    assert.equal(auto.status, 'ok');
-    assert.equal(auto.accuracy, 'rough');
-    assert.equal(auto.countedBy, 'bytes');
-    assert.equal(auto.scope, 'request');
+    // 后台默认来源是 gateway，网关答不支持就不发，不回退字节粗估。
+    const gateway = await world.hooks.countRequestTokens({ messages: [{ role: 'user', content: '甲' }] });
+    assert.deepEqual(gateway, { status: 'unavailable', reason: 'count_unsupported' });
+    assert.equal(world.counts(), 1);
 
-    const count = await world.hooks.countRequestTokens(
+    const bytes = await world.hooks.countRequestTokens(
+        { messages: [{ role: 'user', content: '甲' }] },
+        { source: 'bytes' },
+    );
+    assert.equal(bytes.status, 'ok');
+    assert.equal(bytes.source, 'bytes');
+    assert.equal(bytes.accuracy, 'rough');
+    assert.equal(bytes.scope, 'request');
+    assert.equal(bytes.countedBy, undefined);
+    assert.equal(world.counts(), 1);
+
+    const forced = await world.hooks.countRequestTokens(
         { messages: [{ role: 'user', content: '甲' }] },
         { source: 'gateway' },
     );
-    assert.deepEqual(count, { status: 'unavailable', reason: 'count_unsupported' });
+    assert.deepEqual(forced, { status: 'unavailable', reason: 'count_unsupported' });
+    assert.equal(world.counts(), 2);
     world.sent.length = 0;
 
     const result = await world.runner.run();
@@ -293,6 +304,7 @@ test('an official estimate without an upper bound is used as it is: counted, sen
     assert.deepEqual(count, {
         status: 'ok',
         model: 'mock-approx',
+        source: 'gateway',
         total: 1,
         accuracy: 'approx',
         scope: 'request',

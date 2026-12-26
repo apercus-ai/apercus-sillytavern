@@ -144,6 +144,14 @@ export function allocateBatchId(metadata) {
     return { ok: true, batchId: id };
 }
 
+export function writeNextBatchId(metadata, nextBatchId) {
+    if (!isPlainObject(metadata)) return fail('metadata_invalid');
+    if (!isPositiveInteger(nextBatchId)) return fail('next_batch_id_invalid');
+    const memory = memoryObject(metadata, true);
+    memory.nextBatchId = nextBatchId;
+    return { ok: true, nextBatchId };
+}
+
 export function readExcluded(metadata) {
     const read = readMemoryContainer(metadata);
     if (!read.ok) return fail(read.reason);

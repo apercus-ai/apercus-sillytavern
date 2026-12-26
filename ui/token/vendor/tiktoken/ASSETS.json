@@ -1,0 +1,30 @@
+{
+  "package": "@dqbd/tiktoken",
+  "version": "1.0.22",
+  "license": "MIT",
+  "licenseFile": "LICENSE",
+  "encoding": "o200k_base",
+  "source": "npm:@dqbd/tiktoken@1.0.22",
+  "files": {
+    "tiktoken_bg.wasm": {
+      "source": "lite/tiktoken_bg.wasm",
+      "bytes": 1073364,
+      "sha256": "870fa4e0d8fe30a02b4703b2c4e24e7a8d99dcf6a1e8416c14b239f52a2eed55"
+    },
+    "tiktoken_bg.mjs": {
+      "source": "lite/tiktoken_bg.js",
+      "bytes": 13338,
+      "sha256": "eebed1618f6cd2a9c1be475c698eebcac369c8bcff52206804b98ca67068b9c5"
+    },
+    "o200k_base.json": {
+      "source": "encoders/o200k_base.json",
+      "bytes": 2325457,
+      "sha256": "df53e1a5f146e33a1b144d12ad9d685ee1b54dbc8b0950791ed45c933b119dc1"
+    },
+    "model_to_encoding.json": {
+      "source": "model_to_encoding.json",
+      "bytes": 4186,
+      "sha256": "87a2d4e048ed2ebda0fee92a841b3527849574791bff16083c342a8b8f60688a"
+    }
+  }
+}

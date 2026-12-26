@@ -31,6 +31,8 @@ const EVENT_TYPES = Object.freeze({
     CHAT_CHANGED: 'chat_id_changed',
     CHAT_LOADED: 'chatLoaded',
     CHAT_COMPLETION_PROMPT_READY: 'chat_completion_prompt_ready',
+    GENERATE_AFTER_DATA: 'generate_after_data',
+    CHAT_COMPLETION_SETTINGS_READY: 'chat_completion_settings_ready',
     GENERATE_AFTER_COMBINE_PROMPTS: 'generate_after_combine_prompts',
 });
 

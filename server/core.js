@@ -23,6 +23,12 @@
 
 const { createGatewayClient } = require('./gateway-client');
 const { BINDING_NAMESPACE, normalizeCustomKeys, isValidBindingKey } = require('./binding-store');
+const {
+    createChatMetadataStore,
+    isCanonicalIdentifier,
+    containsForbiddenProtoKey,
+    validateMetadataDirectories,
+} = require('./chat-metadata-store');
 
 const PORTAL_ORIGIN = 'https://gateway.apercus.ai';
 const DATA_ORIGIN = 'https://api.apercus.ai';
@@ -60,6 +66,7 @@ const MEMORY_MESSAGES_MAX = 64;
 const MEMORY_CONTENT_MAX = 1000000;
 const MEMORY_CONTENT_TOTAL_MAX = 2000000;
 const MEMORY_MAX_BYTES = 4 * 1024 * 1024;
+const MEMORY_METADATA_MAX_BYTES = 4 * 1024 * 1024;
 const MEMORY_TOOL_CALLS_MAX = 16;
 const MEMORY_TOOL_CALL_ID_MAX = 128;
 const MEMORY_TOOL_CALL_NAME_MAX = 128;
@@ -75,6 +82,7 @@ const DEFAULT_MAX_BYTES = 512 * 1024;
 const DEFAULT_PLAN_RATE_LIMIT_PER_MINUTE = 6;
 const DEFAULT_MEMORY_CHAT_RATE_LIMIT_PER_MINUTE = 30;
 const DEFAULT_MEMORY_COUNT_RATE_LIMIT_PER_MINUTE = 30;
+const DEFAULT_MEMORY_METADATA_RATE_LIMIT_PER_MINUTE = 60;
 const DEFAULT_APPLY_MODEL_RATE_LIMIT_PER_MINUTE = 10;
 const DEFAULT_QUERY_RATE_LIMIT_PER_MINUTE = 60;
 const DEFAULT_RELEASE_RATE_LIMIT_PER_MINUTE = 30;
@@ -107,6 +115,10 @@ const MESSAGE_INVALID_REQUEST = '请求体仅接受 model 与 prompt 两个非�
 const MESSAGE_APPLY_MODEL_INVALID = '请求体仅接受 model 非空字符串与 switchSource 布尔值。';
 const MESSAGE_MEMORY_COUNT_INVALID = '请求体仅接受 model、messages、tools、tool_choice、response_format；messages 每项只含 role、content，assistant 可带 tool_calls，tool 可带 tool_call_id。';
 const MESSAGE_MEMORY_CHAT_INVALID = '请求体仅接受 model、messages、task、response_format；messages 每项只含 role 与 content。';
+const MESSAGE_MEMORY_METADATA_INVALID = '请求体仅接受 target、expectedIntegrity、initialize、patch 四个字段，且字段与目标标识须合法。';
+const MESSAGE_CHAT_NOT_FOUND = '目标聊天不存在。';
+const MESSAGE_METADATA_CONFLICT = '聊天记忆 metadata 与磁盘不一致，本次写入未应用。';
+const MESSAGE_METADATA_WRITE_FAILED = '聊天记忆 metadata 写入失败，原文件已保留。';
 const MESSAGE_UPSTREAM = '网关暂时不可用，请稍后重试。';
 const MESSAGE_BINDING_INVALIDATED = '绑定凭据失效（key 已重置或登录已撤销），请重新连接网关。';
 const MESSAGE_RATE_LIMITED = '请求过于频繁，请稍后重试。';
@@ -244,6 +256,10 @@ function invalidRequest() { return new GatewayError(422, 'invalid_request', MESS
 function invalidApplyModelRequest() { return new GatewayError(422, 'invalid_request', MESSAGE_APPLY_MODEL_INVALID); }
 function invalidMemoryCountRequest() { return new GatewayError(422, 'invalid_request', MESSAGE_MEMORY_COUNT_INVALID); }
 function invalidMemoryChatRequest() { return new GatewayError(422, 'invalid_request', MESSAGE_MEMORY_CHAT_INVALID); }
+function invalidMemoryMetadataRequest() { return new GatewayError(422, 'invalid_request', MESSAGE_MEMORY_METADATA_INVALID); }
+function chatNotFound() { return new GatewayError(404, 'chat_not_found', MESSAGE_CHAT_NOT_FOUND); }
+function metadataConflict() { return new GatewayError(409, 'metadata_conflict', MESSAGE_METADATA_CONFLICT); }
+function metadataWriteFailed() { return new GatewayError(500, 'metadata_write_failed', MESSAGE_METADATA_WRITE_FAILED); }
 function notConnected() { return new GatewayError(409, 'not_connected', MESSAGE_NOT_CONNECTED); }
 function loginInvalid() { return new GatewayError(409, 'not_connected', MESSAGE_LOGIN_INVALID); }
 function upstreamUnavailable() { return new GatewayError(502, 'upstream_unavailable', MESSAGE_UPSTREAM); }
@@ -954,11 +970,68 @@ function validateMemoryChatBody(payload) {
     return result;
 }
 
-// 以下取值对照网关契约 data-8（docs/api/api.md，v2.07）。rough 不是网关的取值，
-// 是插件给「不认识的 accuracy」留的保守落点。
+// /memory/metadata 严格白名单：恰含 target、expectedIntegrity、initialize、patch；
+// 任意层级出现自有 __proto__ 键即拒绝（constructor / prototype 是普通数据键）。
+function isJsonObjectValue(value) {
+    if (value === null || typeof value !== 'object' || Array.isArray(value)) return false;
+    const proto = Object.getPrototypeOf(value);
+    return proto === Object.prototype || proto === null;
+}
+
+function validateMemoryMetadataTarget(target) {
+    if (!isJsonObjectValue(target)) throw invalidMemoryMetadataRequest();
+    if (target.kind === 'single') {
+        if (!hasExactKeys(target, ['kind', 'avatarUrl', 'chatId'])) throw invalidMemoryMetadataRequest();
+        const { avatarUrl, chatId } = target;
+        if (typeof avatarUrl !== 'string' || !avatarUrl.endsWith('.png')
+            || !isCanonicalIdentifier(avatarUrl)) {
+            throw invalidMemoryMetadataRequest();
+        }
+        if (!isCanonicalIdentifier(avatarUrl.slice(0, -4))) throw invalidMemoryMetadataRequest();
+        if (!isCanonicalIdentifier(chatId)) throw invalidMemoryMetadataRequest();
+        return { kind: 'single', avatarUrl, chatId };
+    }
+    if (target.kind === 'group') {
+        if (!hasExactKeys(target, ['kind', 'chatId'])) throw invalidMemoryMetadataRequest();
+        if (!isCanonicalIdentifier(target.chatId)) throw invalidMemoryMetadataRequest();
+        return { kind: 'group', chatId: target.chatId };
+    }
+    throw invalidMemoryMetadataRequest();
+}
+
+function validateMemoryMetadataBody(payload) {
+    if (!isJsonObjectValue(payload)) throw invalidMemoryMetadataRequest();
+    if (containsForbiddenProtoKey(payload)) throw invalidMemoryMetadataRequest();
+    if (!hasExactKeys(payload, ['target', 'expectedIntegrity', 'initialize', 'patch'])) {
+        throw invalidMemoryMetadataRequest();
+    }
+    const target = validateMemoryMetadataTarget(payload.target);
+    if (typeof payload.expectedIntegrity !== 'string') throw invalidMemoryMetadataRequest();
+    if (typeof payload.initialize !== 'boolean') throw invalidMemoryMetadataRequest();
+    const patch = payload.patch;
+    if (!isJsonObjectValue(patch)) throw invalidMemoryMetadataRequest();
+    const patchKeys = Object.keys(patch);
+    if (patchKeys.length < 1 || patchKeys.length > 2) throw invalidMemoryMetadataRequest();
+    for (const key of patchKeys) {
+        if (key !== 'apercus_memory' && key !== 'apercus_state') {
+            throw invalidMemoryMetadataRequest();
+        }
+        if (!isJsonObjectValue(patch[key])) throw invalidMemoryMetadataRequest();
+    }
+    return {
+        target,
+        expectedIntegrity: payload.expectedIntegrity,
+        initialize: payload.initialize,
+        patch,
+    };
+}
+
+// 以下取值对照网关契约 data-8（docs/api/api.md，v0.7）。未知或缺失的 accuracy /
+// 非 request 的 scope 直接按 count_invalid_response 处理；countedBy 只在网关给出
+// 实际机制字符串时透传，不写占位值。
 const COUNT_OBJECT = 'chat.completions.count';
 const COUNT_ACCURACY_VALUES = ['exact', 'approx', 'rough'];
-const COUNT_SCOPE_VALUES = ['request', 'text'];
+const COUNT_SCOPE_VALUE = 'request';
 // 网关只在 approx 且实测无负偏差（或厂商声明保守上界）时给 upper；exact 恒不附。
 const COUNT_BOUND_VALUE = 'upper';
 const COUNT_INPUT_TOKENS_MAX = 2147483647;
@@ -989,13 +1062,16 @@ function clipCountText(value, maxLength) {
 }
 
 // 网关预检计数的返回 → 插件投影。只取白名单字段；不合约的形态按「拿不到数」
-// 处理，不抛错、不回显上游正文。不认识的 accuracy / scope 往保守方向落。
+// 处理，不抛错、不回显上游正文。未知/缺失 accuracy 或非 request scope 一律
+// count_invalid_response；countedBy 只在网关给出非空字符串时透传。
 // model 一律回请求里的那个，不回显上游的字符串。
 function normalizeCountResult(payload, model) {
     const invalid = () => countUnavailable(model, 'count_invalid_response');
     if (!isPlainObject(payload) || payload.object !== COUNT_OBJECT) return invalid();
     const total = payload.input_tokens;
     if (!Number.isInteger(total) || total < 0 || total > COUNT_INPUT_TOKENS_MAX) return invalid();
+    if (!COUNT_ACCURACY_VALUES.includes(payload.accuracy)) return invalid();
+    if (payload.scope !== COUNT_SCOPE_VALUE) return invalid();
     const source = isPlainObject(payload.tokenizer) ? payload.tokenizer : {};
     const tokenizer = {};
     for (const key of COUNT_TOKENIZER_KEYS) {
@@ -1005,13 +1081,13 @@ function normalizeCountResult(payload, model) {
         status: 'ok',
         model,
         total,
-        accuracy: COUNT_ACCURACY_VALUES.includes(payload.accuracy) ? payload.accuracy : 'rough',
-        scope: COUNT_SCOPE_VALUES.includes(payload.scope) ? payload.scope : 'text',
-        countedBy: typeof payload.counted_by === 'string' && payload.counted_by.length > 0
-            ? payload.counted_by.slice(0, 64)
-            : 'unknown',
+        accuracy: payload.accuracy,
+        scope: COUNT_SCOPE_VALUE,
         tokenizer,
     };
+    if (typeof payload.counted_by === 'string' && payload.counted_by.length > 0) {
+        result.countedBy = payload.counted_by.slice(0, 64);
+    }
     if (payload.bound === COUNT_BOUND_VALUE) result.bound = COUNT_BOUND_VALUE;
     if (payload.converted === true) result.converted = true;
     return result;
@@ -1108,6 +1184,9 @@ function createCore(deps) {
     const memoryCountRateLimitPerMinute = deps && deps.memoryCountRateLimitPerMinute !== undefined
         ? deps.memoryCountRateLimitPerMinute
         : DEFAULT_MEMORY_COUNT_RATE_LIMIT_PER_MINUTE;
+    const memoryMetadataRateLimitPerMinute = deps && deps.memoryMetadataRateLimitPerMinute !== undefined
+        ? deps.memoryMetadataRateLimitPerMinute
+        : DEFAULT_MEMORY_METADATA_RATE_LIMIT_PER_MINUTE;
     const applyModelRateLimitPerMinute = deps && deps.applyModelRateLimitPerMinute !== undefined
         ? deps.applyModelRateLimitPerMinute
         : DEFAULT_APPLY_MODEL_RATE_LIMIT_PER_MINUTE;
@@ -1244,6 +1323,9 @@ function createCore(deps) {
     if (!Number.isInteger(memoryCountRateLimitPerMinute) || memoryCountRateLimitPerMinute <= 0) {
         throw new TypeError('memoryCountRateLimitPerMinute must be a positive integer');
     }
+    if (!Number.isInteger(memoryMetadataRateLimitPerMinute) || memoryMetadataRateLimitPerMinute <= 0) {
+        throw new TypeError('memoryMetadataRateLimitPerMinute must be a positive integer');
+    }
     if (!Number.isInteger(queryRateLimitPerMinute) || queryRateLimitPerMinute <= 0) {
         throw new TypeError('queryRateLimitPerMinute must be a positive integer');
     }
@@ -1262,9 +1344,23 @@ function createCore(deps) {
     const takePlanToken = createPlanRateLimiter(planRateLimitPerMinute, now, RATE_WINDOW_MS);
     const takeMemoryChatToken = createPlanRateLimiter(memoryChatRateLimitPerMinute, now, RATE_WINDOW_MS);
     const takeMemoryCountToken = createPlanRateLimiter(memoryCountRateLimitPerMinute, now, RATE_WINDOW_MS);
+    const takeMemoryMetadataToken = createPlanRateLimiter(memoryMetadataRateLimitPerMinute, now, RATE_WINDOW_MS);
     const takeApplyToken = createPlanRateLimiter(applyModelRateLimitPerMinute, now, RATE_WINDOW_MS);
     const takeQueryToken = createQueryRateLimiter(queryRateLimitPerMinute, now, RATE_WINDOW_MS);
     const takeReleaseToken = createPlanRateLimiter(releaseRateLimitPerMinute, now, RATE_WINDOW_MS);
+
+    // /memory/metadata 的聊天 JSONL header 适配器；缺省用真实文件系统实现，
+    // 测试可注入同形适配器。
+    let chatMetadataStore;
+    if (deps && deps.chatMetadataStore !== undefined) {
+        if (!deps.chatMetadataStore
+            || typeof deps.chatMetadataStore.writeMetadata !== 'function') {
+            throw new TypeError('chatMetadataStore must provide writeMetadata(directories, request)');
+        }
+        chatMetadataStore = deps.chatMetadataStore;
+    } else {
+        chatMetadataStore = createChatMetadataStore();
+    }
 
     let gatewayClient = deps && deps.gatewayClient;
     if (gatewayClient) {
@@ -3510,6 +3606,55 @@ function createCore(deps) {
         }
     }
 
+    function metadataStoreErrorToGateway(error) {
+        const code = error && error.code;
+        if (code === 'forbidden') return forbidden();
+        if (code === 'chat_not_found') return chatNotFound();
+        if (code === 'metadata_conflict') return metadataConflict();
+        if (code === 'metadata_write_failed') return metadataWriteFailed();
+        return metadataWriteFailed();
+    }
+
+    // POST /memory/metadata：记忆 metadata 唯一持久化入口（plugin-3.6）。
+    // 鉴权顺序：Host → ST 用户目录 → 专用目录前置校验（root / chats / groupChats）
+    // → 严格同源 → 独立 60 次/分/root 限流 → 4 MiB 请求体 → 严格字段校验 →
+    // root 锁内整段读写。不要求网关绑定。
+    async function memoryMetadataHandler(req, res) {
+        try {
+            assertAllowedHost(req, allowedHosts);
+            const directories = planRequireDirectories(req);
+            try {
+                await validateMetadataDirectories(directories);
+            } catch (error) {
+                if (error instanceof GatewayError) throw error;
+                throw forbidden();
+            }
+            assertSameOrigin(req);
+            const root = directories.root;
+            takeMemoryMetadataToken(root);
+            const rawBody = await readPlanBody(
+                req,
+                MEMORY_METADATA_MAX_BYTES,
+                invalidMemoryMetadataRequest,
+            );
+            const request = validateMemoryMetadataBody(rawBody);
+            let outcome;
+            try {
+                outcome = await withRootLock(root, () => chatMetadataStore.writeMetadata(directories, request));
+            } catch (error) {
+                if (error instanceof GatewayError) throw error;
+                throw metadataStoreErrorToGateway(error);
+            }
+            if (!outcome || outcome.ok !== true
+                || typeof outcome.integrity !== 'string' || outcome.integrity.length === 0) {
+                throw metadataWriteFailed();
+            }
+            sendJson(res, 200, { ok: true, integrity: outcome.integrity });
+        } catch (error) {
+            sendError(res, error);
+        }
+    }
+
     // 写/刷新适配器返回值归一化：生产适配器返回结构化对象，测试/旧适配器可能
     // 仍返回 boolean。未知形态一律按失败（fail-closed）。
     function normalizeCustomWriteResult(value) {
@@ -3567,6 +3712,7 @@ function createCore(deps) {
         plan: planHandler,
         memoryCount: memoryCountHandler,
         memoryChat: memoryChatHandler,
+        memoryMetadata: memoryMetadataHandler,
         applyModel: applyModelHandler,
         connect: connectHandler,
         connectStatus: connectStatusHandler,
@@ -3588,6 +3734,7 @@ function createCore(deps) {
         router.post('/plan', handlers.plan);
         router.post('/memory/count', handlers.memoryCount);
         router.post('/memory/chat', handlers.memoryChat);
+        router.post('/memory/metadata', handlers.memoryMetadata);
         router.post('/apply-model', handlers.applyModel);
         router.post('/connect', handlers.connect);
         router.get('/connect/status', handlers.connectStatus);

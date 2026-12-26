@@ -582,40 +582,91 @@ test('count: success projects the gateway answer and forwards {model, messages} 
     assert.ok(!sent.options.body.includes('max_tokens'));
 });
 
-test('count: unknown accuracy or scope fall to the conservative side; bound and converted only when valid', async () => {
-    const wild = {
+test('count: unknown or missing accuracy and non-request scope fail as count_invalid_response', async () => {
+    const without = (key) => {
+        const copy = { ...GATEWAY_COUNT };
+        delete copy[key];
+        return copy;
+    };
+    const invalidPayloads = [
+        { ...GATEWAY_COUNT, accuracy: 'wild' },
+        without('accuracy'),
+        { ...GATEWAY_COUNT, scope: 'whole' },
+        { ...GATEWAY_COUNT, scope: 'text' },
+        without('scope'),
+        {
+            object: 'chat.completions.count',
+            input_tokens: 5,
+            accuracy: 'wild',
+            scope: 'whole',
+            counted_by: 'x'.repeat(100),
+            bound: 'upper',
+            tokenizer: 'not an object',
+        },
+    ];
+    for (const payload of invalidPayloads) {
+        const fetchImpl = makeFetch({ status: 200, body: streamOf(JSON.stringify(payload)) });
+        const result = await call(buildCore({ fetchImpl }).core.handlers.memoryCount, memoryReq('count'));
+        assert.deepEqual(result.json(), {
+            status: 'unavailable',
+            model: MODEL,
+            reason: 'count_invalid_response',
+        }, JSON.stringify(payload));
+        assert.equal(fetchImpl.calls.length, 1);
+    }
+});
+
+test('count: countedBy is omitted when missing or invalid; bound and converted only when valid', async () => {
+    // 网关只会给 upper：别的值丢掉，不往下传。counted_by 不是非空字符串时省略。
+    const sideways = {
         object: 'chat.completions.count',
         input_tokens: 5,
-        accuracy: 'wild',
-        scope: 'whole',
-        counted_by: 'x'.repeat(100),
-        bound: 'upper',
-        tokenizer: 'not an object',
+        accuracy: 'exact',
+        scope: 'request',
+        bound: 'lower',
+        converted: 'yes',
+        counted_by: 7,
     };
-    const first = await call(buildCore({ fetchImpl: makeFetch({ status: 200, body: streamOf(JSON.stringify(wild)) }) }).core.handlers.memoryCount, memoryReq('count'));
-    assert.deepEqual(first.json(), {
-        status: 'ok',
-        model: MODEL,
-        total: 5,
-        accuracy: 'rough',
-        scope: 'text',
-        countedBy: 'x'.repeat(64),
-        tokenizer: { id: '', family: '', encoding: '', version: '' },
-        bound: 'upper',
-    });
-
-    // 网关只会给 upper：别的值丢掉，不往下传。
-    const sideways = { object: 'chat.completions.count', input_tokens: 5, bound: 'lower', converted: 'yes', counted_by: 7 };
-    const second = await call(buildCore({ fetchImpl: makeFetch({ status: 200, body: streamOf(JSON.stringify(sideways)) }) }).core.handlers.memoryCount, memoryReq('count'));
+    const second = await call(
+        buildCore({ fetchImpl: makeFetch({ status: 200, body: streamOf(JSON.stringify(sideways)) }) }).core.handlers.memoryCount,
+        memoryReq('count'),
+    );
     assert.deepEqual(second.json(), {
         status: 'ok',
         model: MODEL,
         total: 5,
-        accuracy: 'rough',
-        scope: 'text',
-        countedBy: 'unknown',
+        accuracy: 'exact',
+        scope: 'request',
         tokenizer: { id: '', family: '', encoding: '', version: '' },
     });
+    assert.equal(Object.hasOwn(second.json(), 'countedBy'), false);
+
+    const missing = {
+        object: 'chat.completions.count',
+        input_tokens: 5,
+        accuracy: 'approx',
+        scope: 'request',
+    };
+    const third = await call(
+        buildCore({ fetchImpl: makeFetch({ status: 200, body: streamOf(JSON.stringify(missing)) }) }).core.handlers.memoryCount,
+        memoryReq('count'),
+    );
+    assert.deepEqual(third.json(), {
+        status: 'ok',
+        model: MODEL,
+        total: 5,
+        accuracy: 'approx',
+        scope: 'request',
+        tokenizer: { id: '', family: '', encoding: '', version: '' },
+    });
+    assert.equal(Object.hasOwn(third.json(), 'countedBy'), false);
+
+    const clipped = { ...missing, counted_by: 'x'.repeat(100) };
+    const fourth = await call(
+        buildCore({ fetchImpl: makeFetch({ status: 200, body: streamOf(JSON.stringify(clipped)) }) }).core.handlers.memoryCount,
+        memoryReq('count'),
+    );
+    assert.equal(fourth.json().countedBy, 'x'.repeat(64));
 });
 
 test('count: gateway status codes map to fixed unavailable reasons without retry; the body is never echoed', async () => {

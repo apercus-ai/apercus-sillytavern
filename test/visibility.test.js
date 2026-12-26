@@ -168,6 +168,21 @@ test('markEntryStale updates identities, clears hidden flags, and increments rev
     assert.equal(result.entry.sources[0].hiddenByMemory, false);
 });
 
+test('markEntryStalePreserveHidden marks stale and keeps recorded hiddenByMemory flags', () => {
+    const input = entry('e1', [
+        source(0, { hiddenByMemory: true }),
+        source(1, { hiddenByMemory: false }),
+    ], { rev: 4 });
+    const result = V.markEntryStalePreserveHidden(input);
+    assert.equal(result.ok, true);
+    assert.equal(result.entry.status, 'stale');
+    assert.equal(result.entry.rev, 5);
+    assert.deepEqual(result.entry.sources.map((item) => item.hiddenByMemory), [true, false]);
+    assert.equal(input.status, 'ok', 'input entry is not mutated');
+    assert.equal(input.rev, 4);
+    assert.equal(V.markEntryStalePreserveHidden(null).ok, false);
+});
+
 test('planHideRanges merges only consecutive source messageids', () => {
     assert.deepEqual(V.planHideRanges([5, 3, 4, 4, 9, 10]), {
         ok: true,
@@ -195,6 +210,7 @@ test('filterVisibleStoryMessages excludes hidden, ignored and tool invocation me
         ignored,
         { messageid: 3, text: 'tool', is_system: false, extra: { tool_invocations: [] } },
         { messageid: 4, text: 'visible2' },
+        { messageid: 5, text: 'role tool', role: 'tool' },
     ]);
     assert.equal(result.ok, true);
     assert.deepEqual(result.messages.map((message) => message.messageid), [0, 4]);

@@ -35,6 +35,7 @@ function transportReason(result) {
  *   request: (path: string, options: object) => Promise<object>,
  *   currentModel: () => (string|null),
  *   onLoginInvalid?: (result: object) => (void|Promise<void>),
+ *   localTokenizer?: { countTexts: (texts: string[]) => any, tokenizer?: object },
  * }} deps
  */
 export function createMemoryRequestHooks(deps) {
@@ -64,7 +65,8 @@ export function createMemoryRequestHooks(deps) {
     // Gateway source for the memory-1 estimator: POST /memory/count with the
     // final request view, projecting the plugin's answer to the estimator's
     // accepted shape. Unavailable answers and transport failures become
-    // `{status:'unavailable', reason}` so `auto` can fall back to bytes.
+    // `{status:'unavailable', reason}`; Gateway failures never fall back to
+    // bytes, and `auto` no longer calls Gateway.
     async function countGateway(body) {
         const result = await post('/memory/count', JSON.stringify(body));
         if (!isPlainObject(result) || result.ok !== true) {
@@ -81,20 +83,30 @@ export function createMemoryRequestHooks(deps) {
                 reason: typeof count.reason === 'string' ? count.reason : 'count_invalid_response',
             };
         }
+        if (!ACCURACY_VALUES.includes(count.accuracy) || count.scope !== 'request') {
+            return { status: 'unavailable', reason: 'count_invalid_response' };
+        }
         const projected = {
             status: 'ok',
             total: count.total,
-            accuracy: ACCURACY_VALUES.includes(count.accuracy) ? count.accuracy : 'rough',
-            scope: count.scope === 'request' ? 'request' : 'text',
-            countedBy: typeof count.countedBy === 'string' ? count.countedBy : 'unknown',
+            accuracy: count.accuracy,
+            scope: 'request',
             tokenizer: isPlainObject(count.tokenizer) ? count.tokenizer : {},
         };
+        if (typeof count.countedBy === 'string' && count.countedBy.length > 0) {
+            projected.countedBy = count.countedBy;
+        }
         if (count.bound === 'upper') projected.bound = 'upper';
         if (count.converted === true) projected.converted = true;
         return projected;
     }
 
-    const estimator = createTokenEstimator({ countGateway });
+    const estimator = createTokenEstimator({
+        countGateway,
+        localTokenizer: deps.localTokenizer,
+        lastRequestStore: deps.lastRequestStore,
+        getLastRequestSnapshot: deps.getLastRequestSnapshot,
+    });
 
     // The final request view may carry `model` (§5.6): request.model wins over
     // options.model and currentModel; otherwise options.model, then currentModel.
@@ -119,7 +131,10 @@ export function createMemoryRequestHooks(deps) {
         if (model === null) {
             return { status: 'unavailable', reason: 'request_unavailable' };
         }
-        const source = isPlainObject(options) && options.source !== undefined ? options.source : 'auto';
+        // Background admission (summary/search/state/profile) needs the
+        // Gateway full-request count, so this hook keeps gateway as its
+        // default; callers may still explicitly pick auto/local/bytes/actual.
+        const source = isPlainObject(options) && options.source !== undefined ? options.source : 'gateway';
         const result = await estimator.countRequestTokens(request, { model, source });
         if (result.status === 'ok') return result;
         if (result.reason === 'request_invalid' || result.reason === 'model_unavailable') {

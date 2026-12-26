@@ -11,6 +11,8 @@
 import { planRecallInjection, planRecallNeighborFloors } from './injection.mjs';
 import { renderRecallBlock } from './recall-prompt.mjs';
 
+export { effectiveRecallTokens } from '../token/budget.mjs';
+
 function isPlainObject(value) {
     return value !== null && typeof value === 'object' && !Array.isArray(value);
 }
@@ -83,6 +85,7 @@ export function buildRecallBlockFromPlan(input) {
         }
     }
 
+    let reserveTokens = planned.usedTokens;
     let addedNeighborIds = [];
     if (sourceMessageIds.length > 0 && Array.isArray(input.neighbors)
         && planned.remainingMessages > 0 && planned.remainingTokens > 0) {
@@ -105,6 +108,7 @@ export function buildRecallBlockFromPlan(input) {
                     addedNeighborIds.push(messageid);
                 }
             }
+            reserveTokens = planned.usedTokens + neighborPlan.usedTokens;
         }
     }
 
@@ -112,6 +116,7 @@ export function buildRecallBlockFromPlan(input) {
         return {
             ok: true,
             block: null,
+            reserveTokens: 0,
             selected: planned.selected,
             droppedEventIds: planned.droppedEventIds,
             addedNeighborIds,
@@ -122,6 +127,7 @@ export function buildRecallBlockFromPlan(input) {
     return {
         ok: true,
         block: rendered.block,
+        reserveTokens,
         selected: planned.selected,
         droppedEventIds: planned.droppedEventIds,
         addedNeighborIds,

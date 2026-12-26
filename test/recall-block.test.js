@@ -43,6 +43,8 @@ test('renders sources for first three events, summaries for later, then neighbor
     assert.doesNotMatch(built.block, /用户隐藏/);
     assert.deepEqual(built.addedNeighborIds, [2]);
     assert.deepEqual(built.selected.map((item) => item.mode), ['sources', 'sources', 'sources', 'summary']);
+    // 4 source messages x 100 + 1 summary x 20 + 1 neighbor x 50.
+    assert.equal(built.reserveTokens, 470);
 });
 
 test('returns block null when nothing fits and fails closed on bad input', () => {
@@ -55,6 +57,7 @@ test('returns block null when nothing fits and fails closed on bad input', () =>
     });
     assert.equal(empty.ok, true);
     assert.equal(empty.block, null);
+    assert.equal(empty.reserveTokens, 0);
     assert.deepEqual(empty.droppedEventIds, ['1-1']);
     assert.equal(RB.buildRecallBlockFromPlan({ events: null }).ok, false);
 });

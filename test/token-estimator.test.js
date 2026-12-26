@@ -1,22 +1,45 @@
 'use strict';
 
-const { before, test } = require('node:test');
+const { after, before, test } = require('node:test');
 const assert = require('node:assert/strict');
+const fs = require('node:fs');
 const { pathToFileURL } = require('node:url');
 const path = require('node:path');
 
 let E;
+let M;
+let T;
+let L;
+let B;
+let C;
+let engine;
+let LOCAL;
 
 before(async () => {
-    E = await import(pathToFileURL(path.join(__dirname, '..', 'ui', 'token', 'estimator.mjs')).href);
+    const url = (name) => pathToFileURL(path.join(__dirname, '..', 'ui', 'token', name)).href;
+    E = await import(url('estimator.mjs'));
+    M = await import(url('model-assets.mjs'));
+    T = await import(url('tokenizer-engine.mjs'));
+    L = await import(url('last-request.mjs'));
+    B = await import(url('budget.mjs'));
+    C = await import(url('count-cache.mjs'));
+    LOCAL = M.LOCAL_TOKENIZER;
+    const base = path.join(__dirname, '..', 'ui', 'token');
+    engine = await T.loadTokenizerEngine({
+        loadAsset: async (relative) => fs.readFileSync(path.join(base, relative)),
+    });
 });
 
-const MODEL = 'model-a';
-const TOKENIZER = { id: 'tok', family: 'fam', encoding: 'enc', version: 'v1' };
+after(() => {
+    if (engine) engine.dispose();
+});
+
+const MODEL = 'gpt-4o';
+const UNKNOWN_MODEL = 'model-a';
 const REQUEST = {
     messages: [
-        { role: 'system', content: '系统提示' },
-        { role: 'user', content: '第 1 楼' },
+        { role: 'system', content: 'hello world' },
+        { role: 'user', content: '汉' },
     ],
 };
 
@@ -27,12 +50,43 @@ function okCount(overrides) {
         accuracy: 'exact',
         scope: 'request',
         countedBy: 'official_count',
-        tokenizer: { ...TOKENIZER },
+        tokenizer: { id: 'tok', family: 'fam', encoding: 'enc', version: 'v1' },
         ...overrides,
     };
 }
 
-test('constants and bytesTokenCount follow the bytes-3.35 contract', () => {
+function makeMeta(model, overrides) {
+    return {
+        source: 'local',
+        tokenizer: LOCAL,
+        chatId: 'chat-1',
+        modelId: model,
+        requestSeq: 'req-1',
+        structureKey: 'struct-1',
+        ...overrides,
+    };
+}
+
+function snapshotInput(overrides) {
+    return {
+        chatId: 'chat-1',
+        modelId: MODEL,
+        catalogRevision: 'catalog-1',
+        epoch: 7,
+        requestSeq: 'req-9',
+        structureKey: 'struct-9',
+        source: 'actual',
+        totalInputTokens: 5000,
+        historyTokens: 2000,
+        recallTokens: 500,
+        accuracy: 'exact',
+        countedBy: 'gateway',
+        tokenizer: { ...LOCAL },
+        ...overrides,
+    };
+}
+
+test('constants and bytesTokenCount follow the contract', () => {
     assert.deepEqual(E.BYTES_TOKENIZER, {
         id: 'bytes-3.35',
         family: 'bytes',
@@ -42,6 +96,8 @@ test('constants and bytesTokenCount follow the bytes-3.35 contract', () => {
     assert.equal(Object.isFrozen(E.BYTES_TOKENIZER), true);
     assert.equal(E.BYTES_PER_TOKEN, 3.35);
     assert.equal(E.DEFAULT_DRAFT_TOKENS, 512);
+    assert.deepEqual(E.LOCAL_TOKENIZER, LOCAL);
+    assert.equal(Object.isFrozen(LOCAL), true);
 
     assert.equal(E.bytesTokenCount(''), 0);
     assert.equal(E.bytesTokenCount('abc'), 1);
@@ -49,46 +105,73 @@ test('constants and bytesTokenCount follow the bytes-3.35 contract', () => {
     assert.equal(E.bytesTokenCount('汉'), 1);
     assert.equal(E.bytesTokenCount('汉字'), 2);
     assert.equal(E.bytesTokenCount('a'.repeat(335)), 100);
-    // Recall tags (and a trailing unclosed prefix) are stripped before counting.
     assert.equal(E.bytesTokenCount('abcd<!--apercus-recall-->'), 2);
     assert.equal(E.bytesTokenCount('<!--apercus-recall-->'), 0);
     assert.equal(E.bytesTokenCount('abc<!--apercus'), 1);
     assert.throws(() => E.bytesTokenCount(5), TypeError);
 });
 
-test('countRequestTokens with source bytes never calls the gateway and reports rough', async () => {
+test('countRequestTokens with source bytes is explicit, rough and never calls the gateway', async () => {
     let called = 0;
-    const est = E.createTokenEstimator({ countGateway: async () => { called += 1; return okCount(); } });
+    const est = E.createTokenEstimator({
+        countGateway: async () => { called += 1; return okCount(); },
+        localTokenizer: engine,
+    });
     const result = await est.countRequestTokens(REQUEST, { model: MODEL, source: 'bytes' });
     assert.deepEqual(result, {
         status: 'ok',
         model: MODEL,
-        total: Math.ceil((Buffer.byteLength('系统提示', 'utf8') + Buffer.byteLength('第 1 楼', 'utf8')) / 3.35),
+        source: 'bytes',
+        total: Math.ceil((Buffer.byteLength('hello world', 'utf8') + Buffer.byteLength('汉', 'utf8')) / 3.35),
         accuracy: 'rough',
         tokenizer: E.BYTES_TOKENIZER,
-        countedBy: 'bytes',
         scope: 'request',
     });
+    assert.equal(Object.hasOwn(result, 'countedBy'), false);
     assert.equal(called, 0);
 });
 
-test('countRequestTokens without a countGateway: auto falls back to bytes, gateway is unavailable', async () => {
-    const est = E.createTokenEstimator();
-    const auto = await est.countRequestTokens(REQUEST, { model: MODEL });
-    assert.equal(auto.status, 'ok');
-    assert.equal(auto.accuracy, 'rough');
-    assert.equal(auto.countedBy, 'bytes');
-    assert.equal(auto.scope, 'request');
-    assert.equal(auto.tokenizer, E.BYTES_TOKENIZER);
-
-    const gateway = await est.countRequestTokens(REQUEST, { model: MODEL, source: 'gateway' });
-    assert.deepEqual(gateway, { status: 'unavailable', model: MODEL, reason: 'gateway_unavailable' });
+test('countRequestTokens auto and local use the local tokenizer only and stay rough for full requests', async () => {
+    let called = 0;
+    const est = E.createTokenEstimator({
+        countGateway: async () => { called += 1; return okCount(); },
+        localTokenizer: engine,
+    });
+    for (const source of ['auto', 'local']) {
+        const result = await est.countRequestTokens(REQUEST, { model: MODEL, source });
+        assert.deepEqual(result, {
+            status: 'ok',
+            model: MODEL,
+            source: 'local',
+            total: 3, // 'hello world'=2 + '汉'=1
+            accuracy: 'rough', // full request lacks Chat Completions wrapper
+            tokenizer: LOCAL,
+            scope: 'request',
+        });
+        assert.equal(Object.hasOwn(result, 'countedBy'), false);
+    }
+    const unknown = await est.countRequestTokens(REQUEST, { model: UNKNOWN_MODEL });
+    assert.equal(unknown.status, 'ok');
+    assert.equal(unknown.source, 'local');
+    assert.equal(unknown.accuracy, 'rough');
+    assert.equal(called, 0);
 });
 
-test('countRequestTokens validates model, source and the request view before calling the gateway', async () => {
+test('countRequestTokens auto returns unavailable when no local tokenizer is available (no bytes/gateway fallback)', async () => {
+    let called = 0;
+    const est = E.createTokenEstimator({
+        countGateway: async () => { called += 1; return okCount(); },
+    });
+    const result = await est.countRequestTokens(REQUEST, { model: MODEL });
+    assert.deepEqual(result, { status: 'unavailable', model: MODEL, reason: 'tokenizer_unavailable' });
+    assert.equal(called, 0);
+});
+
+test('countRequestTokens validates model, source and the request view before counting', async () => {
     const calls = [];
     const est = E.createTokenEstimator({
         countGateway: async (request) => { calls.push(request); return okCount(); },
+        localTokenizer: engine,
     });
 
     for (const model of [undefined, null, '', 7, 'm'.repeat(513)]) {
@@ -106,7 +189,6 @@ test('countRequestTokens validates model, source and the request view before cal
         { ...REQUEST, temperature: 0.2 },
         { messages: [] },
         { messages: 'x' },
-        { messages: Array.from({ length: 65 }, () => ({ role: 'user', content: 'x' })) },
         { messages: [{ role: 'tool', content: 'r' }] },
         { messages: [{ role: 'user', content: '' }] },
         { messages: [{ role: 'user', content: 'x', name: 'n' }] },
@@ -132,6 +214,14 @@ test('countRequestTokens validates model, source and the request view before cal
         assert.deepEqual(result, { status: 'unavailable', model: MODEL, reason: 'request_invalid' }, JSON.stringify(request).slice(0, 80));
     }
     assert.equal(calls.length, 0);
+
+    // The v0.7 `/memory/count` contract has no fixed message-count cap; many
+    // small messages remain valid.
+    const many = await est.countRequestTokens(
+        { messages: Array.from({ length: 65 }, () => ({ role: 'user', content: 'x' })) },
+        { model: MODEL, source: 'bytes' },
+    );
+    assert.equal(many.status, 'ok');
 });
 
 test('countRequestTokens accepts a request view carrying its own model', async () => {
@@ -141,17 +231,19 @@ test('countRequestTokens accepts a request view carrying its own model', async (
             calls.push(body);
             return okCount({ total: 9 });
         },
+        localTokenizer: engine,
     });
     const view = {
         model: 'view-model',
-        messages: [{ role: 'user', content: 'abcd' }],
+        messages: [{ role: 'user', content: 'hello world' }],
         tools: [{ type: 'function', function: { name: 'f', parameters: { type: 'object' } } }],
         tool_choice: 'required',
         response_format: { type: 'json_object' },
     };
-    const result = await est.countRequestTokens(view, { model: 'option-model' });
+    const result = await est.countRequestTokens(view, { model: 'option-model', source: 'gateway' });
     assert.equal(result.status, 'ok');
     assert.equal(result.model, 'view-model');
+    assert.equal(result.source, 'gateway');
     assert.equal(result.total, 9);
     assert.deepEqual(calls, [{
         model: 'view-model',
@@ -161,25 +253,23 @@ test('countRequestTokens accepts a request view carrying its own model', async (
         response_format: view.response_format,
     }]);
 
-    // The request-view model wins for bytes estimation too.
-    const bytes = await est.countRequestTokens(view, { model: 'option-model', source: 'bytes' });
-    assert.equal(bytes.status, 'ok');
-    assert.equal(bytes.model, 'view-model');
+    const local = await est.countRequestTokens(view, { model: 'option-model', source: 'local' });
+    assert.equal(local.status, 'ok');
+    assert.equal(local.model, 'view-model');
+    assert.equal(local.source, 'local');
+    assert.equal(local.accuracy, 'rough');
 
-    // Without a request-view model the option model is used.
     const fromOption = await est.countRequestTokens({ messages: view.messages }, { model: 'option-model' });
     assert.equal(fromOption.status, 'ok');
     assert.equal(fromOption.model, 'option-model');
-    assert.deepEqual(calls[1], { model: 'option-model', messages: view.messages });
+    assert.equal(fromOption.source, 'local');
 
-    // A present but invalid request-view model fails closed instead of falling back.
     for (const model of ['', 5, 'm'.repeat(513)]) {
         assert.deepEqual(
             await est.countRequestTokens({ ...view, model }, { model: 'option-model' }),
             { status: 'unavailable', model: typeof model === 'string' ? model : '', reason: 'model_unavailable' },
         );
     }
-    assert.equal(calls.length, 2);
 });
 
 test('countRequestTokens forwards {model, ...request} and normalizes the gateway answer', async () => {
@@ -207,12 +297,14 @@ test('countRequestTokens forwards {model, ...request} and normalizes the gateway
                 converted: true,
             });
         },
+        localTokenizer: engine,
     });
-    const result = await est.countRequestTokens(request, { model: MODEL });
+    const result = await est.countRequestTokens(request, { model: MODEL, source: 'gateway' });
     assert.deepEqual(calls, [{ model: MODEL, ...request }]);
     assert.deepEqual(result, {
         status: 'ok',
         model: MODEL,
+        source: 'gateway',
         total: 18342,
         accuracy: 'approx',
         tokenizer: { id: 't', family: 'f', encoding: '', version: 'v' },
@@ -222,16 +314,31 @@ test('countRequestTokens forwards {model, ...request} and normalizes the gateway
         converted: true,
     });
 
-    // bound is only ever 'upper'; converted only when true.
     const sideways = E.createTokenEstimator({
         countGateway: async () => okCount({ bound: 'lower', converted: 'yes' }),
+        localTokenizer: engine,
     });
-    const projected = await sideways.countRequestTokens(REQUEST, { model: MODEL });
+    const projected = await sideways.countRequestTokens(REQUEST, { model: MODEL, source: 'gateway' });
     assert.equal(Object.hasOwn(projected, 'bound'), false);
     assert.equal(Object.hasOwn(projected, 'converted'), false);
+
+    // countedBy is optional on the estimator's gateway channel; only real
+    // Gateway-provided mechanisms are passed through.
+    const withoutCountedBy = E.createTokenEstimator({
+        countGateway: async () => {
+            const reply = okCount();
+            delete reply.countedBy;
+            return reply;
+        },
+        localTokenizer: engine,
+    });
+    const bare = await withoutCountedBy.countRequestTokens(REQUEST, { model: MODEL, source: 'gateway' });
+    assert.equal(bare.status, 'ok');
+    assert.equal(bare.source, 'gateway');
+    assert.equal(Object.hasOwn(bare, 'countedBy'), false);
 });
 
-test('countRequestTokens gateway failures and wrong scope: gateway stays unavailable, auto falls back to bytes', async () => {
+test('countRequestTokens gateway failures stay unavailable for gateway; local sources never touch Gateway', async () => {
     const failures = [
         [okCount({ total: -1 }), 'count_invalid_response'],
         [okCount({ total: 1.5 }), 'count_invalid_response'],
@@ -248,27 +355,65 @@ test('countRequestTokens gateway failures and wrong scope: gateway stays unavail
         ['garbage', 'count_invalid_response'],
     ];
     for (const [reply, reason] of failures) {
-        const est = E.createTokenEstimator({ countGateway: async () => reply });
+        let called = 0;
+        const est = E.createTokenEstimator({
+            countGateway: async () => { called += 1; return reply; },
+            localTokenizer: engine,
+        });
         const gateway = await est.countRequestTokens(REQUEST, { model: MODEL, source: 'gateway' });
         assert.deepEqual(gateway, { status: 'unavailable', model: MODEL, reason }, JSON.stringify(reply));
+        assert.equal(called, 1);
 
         const auto = await est.countRequestTokens(REQUEST, { model: MODEL });
         assert.equal(auto.status, 'ok', JSON.stringify(reply));
+        assert.equal(auto.source, 'local');
         assert.equal(auto.accuracy, 'rough');
-        assert.equal(auto.countedBy, 'bytes');
         assert.equal(auto.scope, 'request');
         assert.equal(auto.model, MODEL);
+        assert.equal(called, 1); // auto never called Gateway
     }
 
-    const throwing = E.createTokenEstimator({ countGateway: async () => { throw new Error('boom'); } });
+    const throwing = E.createTokenEstimator({
+        countGateway: async () => { throw new Error('boom'); },
+        localTokenizer: engine,
+    });
     assert.deepEqual(
         await throwing.countRequestTokens(REQUEST, { model: MODEL, source: 'gateway' }),
         { status: 'unavailable', model: MODEL, reason: 'gateway_unavailable' },
     );
-    assert.equal((await throwing.countRequestTokens(REQUEST, { model: MODEL })).accuracy, 'rough');
+    assert.equal((await throwing.countRequestTokens(REQUEST, { model: MODEL })).source, 'local');
 });
 
-test('countRequestTokens bytes fallback counts content, tool calls and serialized request fields', async () => {
+test('countRequestTokens source actual only consumes a trusted in-memory snapshot', async () => {
+    const store = L.createLastRequestStore();
+    const est = E.createTokenEstimator({ localTokenizer: engine, lastRequestStore: store });
+    const request = { messages: [{ role: 'user', content: 'hello world' }] };
+
+    assert.deepEqual(
+        await est.countRequestTokens(request, { model: MODEL, source: 'actual' }),
+        { status: 'unavailable', model: MODEL, reason: 'actual_unavailable' },
+    );
+
+    assert.equal(store.set(snapshotInput()).ok, true);
+    const actual = await est.countRequestTokens(request, { model: MODEL, source: 'actual' });
+    assert.deepEqual(actual, {
+        status: 'ok',
+        model: MODEL,
+        source: 'actual',
+        total: 5000,
+        accuracy: 'exact',
+        tokenizer: { ...LOCAL },
+        scope: 'request',
+    });
+    assert.equal(Object.hasOwn(actual, 'countedBy'), false);
+
+    assert.deepEqual(
+        await est.countRequestTokens(request, { model: UNKNOWN_MODEL, source: 'actual' }),
+        { status: 'unavailable', model: UNKNOWN_MODEL, reason: 'actual_unavailable' },
+    );
+});
+
+test('countRequestTokens bytes fallback counts content, tool calls and serialized request fields without countedBy', async () => {
     const request = {
         messages: [
             { role: 'system', content: 'abcd<!--apercus-recall-->' },
@@ -288,55 +433,76 @@ test('countRequestTokens bytes fallback counts content, tool calls and serialize
         + Buffer.byteLength(JSON.stringify(request.tools), 'utf8')
         + Buffer.byteLength(JSON.stringify(request.tool_choice), 'utf8')
         + Buffer.byteLength(JSON.stringify(request.response_format), 'utf8');
-    const est = E.createTokenEstimator({ countGateway: async () => ({ status: 'unavailable', reason: 'count_failed' }) });
-    const auto = await est.countRequestTokens(request, { model: MODEL });
+    const est = E.createTokenEstimator({
+        countGateway: async () => ({ status: 'unavailable', reason: 'count_failed' }),
+        localTokenizer: engine,
+    });
     const bytesOnly = await est.countRequestTokens(request, { model: MODEL, source: 'bytes' });
-    assert.equal(auto.status, 'ok');
-    assert.equal(auto.total, Math.ceil(bytes / 3.35));
-    assert.deepEqual(auto, bytesOnly);
+    assert.equal(bytesOnly.status, 'ok');
+    assert.equal(bytesOnly.total, Math.ceil(bytes / 3.35));
+    assert.equal(bytesOnly.source, 'bytes');
+    assert.equal(Object.hasOwn(bytesOnly, 'countedBy'), false);
 });
 
-test('countMessageTokens counts canonical text per message and returns a Map keyed by messageid', () => {
-    const est = E.createTokenEstimator();
+test('countMessageTokens: local exact for confirmed models, rough for unknown, bytes explicit, gateway/actual unavailable', async () => {
+    const est = E.createTokenEstimator({ localTokenizer: engine });
     const messages = [
-        { messageid: 0, text: 'abc' },
-        { messageid: 1, text: '' },
-        { messageid: 2, text: '汉' },
-        { messageid: 3, text: '<!--apercus-recall-->' },
-        { messageid: 4, text: 'abcd<!--apercus-recall-->', is_system: true, extra: {} },
+        { messageid: 0, text: 'hello world' }, // 2
+        { messageid: 1, text: '' }, // 0
+        { messageid: 2, text: '汉' }, // 1
+        { messageid: 3, text: '<!--apercus-recall-->' }, // 0
+        { messageid: 4, text: 'hello world<!--apercus-recall-->', is_system: true, extra: {} }, // 2
     ];
-    for (const source of ['bytes', 'auto']) {
-        const result = est.countMessageTokens(messages, { model: MODEL, source });
-        assert.equal(result.status, 'ok');
-        assert.equal(result.model, MODEL);
-        assert.equal(result.counts instanceof Map, true);
-        assert.deepEqual([...result.counts.entries()], [[0, 1], [1, 0], [2, 1], [3, 0], [4, 2]]);
-        assert.equal(result.total, 4);
-        assert.equal(result.accuracy, 'rough');
-        assert.equal(result.tokenizer, E.BYTES_TOKENIZER);
-        assert.equal(result.countedBy, 'bytes');
-        assert.equal(result.scope, 'message_text');
-    }
 
-    const empty = est.countMessageTokens([], { model: MODEL });
+    const exact = await est.countMessageTokens(messages, { model: MODEL });
+    assert.equal(exact.status, 'ok');
+    assert.equal(exact.source, 'local');
+    assert.equal(exact.accuracy, 'exact');
+    assert.equal(exact.model, MODEL);
+    assert.equal(exact.counts instanceof Map, true);
+    assert.deepEqual([...exact.counts.entries()], [[0, 2], [1, 0], [2, 1], [3, 0], [4, 2]]);
+    assert.equal(exact.total, 5);
+    assert.deepEqual(exact.tokenizer, LOCAL);
+    assert.equal(Object.hasOwn(exact, 'countedBy'), false);
+    assert.equal(exact.scope, 'message_text');
+
+    const unknown = await est.countMessageTokens(messages, { model: UNKNOWN_MODEL });
+    assert.equal(unknown.status, 'ok');
+    assert.equal(unknown.source, 'local');
+    assert.equal(unknown.accuracy, 'rough');
+    assert.equal(unknown.total, 5);
+
+    const bytes = await est.countMessageTokens(messages, { model: MODEL, source: 'bytes' });
+    assert.equal(bytes.status, 'ok');
+    assert.equal(bytes.source, 'bytes');
+    assert.equal(bytes.accuracy, 'rough');
+    assert.deepEqual(bytes.tokenizer, E.BYTES_TOKENIZER);
+    assert.equal(Object.hasOwn(bytes, 'countedBy'), false);
+    assert.equal(bytes.total, 9); // 4 + 0 + 1 + 0 + 4 per-message bytes
+
+    const empty = await est.countMessageTokens([], { model: MODEL });
     assert.equal(empty.status, 'ok');
     assert.equal(empty.total, 0);
     assert.equal(empty.counts.size, 0);
 
-    // Current Gateway precheck has no text scope: gateway fails, auto does not
-    // need the gateway at all.
     let called = 0;
-    const withGateway = E.createTokenEstimator({ countGateway: async () => { called += 1; return okCount(); } });
+    const withGateway = E.createTokenEstimator({
+        localTokenizer: engine,
+        countGateway: async () => { called += 1; return okCount(); },
+    });
     assert.deepEqual(
-        withGateway.countMessageTokens(messages, { model: MODEL, source: 'gateway' }),
+        await withGateway.countMessageTokens(messages, { model: MODEL, source: 'gateway' }),
         { status: 'unavailable', model: MODEL, reason: 'scope_unavailable' },
     );
-    assert.equal(withGateway.countMessageTokens(messages, { model: MODEL }).status, 'ok');
+    assert.deepEqual(
+        await withGateway.countMessageTokens(messages, { model: MODEL, source: 'actual' }),
+        { status: 'unavailable', model: MODEL, reason: 'scope_unavailable' },
+    );
     assert.equal(called, 0);
 });
 
-test('countMessageTokens rejects malformed message views, models and sources', () => {
-    const est = E.createTokenEstimator();
+test('countMessageTokens rejects malformed message views, models and sources', async () => {
+    const est = E.createTokenEstimator({ localTokenizer: engine });
     const badMessages = [
         null,
         'x',
@@ -354,80 +520,170 @@ test('countMessageTokens rejects malformed message views, models and sources', (
     ];
     for (const messages of badMessages) {
         assert.deepEqual(
-            est.countMessageTokens(messages, { model: MODEL }),
+            await est.countMessageTokens(messages, { model: MODEL }),
             { status: 'unavailable', model: MODEL, reason: 'messages_invalid' },
             JSON.stringify(messages),
         );
     }
     assert.deepEqual(
-        est.countMessageTokens([], { model: '' }),
+        await est.countMessageTokens([], { model: '' }),
         { status: 'unavailable', model: '', reason: 'model_unavailable' },
     );
     assert.deepEqual(
-        est.countMessageTokens([], { model: MODEL, source: 'weird' }),
+        await est.countMessageTokens([], { model: MODEL, source: 'weird' }),
         { status: 'unavailable', model: MODEL, reason: 'source_invalid' },
     );
 });
 
-test('estimateVisibleStoryTokens filters system, tool and ignored messages and sums per-message counts', () => {
-    const est = E.createTokenEstimator();
+test('countMessageTokens reuses the shared cache and clears it on model change or explicit clear', async () => {
+    const cache = C.createMessageCountCache();
+    let calls = 0;
+    const counting = {
+        tokenizer: LOCAL,
+        countTexts: async (texts) => {
+            calls += 1;
+            return engine.countTexts(texts);
+        },
+    };
+    const est = E.createTokenEstimator({ localTokenizer: counting, cache });
+    const messages = [{ messageid: 0, text: 'hello world' }];
+
+    const first = await est.countMessageTokens(messages, { model: MODEL });
+    assert.equal(first.total, 2);
+    assert.equal(first.accuracy, 'exact');
+    assert.equal(calls, 1);
+    assert.equal(cache.size, 1);
+
+    const second = await est.countMessageTokens(messages, { model: MODEL });
+    assert.equal(second.total, 2);
+    assert.equal(calls, 1); // cache hit
+    assert.equal(cache.size, 1);
+
+    // Different scope keeps a separate entry.
+    const visible = await est.estimateVisibleStoryTokens(messages, { model: MODEL });
+    assert.equal(visible.total, 2);
+    assert.equal(calls, 2);
+    assert.equal(cache.size, 2);
+
+    // Model switch clears the whole cache and recomputes with new accuracy.
+    const unknown = await est.countMessageTokens(messages, { model: UNKNOWN_MODEL });
+    assert.equal(unknown.accuracy, 'rough');
+    assert.equal(calls, 3);
+    assert.equal(cache.size, 1);
+
+    est.clearCache();
+    assert.equal(cache.size, 0);
+    await est.countMessageTokens(messages, { model: UNKNOWN_MODEL });
+    assert.equal(calls, 4);
+});
+
+test('non-empty text counting to zero and tokenizer failures fail closed', async () => {
+    const zeroCounter = {
+        tokenizer: LOCAL,
+        countTexts: async (texts) => texts.map(() => 0),
+    };
+    const est = E.createTokenEstimator({ localTokenizer: zeroCounter });
+    assert.deepEqual(
+        await est.countMessageTokens([{ messageid: 0, text: 'hello' }], { model: MODEL }),
+        { status: 'unavailable', model: MODEL, reason: 'token_count_invalid' },
+    );
+    assert.deepEqual(
+        await est.countRequestTokens(REQUEST, { model: MODEL }),
+        { status: 'unavailable', model: MODEL, reason: 'token_count_invalid' },
+    );
+
+    const missing = E.createTokenEstimator({
+        localTokenizer: { countTexts: async () => ({ ok: false, reason: 'tokenizer_unavailable' }) },
+    });
+    assert.deepEqual(
+        await missing.estimateVisibleStoryTokens([{ messageid: 0, text: 'x' }], { model: MODEL }),
+        { status: 'unavailable', model: MODEL, reason: 'tokenizer_unavailable' },
+    );
+
+    const wrongTokenizer = E.createTokenEstimator({
+        localTokenizer: {
+            tokenizer: { ...LOCAL, version: '2' },
+            countTexts: async (texts) => texts.map(() => 1),
+        },
+    });
+    for (const call of [
+        () => wrongTokenizer.countMessageTokens([{ messageid: 0, text: 'x' }], { model: MODEL }),
+        () => wrongTokenizer.countRequestTokens(REQUEST, { model: MODEL }),
+        () => wrongTokenizer.estimateVisibleStoryTokens([{ messageid: 0, text: 'x' }], { model: MODEL }),
+    ]) {
+        assert.deepEqual(
+            await call(),
+            { status: 'unavailable', model: MODEL, reason: 'tokenizer_invalid' },
+        );
+    }
+});
+
+test('estimateVisibleStoryTokens filters system, tool and ignored messages', async () => {
+    const est = E.createTokenEstimator({ localTokenizer: engine });
     const messages = [
-        { messageid: 0, text: 'ab', is_system: false },
+        { messageid: 0, text: 'hello world', is_system: false }, // 2
         { messageid: 1, text: 'hidden', is_system: true },
         { messageid: 2, text: 'tool result', role: 'tool' },
         { messageid: 3, text: 'ignored', extra: { [Symbol.for('ignore')]: true } },
-        { messageid: 4, text: '汉' },
-        { messageid: 5, text: 'flagfalse', extra: { [Symbol.for('ignore')]: false } },
-        { messageid: 6, text: 'a' },
-        { messageid: 7, text: 'b' },
+        { messageid: 4, text: '汉' }, // 1
+        { messageid: 5, text: 'a', extra: { [Symbol.for('ignore')]: false } }, // 1
     ];
-    for (const source of ['auto', 'bytes']) {
-        const result = est.estimateVisibleStoryTokens(messages, { model: MODEL, source });
-        // 'ab'=1, '汉'=1, 'flagfalse'=3, 'a'=1, 'b'=1 (per-message ceil then sum).
-        assert.deepEqual(result, {
-            status: 'ok',
-            model: MODEL,
-            total: 7,
-            accuracy: 'rough',
-            tokenizer: E.BYTES_TOKENIZER,
-            countedBy: 'bytes',
-            scope: 'visible_story',
-        });
-    }
+    const exact = await est.estimateVisibleStoryTokens(messages, { model: MODEL });
+    assert.deepEqual(exact, {
+        status: 'ok',
+        model: MODEL,
+        source: 'local',
+        total: 4,
+        accuracy: 'exact',
+        tokenizer: LOCAL,
+        scope: 'visible_story',
+    });
+    const unknown = await est.estimateVisibleStoryTokens(messages, { model: UNKNOWN_MODEL });
+    assert.equal(unknown.accuracy, 'rough');
+    assert.equal(unknown.source, 'local');
+    const bytes = await est.estimateVisibleStoryTokens(messages, { model: MODEL, source: 'bytes' });
+    assert.equal(bytes.source, 'bytes');
+    assert.equal(bytes.accuracy, 'rough');
+    assert.deepEqual(bytes.tokenizer, E.BYTES_TOKENIZER);
+    assert.equal(Object.hasOwn(bytes, 'countedBy'), false);
 
-    assert.equal(est.estimateVisibleStoryTokens([], { model: MODEL }).total, 0);
+    assert.equal((await est.estimateVisibleStoryTokens([], { model: MODEL })).total, 0);
     const hiddenOnly = [
         { messageid: 0, text: 'x', is_system: true },
         { messageid: 1, text: 'y', role: 'tool' },
         { messageid: 2, text: 'z', extra: { [Symbol.for('ignore')]: 1 } },
     ];
-    assert.equal(est.estimateVisibleStoryTokens(hiddenOnly, { model: MODEL }).total, 0);
+    assert.equal((await est.estimateVisibleStoryTokens(hiddenOnly, { model: MODEL })).total, 0);
 
     let called = 0;
-    const withGateway = E.createTokenEstimator({ countGateway: async () => { called += 1; return okCount(); } });
-    assert.deepEqual(
-        withGateway.estimateVisibleStoryTokens(messages, { model: MODEL, source: 'gateway' }),
-        { status: 'unavailable', model: MODEL, reason: 'scope_unavailable' },
-    );
-    assert.equal(withGateway.estimateVisibleStoryTokens(messages, { model: MODEL }).status, 'ok');
+    const withGateway = E.createTokenEstimator({
+        localTokenizer: engine,
+        countGateway: async () => { called += 1; return okCount(); },
+    });
+    for (const source of ['gateway', 'actual']) {
+        assert.deepEqual(
+            await withGateway.estimateVisibleStoryTokens(messages, { model: MODEL, source }),
+            { status: 'unavailable', model: MODEL, reason: 'scope_unavailable' },
+        );
+    }
     assert.equal(called, 0);
-
     assert.deepEqual(
-        est.estimateVisibleStoryTokens(null, { model: MODEL }),
+        await est.estimateVisibleStoryTokens(null, { model: MODEL }),
         { status: 'unavailable', model: MODEL, reason: 'messages_invalid' },
     );
     assert.deepEqual(
-        est.estimateVisibleStoryTokens([], { model: MODEL, source: 'weird' }),
+        await est.estimateVisibleStoryTokens([], { model: MODEL, source: 'weird' }),
         { status: 'unavailable', model: MODEL, reason: 'source_invalid' },
     );
 });
 
-test('estimateNextRequestTokens sums the breakdown, reserves 512 for an empty draft and marks the total rough', () => {
-    const est = E.createTokenEstimator();
-    const messages = [{ messageid: 0, text: 'abc' }]; // 1 token
+test('estimateNextRequestTokens local×local preview is approx only for confirmed models and stays rough otherwise', async () => {
+    const est = E.createTokenEstimator({ localTokenizer: engine });
+    const messages = [{ messageid: 0, text: 'hello world' }]; // 2 local tokens
     for (const draft of [null, undefined, '', []]) {
-        const result = est.estimateNextRequestTokens({
+        const result = await est.estimateNextRequestTokens({
             fixedTokens: 1000,
+            fixedTokensMeta: makeMeta(MODEL),
             messages,
             draft,
             recallReserve: 200,
@@ -436,113 +692,302 @@ test('estimateNextRequestTokens sums the breakdown, reserves 512 for an empty dr
         assert.deepEqual(result, {
             status: 'ok',
             model: MODEL,
-            total: 1000 + 1 + 200 + 512,
-            breakdown: { fixedTokens: 1000, historyTokens: 1, recallReserve: 200, draftTokens: 512 },
-            accuracy: 'rough',
-            componentAccuracy: { fixedTokens: 'rough', historyTokens: 'rough' },
-            countedBy: 'bytes',
+            source: 'local',
+            total: 1000 + 2 + 200 + 512,
+            breakdown: { fixedTokens: 1000, historyTokens: 2, recallReserve: 200, draftTokens: 512 },
+            accuracy: 'approx',
+            componentAccuracy: { fixedTokens: 'exact', historyTokens: 'exact' },
+            componentSources: { fixedTokens: 'local', historyTokens: 'local' },
+            tokenizer: LOCAL,
             scope: 'next_request_estimate',
         });
+        assert.equal(Object.hasOwn(result, 'countedBy'), false);
     }
 
-    const withDraft = est.estimateNextRequestTokens({
+    const unknown = await est.estimateNextRequestTokens({
         fixedTokens: 10,
-        messages: [{ messageid: 0, text: '汉' }],
-        draft: 'abcd',
-        recallReserve: 5,
-        model: MODEL,
+        fixedTokensMeta: makeMeta(UNKNOWN_MODEL),
+        messages,
+        draft: 'hello world',
+        recallReserve: 0,
+        model: UNKNOWN_MODEL,
     });
-    assert.equal(withDraft.breakdown.draftTokens, 2);
-    assert.equal(withDraft.breakdown.historyTokens, 1);
-    assert.equal(withDraft.total, 18);
+    assert.equal(unknown.status, 'ok');
+    assert.equal(unknown.source, 'local');
+    assert.equal(unknown.accuracy, 'rough');
+    assert.deepEqual(unknown.componentAccuracy, { fixedTokens: 'rough', historyTokens: 'rough' });
+    assert.equal(unknown.breakdown.draftTokens, 2);
 
-    // Array of strings / message views: sum bytes, then divide and round up.
-    const arrayDraft = est.estimateNextRequestTokens({
+    const arrayDraft = await est.estimateNextRequestTokens({
         fixedTokens: 0,
+        fixedTokensMeta: makeMeta(MODEL),
         messages: [],
-        draft: ['abc', { messageid: 1, text: 'def' }],
+        draft: ['hello world', { messageid: 1, text: 'a' }],
         recallReserve: 0,
         model: MODEL,
     });
-    assert.equal(arrayDraft.breakdown.draftTokens, Math.ceil(6 / 3.35));
+    assert.equal(arrayDraft.breakdown.draftTokens, 3); // 2 + 1
     assert.equal(arrayDraft.breakdown.historyTokens, 0);
 
-    // A non-empty array holding only empty text is not the empty-draft case.
-    const emptyText = est.estimateNextRequestTokens({
+    const emptyText = await est.estimateNextRequestTokens({
         fixedTokens: 0,
+        fixedTokensMeta: makeMeta(MODEL),
         messages: [],
         draft: [''],
         recallReserve: 0,
         model: MODEL,
     });
     assert.equal(emptyText.breakdown.draftTokens, 0);
+});
 
-    const exactFixed = est.estimateNextRequestTokens({
-        fixedTokens: 100,
-        messages: [{ messageid: 0, text: 'abc' }],
+test('estimateNextRequestTokens bytes×bytes is an explicit rough diagnostic pair', async () => {
+    const est = E.createTokenEstimator({ localTokenizer: engine });
+    const result = await est.estimateNextRequestTokens({
+        fixedTokens: 10,
+        fixedTokensMeta: makeMeta(MODEL, { source: 'bytes', tokenizer: E.BYTES_TOKENIZER }),
+        messages: [{ messageid: 0, text: 'hello world' }],
         draft: null,
         recallReserve: 0,
         model: MODEL,
-        fixedTokensAccuracy: 'exact',
+        source: 'bytes',
     });
-    assert.equal(exactFixed.accuracy, 'rough');
-    assert.deepEqual(exactFixed.componentAccuracy, { fixedTokens: 'exact', historyTokens: 'rough' });
-    assert.equal(exactFixed.countedBy, 'bytes');
+    assert.equal(result.status, 'ok');
+    assert.equal(result.source, 'bytes');
+    assert.equal(result.accuracy, 'rough');
+    assert.deepEqual(result.componentAccuracy, { fixedTokens: 'rough', historyTokens: 'rough' });
+    assert.deepEqual(result.componentSources, { fixedTokens: 'bytes', historyTokens: 'bytes' });
+    assert.equal(result.tokenizer, E.BYTES_TOKENIZER);
+    const history = E.bytesTokenCount('hello world');
+    assert.equal(result.breakdown.historyTokens, history);
+    assert.equal(result.total, 10 + history + 512);
+    assert.equal(Object.hasOwn(result, 'countedBy'), false);
 });
 
-test('estimateNextRequestTokens validates inputs and propagates history unavailability', () => {
-    const est = E.createTokenEstimator();
-    const base = { fixedTokens: 1, messages: [], draft: '', recallReserve: 2, model: MODEL };
+test('estimateNextRequestTokens allows only the actual anchor × local history pair with matching snapshot', async () => {
+    const store = L.createLastRequestStore();
+    assert.equal(store.set(snapshotInput()).ok, true);
+    const est = E.createTokenEstimator({ localTokenizer: engine, lastRequestStore: store });
+    const meta = {
+        source: 'actual',
+        tokenizer: LOCAL,
+        chatId: 'chat-1',
+        modelId: MODEL,
+        requestSeq: 'req-9',
+        structureKey: 'struct-9',
+    };
+    for (const source of ['local', 'auto']) {
+        const result = await est.estimateNextRequestTokens({
+            fixedTokens: 2500, // 5000 - 2000 - 500 derived by snapshot
+            fixedTokensMeta: meta,
+            messages: [{ messageid: 0, text: 'hello world' }],
+            draft: null,
+            recallReserve: 100,
+            model: MODEL,
+            source,
+            fixedTokensAccuracy: 'exact',
+        });
+        assert.deepEqual(result, {
+            status: 'ok',
+            model: MODEL,
+            source: 'actual',
+            total: 2500 + 2 + 100 + 512,
+            breakdown: { fixedTokens: 2500, historyTokens: 2, recallReserve: 100, draftTokens: 512 },
+            accuracy: 'approx',
+            componentAccuracy: { fixedTokens: 'exact', historyTokens: 'exact' },
+            componentSources: { fixedTokens: 'actual', historyTokens: 'local' },
+            tokenizer: LOCAL,
+            scope: 'next_request_estimate',
+        });
+        assert.equal(Object.hasOwn(result, 'countedBy'), false);
+    }
+});
+
+test('estimateNextRequestTokens rejects missing/mixed sources, tokenizer mismatches and snapshot mismatches', async () => {
+    const store = L.createLastRequestStore();
+    store.set(snapshotInput());
+    const est = E.createTokenEstimator({ localTokenizer: engine, lastRequestStore: store });
+    const messages = [{ messageid: 0, text: 'hello world' }];
+    const baseInput = {
+        fixedTokens: 2500,
+        fixedTokensMeta: {
+            source: 'actual',
+            tokenizer: LOCAL,
+            chatId: 'chat-1',
+            modelId: MODEL,
+            requestSeq: 'req-9',
+            structureKey: 'struct-9',
+        },
+        messages,
+        draft: null,
+        recallReserve: 0,
+        model: MODEL,
+        source: 'local',
+    };
+
+    const missingMeta = { ...baseInput };
+    delete missingMeta.fixedTokensMeta;
+    // Omitting fixedTokensMeta fails closed before per-field validation.
+    assert.deepEqual(
+        await est.estimateNextRequestTokens({ model: MODEL, source: 'local' }),
+        { status: 'unavailable', model: MODEL, reason: 'mixed_count_source' },
+    );
+    for (const input of [
+        missingMeta,
+        { ...baseInput, fixedTokensMeta: { ...baseInput.fixedTokensMeta, extra: 1 } },
+        { ...baseInput, fixedTokensMeta: { ...baseInput.fixedTokensMeta, source: 'gateway' } },
+        { ...baseInput, fixedTokensMeta: { ...baseInput.fixedTokensMeta, tokenizer: E.BYTES_TOKENIZER } },
+        { ...baseInput, fixedTokensMeta: { ...baseInput.fixedTokensMeta, chatId: 'chat-2' } },
+        { ...baseInput, fixedTokensMeta: { ...baseInput.fixedTokensMeta, modelId: UNKNOWN_MODEL } },
+        { ...baseInput, fixedTokensMeta: { ...baseInput.fixedTokensMeta, requestSeq: 'req-10' } },
+        { ...baseInput, fixedTokensMeta: { ...baseInput.fixedTokensMeta, structureKey: 'struct-10' } },
+        { ...baseInput, fixedTokens: 2499 },
+        { ...baseInput, model: UNKNOWN_MODEL },
+        { ...baseInput, source: 'bytes' },
+        { ...baseInput, fixedTokensAccuracy: 'rough' },
+    ]) {
+        const result = await est.estimateNextRequestTokens(input);
+        assert.deepEqual(
+            result,
+            { status: 'unavailable', model: input.model, reason: 'mixed_count_source' },
+            JSON.stringify(input.fixedTokensMeta),
+        );
+    }
+
+    // Missing snapshot, wrong snapshot tokenizer/source, no configured store.
+    const noStore = E.createTokenEstimator({ localTokenizer: engine });
+    assert.deepEqual(
+        await noStore.estimateNextRequestTokens(baseInput),
+        { status: 'unavailable', model: MODEL, reason: 'mixed_count_source' },
+    );
+    const fakeMissing = E.createTokenEstimator({
+        localTokenizer: engine,
+        getLastRequestSnapshot: () => null,
+    });
+    assert.equal((await fakeMissing.estimateNextRequestTokens(baseInput)).reason, 'mixed_count_source');
+    const fakeWrongSource = E.createTokenEstimator({
+        localTokenizer: engine,
+        getLastRequestSnapshot: () => ({ ...store.getCurrent(), source: 'gateway' }),
+    });
+    assert.equal((await fakeWrongSource.estimateNextRequestTokens(baseInput)).reason, 'mixed_count_source');
+    const fakeWrongTokenizer = E.createTokenEstimator({
+        localTokenizer: engine,
+        getLastRequestSnapshot: () => ({ ...store.getCurrent(), tokenizer: E.BYTES_TOKENIZER }),
+    });
+    assert.equal((await fakeWrongTokenizer.estimateNextRequestTokens(baseInput)).reason, 'mixed_count_source');
+
+    // Local/bytes mixed pair is rejected.
+    const estNoAnchor = E.createTokenEstimator({ localTokenizer: engine });
+    assert.deepEqual(
+        await estNoAnchor.estimateNextRequestTokens({
+            fixedTokens: 10,
+            fixedTokensMeta: makeMeta(MODEL),
+            messages,
+            draft: null,
+            recallReserve: 0,
+            model: MODEL,
+            source: 'bytes',
+        }),
+        { status: 'unavailable', model: MODEL, reason: 'mixed_count_source' },
+    );
+});
+
+test('estimateNextRequestTokens validates inputs and propagates history unavailability', async () => {
+    const est = E.createTokenEstimator({ localTokenizer: engine });
+    const base = {
+        fixedTokens: 1,
+        fixedTokensMeta: makeMeta(MODEL),
+        messages: [],
+        draft: '',
+        recallReserve: 2,
+        model: MODEL,
+    };
 
     assert.deepEqual(
-        est.estimateNextRequestTokens({ ...base, fixedTokens: -1 }),
+        await est.estimateNextRequestTokens({ ...base, fixedTokens: -1 }),
         { status: 'unavailable', model: MODEL, reason: 'fixedTokens_invalid' },
     );
     assert.deepEqual(
-        est.estimateNextRequestTokens({ ...base, fixedTokens: 1.5 }),
+        await est.estimateNextRequestTokens({ ...base, fixedTokens: 1.5 }),
         { status: 'unavailable', model: MODEL, reason: 'fixedTokens_invalid' },
     );
     assert.deepEqual(
-        est.estimateNextRequestTokens({ ...base, fixedTokens: '1' }),
+        await est.estimateNextRequestTokens({ ...base, fixedTokens: '1' }),
         { status: 'unavailable', model: MODEL, reason: 'fixedTokens_invalid' },
     );
     assert.deepEqual(
-        est.estimateNextRequestTokens({ ...base, recallReserve: -1 }),
+        await est.estimateNextRequestTokens({ ...base, recallReserve: -1 }),
         { status: 'unavailable', model: MODEL, reason: 'recallReserve_invalid' },
     );
     assert.deepEqual(
-        est.estimateNextRequestTokens({ ...base, recallReserve: 0.5 }),
+        await est.estimateNextRequestTokens({ ...base, recallReserve: 0.5 }),
         { status: 'unavailable', model: MODEL, reason: 'recallReserve_invalid' },
     );
     assert.deepEqual(
-        est.estimateNextRequestTokens({ ...base, fixedTokensAccuracy: 'wild' }),
+        await est.estimateNextRequestTokens({ ...base, fixedTokensAccuracy: 'wild' }),
         { status: 'unavailable', model: MODEL, reason: 'accuracy_invalid' },
     );
     for (const draft of [5, {}, true, [5], [{ text: 5 }], [{ text: 'x', messageid: -1 }], [{ text: 'x', is_system: 1 }], [{ text: 'x', extra: 'x' }]]) {
         assert.deepEqual(
-            est.estimateNextRequestTokens({ ...base, draft }),
+            await est.estimateNextRequestTokens({ ...base, draft }),
             { status: 'unavailable', model: MODEL, reason: 'draft_invalid' },
             JSON.stringify(draft),
         );
     }
     assert.deepEqual(
-        est.estimateNextRequestTokens({ ...base, model: '' }),
+        await est.estimateNextRequestTokens({ ...base, model: '' }),
         { status: 'unavailable', model: '', reason: 'model_unavailable' },
     );
     assert.deepEqual(
-        est.estimateNextRequestTokens({ ...base, source: 'weird' }),
+        await est.estimateNextRequestTokens({ ...base, source: 'weird' }),
         { status: 'unavailable', model: MODEL, reason: 'source_invalid' },
     );
     assert.deepEqual(
-        est.estimateNextRequestTokens({ ...base, source: 'gateway' }),
+        await est.estimateNextRequestTokens({ ...base, source: 'gateway' }),
         { status: 'unavailable', model: MODEL, reason: 'scope_unavailable' },
     );
     assert.deepEqual(
-        est.estimateNextRequestTokens({ ...base, messages: 'nope' }),
+        await est.estimateNextRequestTokens({
+            ...base,
+            fixedTokensMeta: makeMeta(MODEL, { source: 'actual', chatId: 'chat-1', requestSeq: 'req-9', structureKey: 'struct-9' }),
+            source: 'actual',
+        }),
+        { status: 'unavailable', model: MODEL, reason: 'scope_unavailable' },
+    );
+    assert.deepEqual(
+        await est.estimateNextRequestTokens({ ...base, messages: 'nope' }),
         { status: 'unavailable', model: MODEL, reason: 'messages_invalid' },
     );
     assert.deepEqual(
-        est.estimateNextRequestTokens(null),
+        await est.estimateNextRequestTokens(null),
         { status: 'unavailable', model: '', reason: 'model_unavailable' },
     );
+});
+
+test('estimateNextRequestTokens matching fixedTokensAccuracy is accepted and bytes pair requires bytes tokenizer', async () => {
+    const est = E.createTokenEstimator({ localTokenizer: engine });
+    const accepted = await est.estimateNextRequestTokens({
+        fixedTokens: 100,
+        fixedTokensMeta: makeMeta(MODEL),
+        messages: [{ messageid: 0, text: 'hello world' }],
+        draft: null,
+        recallReserve: 0,
+        model: MODEL,
+        fixedTokensAccuracy: 'exact',
+    });
+    assert.equal(accepted.status, 'ok');
+    assert.equal(accepted.accuracy, 'approx');
+
+    const bytesWrong = await est.estimateNextRequestTokens({
+        fixedTokens: 100,
+        fixedTokensMeta: makeMeta(MODEL, { source: 'bytes' }), // tokenizer still local
+        messages: [],
+        draft: null,
+        recallReserve: 0,
+        model: MODEL,
+        source: 'bytes',
+    });
+    assert.deepEqual(bytesWrong, { status: 'unavailable', model: MODEL, reason: 'mixed_count_source' });
+
+    // DeriveFixedTokens pairing checks are covered in token-budget.test.js.
+    assert.equal(typeof B.deriveFixedTokens, 'function');
 });

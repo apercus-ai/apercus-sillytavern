@@ -94,9 +94,69 @@ function mount(world) {
         getEntries: () => world.entries,
         getRequestTokenBudget: () => world.budget,
         getAnalysisProfile: () => world.profile,
-        save: async () => {
+        writeMetadata: async (operation) => {
+            if (!world.metadata || typeof world.metadata !== 'object') {
+                return { ok: false, applied: false, reason: 'context_unavailable' };
+            }
+            if (operation.expectedBase !== undefined) {
+                const expected = operation.expectedBase;
+                const matches = expected && typeof expected === 'object'
+                    && [MEMORY, STATE].every((namespace) => {
+                        const had = Object.prototype.hasOwnProperty.call(world.metadata, namespace);
+                        const expectedHad = Object.prototype.hasOwnProperty.call(expected, namespace);
+                        if (had !== expectedHad) return false;
+                        if (!had) return true;
+                        return JSON.stringify(world.metadata[namespace]) === JSON.stringify(expected[namespace]);
+                    });
+                if (!matches) {
+                    return {
+                        ok: false,
+                        applied: false,
+                        status: 409,
+                        conflict: true,
+                        localConflict: true,
+                        reason: 'metadata_conflict',
+                    };
+                }
+            }
+            const namespaces = typeof operation.namespaces === 'string'
+                ? [operation.namespaces]
+                : operation.namespaces;
+            const draft = {};
+            for (const namespace of namespaces) {
+                if (world.metadata[namespace] !== undefined) {
+                    draft[namespace] = structuredClone(world.metadata[namespace]);
+                }
+            }
+            let value;
+            try {
+                value = await operation.apply(draft);
+            } catch {
+                return { ok: false, applied: false, reason: 'apply_failed' };
+            }
+            if (value && typeof value === 'object' && value.ok === false) {
+                return {
+                    ok: false,
+                    applied: false,
+                    reason: typeof value.reason === 'string' ? value.reason : 'apply_failed',
+                    value,
+                };
+            }
+            if (value && typeof value === 'object' && value.skipWrite === true) {
+                return { ok: true, applied: false, skipped: true, value };
+            }
+            for (const namespace of namespaces) {
+                if (!draft[namespace] || typeof draft[namespace] !== 'object' || Array.isArray(draft[namespace])) {
+                    return { ok: false, applied: false, reason: 'patch_invalid' };
+                }
+            }
             world.saves += 1;
             if (world.saveError) throw world.saveError;
+            for (const namespace of namespaces) {
+                world.metadata[namespace] = structuredClone(draft[namespace]);
+            }
+            world.metadata.integrity = `slug-${world.saves}`;
+            return { ok: true, applied: true, integrity: world.metadata.integrity, value };
         },
         countRequestTokens: async () => {
             world.counts += 1;
@@ -220,8 +280,8 @@ test('the analysis settings are saved into the chat and switch the trigger off',
     assert.equal(view.world.saves, 1);
     assert.deepEqual(view.world.metadata[STATE].config, { rev: 2, enabled: false, maxCommit: 12, analysisInterval: 5 });
     assert.deepEqual(view.world.toasts, [{ kind: 'success', message: '分析设置已保存。' }]);
-    // Nothing else is in the chat's metadata.
-    assert.deepEqual(Object.keys(view.world.metadata), [STATE]);
+    // Nothing else is in the chat's metadata besides the route integrity.
+    assert.deepEqual(Object.keys(view.world.metadata).sort(), [STATE, 'integrity'].sort());
     assert.equal(view.world.metadata[STATE].progress, null);
     assert.deepEqual(view.world.metadata[STATE].blocks, {});
 
@@ -572,7 +632,7 @@ test('switching chats drops unsaved edits, what the last run reported and result
     world.metadata = chatB;
     world.chat = [];
     world.chatKey = 'group|chat-b';
-    view.panel.chatChanged();
+    await view.panel.chatChanged();
     assert.equal(view.analysisLine.textContent, '尚未分析。');
     assert.equal(view.rosterNote.textContent, '当前聊天还没有人物名册；人物由状态分析建立。');
     assert.equal('apercus_memory' in chatB, false);
@@ -600,11 +660,12 @@ test('switching chats drops unsaved edits, what the last run reported and result
     world.metadata = chatB;
     world.chat = [];
     world.chatKey = 'group|chat-b';
-    view.panel.chatChanged();
+    await view.panel.chatChanged();
+    const savesAfterLoad = world.saves;
     const epochAfterLoad = chatB[STATE].epoch;
     release({ status: 'ok', accuracy: 'exact', scope: 'request', total: 10 });
     await Promise.all([first, second]);
-    assert.equal(world.saves, 0);
+    assert.equal(world.saves, savesAfterLoad);
     assert.equal(chatB[STATE].progress, null);
     assert.equal(chatB[STATE].epoch, epochAfterLoad);
     assert.equal(view.analysisLine.textContent, '尚未分析。');
@@ -669,6 +730,32 @@ test('a hook that throws never reaches the host', async () => {
     unsaved.world.saveError = new Error('disk full');
     await unsaved.panel.afterGeneration();
     assert.deepEqual(unsaved.world.toasts.filter((item) => item.kind === 'success'), []);
+});
+
+test('an analysis result is discarded locally when memory metadata changes while it awaits its count', async () => {
+    let release;
+    const gate = new Promise((resolve) => { release = resolve; });
+    const external = { id: 'new-entry' };
+    const view = mount(worldOf({
+        metadata: { [STATE]: container() },
+        chat: floors(20),
+        budget: 70000,
+        count: async () => {
+            view.world.metadata[MEMORY] = { entries: [external], characters: [] };
+            await gate;
+            return { status: 'ok', accuracy: 'exact', scope: 'request', total: 10 };
+        },
+        reply: () => EMPTY_RESULT,
+    }));
+    const pending = view.panel.afterGeneration();
+    await settle();
+    release();
+    await pending;
+    await settle();
+    assert.equal(view.world.saves, 0);
+    assert.deepEqual(view.world.metadata[MEMORY].entries, [external]);
+    assert.equal(view.world.metadata[STATE].progress, null);
+    assert.equal(view.world.metadata[STATE].epoch, 0);
 });
 
 // ---- 摘要设置 ----
@@ -811,13 +898,13 @@ test('a chat that cannot be saved keeps the edits on screen and says so', async 
     assert.equal(view.summaryInput('requestTokenBudget').value, '60000');
     assert.deepEqual(view.world.toasts, []);
 
-    // The retry goes through once the chat can be saved again. The first write
-    // already moved the rev on in memory, so the saved config is at rev 3.
+    // Retry saves against the unchanged memory config, so the failed attempt
+    // did not consume a rev: the saved config is at rev 2.
     view.world.saveError = null;
     await click(view.saveSummaryButton);
     assert.deepEqual(
         view.world.metadata[MEMORY].config,
-        summaryConfig({ rev: 3, requestTokenBudget: 60000 }),
+        summaryConfig({ rev: 2, requestTokenBudget: 60000 }),
     );
     assert.equal(view.world.saves, 2);
     assert.equal(view.summaryError.hidden, true);

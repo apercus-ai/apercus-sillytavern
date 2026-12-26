@@ -9,6 +9,7 @@
 import { ROSTER_LIMITS, validateRoster, validateRosterCharacter } from './roster.mjs';
 import { ANALYSIS_INTERVAL, STATE_CONFIG_SCHEMA, validateStateConfig } from './state-schema.mjs';
 import { STATE_FAILURE_ERROR_THRESHOLD } from './state-analysis.mjs';
+import { ENTRY_LIMITS, validateEntry } from './entry-schema.mjs';
 
 export const CONFIG_LIMITS = Object.freeze({
     contextTokenBudget: Object.freeze({ min: 1024, max: 262144, default: 63000 }),
@@ -263,6 +264,284 @@ export function entriesView(memory) {
     };
 }
 
+export const ENTRIES_PAGE_SIZE = 10;
+
+/**
+ * Full panel rows for one page of the summary list (`memory-retrieval.md`
+ * §3.7). Kept separate from `entriesView` so the compact row shape stays
+ * stable.
+ *
+ * @param {unknown} memory stored `apercus_memory` value or null
+ * @param {{page?: number, pageSize?: number}} [options]
+ */
+export function entriesPanelView(memory, options = {}) {
+    const entries = isPlainObject(memory) && Array.isArray(memory.entries) ? memory.entries : [];
+    const pageSize = Number.isInteger(options?.pageSize) && options.pageSize > 0
+        ? options.pageSize
+        : ENTRIES_PAGE_SIZE;
+    const rows = [];
+    let invalid = 0;
+    const counts = { ok: 0, stale: 0, orphan: 0, unknown: 0 };
+
+    for (const entry of entries) {
+        if (!isPlainObject(entry) || typeof entry.id !== 'string' || entry.id.length === 0) {
+            invalid += 1;
+            continue;
+        }
+        const status = typeof entry.status === 'string' ? entry.status : 'unknown';
+        const known = Object.hasOwn(ENTRY_STATUS_LABELS, status) ? status : 'unknown';
+        counts[known] += 1;
+        const sources = Array.isArray(entry.sources)
+            ? entry.sources.filter((source) => isPlainObject(source)).map((source) => ({
+                messageid: source.messageid,
+                role: source.role,
+                hiddenByMemory: source.hiddenByMemory === true,
+            }))
+            : [];
+        const entities = Array.isArray(entry.entities)
+            ? entry.entities.filter((entity) => isPlainObject(entity))
+            : [];
+        rows.push({
+            id: entry.id,
+            batchId: Number.isInteger(entry.batchId) && entry.batchId >= 1 ? entry.batchId : null,
+            status: known,
+            statusLabel: ENTRY_STATUS_LABELS[known],
+            summary: typeof entry.s === 'string' ? entry.s : '',
+            rev: Number.isInteger(entry.rev) ? entry.rev : null,
+            sourceCount: Array.isArray(entry.sources) ? entry.sources.length : 0,
+            sources,
+            entities,
+            entityCount: entities.length,
+            canRetry: known === 'stale' || known === 'orphan',
+            canUnhide: true,
+            canResummarize: Number.isInteger(entry.batchId) && entry.batchId >= 1,
+        });
+    }
+
+    const total = rows.length;
+    const pageCount = Math.max(1, Math.ceil(total / pageSize));
+    const requested = Number.isInteger(options?.page) ? options.page : 1;
+    const page = Math.min(Math.max(1, requested), pageCount);
+    const start = (page - 1) * pageSize;
+    return {
+        ok: true,
+        rows: rows.slice(start, start + pageSize),
+        invalid,
+        total,
+        counts,
+        page,
+        pageCount,
+        pageSize,
+        hasPrev: page > 1,
+        hasNext: page < pageCount,
+    };
+}
+
+const EDIT_ERROR_TEXT = Object.freeze({
+    rev_conflict: '摘要已被修改，请重新打开编辑',
+    entities_json_invalid: '实体不是有效的 JSON 数组',
+    entities_invalid: `实体必须是最多 ${ENTRY_LIMITS.entitiesMaxItems} 项的数组`,
+    entry_summary_invalid: `摘要不能为空，且不超过 ${ENTRY_LIMITS.summaryMaxLength} 字`,
+    entity_name_invalid: `实体名称不能为空、不超过 ${ENTRY_LIMITS.entityNameMaxLength} 字，且不能含并列叫法分隔符`,
+    entity_type_invalid: '实体类型必须是 character、object 或 other',
+    entity_alias_invalid: `实体别名不能为空、不超过 ${ENTRY_LIMITS.aliasMaxLength} 字且不能重复`,
+    entity_aliases_invalid: '实体别名必须是字符串数组',
+    entity_key_unknown: '实体含有不支持的字段',
+    entity_invalid: '实体格式无效',
+});
+
+/**
+ * Validate one panel edit of an Entry's editable fields (`s` / `entities`).
+ * Reuses `validateEntry` so schema limits and system-field shape match the
+ * shared write path. Returns a new Entry with `rev + 1`; nothing is mutated
+ * and the caller writes only after this returns ok.
+ *
+ * @param {{
+ *   entry: object,
+ *   draft: {s?: unknown, entities?: unknown, entitiesText?: unknown},
+ *   expectedRev?: number|null
+ * }} input
+ */
+export function validateEntryEditDraft(input) {
+    if (!isPlainObject(input) || !isPlainObject(input.entry) || !isPlainObject(input.draft)) {
+        return { ok: false, errors: [{ field: null, reason: 'draft_invalid' }] };
+    }
+    const { entry, draft, expectedRev } = input;
+    const baseChecked = validateEntry(entry);
+    if (!baseChecked.ok) {
+        return { ok: false, errors: [{ field: baseChecked.path || null, reason: baseChecked.reason }] };
+    }
+    if (expectedRev !== undefined && expectedRev !== null && entry.rev !== expectedRev) {
+        return { ok: false, errors: [{ field: 'rev', reason: 'rev_conflict' }] };
+    }
+    const s = draft.s !== undefined ? draft.s : entry.s;
+    let entities = draft.entities !== undefined ? draft.entities : draft.entitiesText;
+    if (entities === undefined) entities = entry.entities;
+    if (typeof entities === 'string') {
+        const trimmed = entities.trim();
+        if (trimmed.length === 0) {
+            entities = [];
+        } else {
+            try {
+                entities = JSON.parse(trimmed);
+            } catch {
+                return { ok: false, errors: [{ field: 'entities', reason: 'entities_json_invalid' }] };
+            }
+        }
+    }
+    if (typeof s !== 'string') {
+        return { ok: false, errors: [{ field: 's', reason: 's_invalid' }] };
+    }
+    if (!Array.isArray(entities)) {
+        return { ok: false, errors: [{ field: 'entities', reason: 'entities_invalid' }] };
+    }
+    const next = { ...entry, s, entities, rev: entry.rev + 1 };
+    const checked = validateEntry(next);
+    if (!checked.ok) {
+        return {
+            ok: false,
+            errors: [{ field: checked.path || null, reason: checked.reason }],
+        };
+    }
+    return { ok: true, entry: next };
+}
+
+/**
+ * One Chinese sentence explaining why an Entry edit was not saved.
+ * @param {Array<{field?: string|null, reason?: string}>} errors
+ */
+export function entryEditErrorText(errors) {
+    const list = Array.isArray(errors) ? errors : [];
+    if (list.length === 0) return '摘要编辑内容无效，未保存。';
+    const parts = [];
+    for (const error of list) {
+        const reason = error && typeof error.reason === 'string' ? error.reason : '';
+        let text = EDIT_ERROR_TEXT[reason];
+        if (!text && reason === 's_invalid') text = '摘要必须是文本';
+        if (!text && reason.startsWith('entity_')) text = '实体格式无效';
+        if (!text) text = `字段 ${error?.field || '?'} 内容无效`;
+        if (!parts.includes(text)) parts.push(text);
+    }
+    return `${parts.join('；')}，未保存。`;
+}
+
+/**
+ * Read-only view of one Entry's source floors. Every source is included,
+ * whether plugin-hidden or manually hidden by the user; nothing is filtered,
+ * injected or mutated.
+ *
+ * @param {object} entry
+ * @param {Array} chat live chat array
+ */
+export function entrySourceView(entry, chat) {
+    if (!isPlainObject(entry) || !Array.isArray(entry.sources)) {
+        return { ok: false, reason: 'entry_invalid', sources: [] };
+    }
+    if (!Array.isArray(chat)) return { ok: false, reason: 'chat_invalid', sources: [] };
+    const sources = entry.sources.map((source) => {
+        const messageid = isPlainObject(source) && Number.isInteger(source.messageid)
+            ? source.messageid
+            : null;
+        const message = messageid !== null && messageid >= 0 ? chat[messageid] : null;
+        const exists = isPlainObject(message);
+        const hiddenByMemory = isPlainObject(source) && source.hiddenByMemory === true;
+        const isSystem = exists && message.is_system === true;
+        let role = isPlainObject(source) && typeof source.role === 'string' ? source.role : 'unknown';
+        if (!isPlainObject(source) || typeof source.role !== 'string') {
+            if (exists) role = message.is_user === true ? 'user' : 'assistant';
+        }
+        let text = '';
+        if (exists) {
+            if (typeof message.mes === 'string') text = message.mes;
+            else if (typeof message.text === 'string') text = message.text;
+        }
+        return {
+            messageid,
+            role,
+            exists,
+            hiddenByMemory,
+            isSystem,
+            manuallyHidden: exists && isSystem && !hiddenByMemory,
+            visible: exists && !isSystem,
+            text,
+        };
+    });
+    return { ok: true, sources };
+}
+
+/**
+ * Whether the panel should offer "重试隐藏" for an Entry: status ok, every
+ * source identity is valid, at least one source still carries
+ * hiddenByMemory:false and is currently visible, and existing true flags are
+ * preserved by the write path.
+ *
+ * @param {object} entry
+ * @param {Array} chat live chat array
+ */
+export function canRetryHideEntry(entry, chat) {
+    if (!isPlainObject(entry) || entry.status !== 'ok') return false;
+    if (!Array.isArray(entry.sources) || entry.sources.length === 0) return false;
+    if (!Array.isArray(chat)) return false;
+    let falseVisible = false;
+    for (const source of entry.sources) {
+        if (!isPlainObject(source)) return false;
+        if (!Number.isInteger(source.messageid) || source.messageid < 0) return false;
+        if (typeof source.hash !== 'string' || source.hash.length === 0) return false;
+        if (source.role !== 'user' && source.role !== 'assistant') return false;
+        if (typeof source.hiddenByMemory !== 'boolean') return false;
+        const message = chat[source.messageid];
+        if (!isPlainObject(message)) return false;
+        if (source.hiddenByMemory === true) {
+            if (message.is_system !== true) return false;
+            continue;
+        }
+        if (message.is_system !== true) falseVisible = true;
+    }
+    return falseVisible;
+}
+
+const FAILURE_KIND_LABELS = Object.freeze({
+    request_failed: '请求失败',
+    invalid_output: '输出无效',
+});
+
+/**
+ * Rows for persisted `failures` records (`memory-retrieval.md` §3.4).
+ * Invalid records are counted, not rendered.
+ *
+ * @param {unknown} memory stored `apercus_memory` value or null
+ */
+export function failuresView(memory) {
+    const failures = isPlainObject(memory) && Array.isArray(memory.failures) ? memory.failures : [];
+    const rows = [];
+    let invalid = 0;
+    for (const failure of failures) {
+        if (!isPlainObject(failure)
+            || typeof failure.id !== 'string'
+            || failure.id.length === 0
+            || !Array.isArray(failure.messageids)
+            || !Array.isArray(failure.hashes)
+            || failure.messageids.length === 0
+            || failure.messageids.length !== failure.hashes.length
+            || !failure.messageids.every((id) => Number.isInteger(id) && id >= 0)) {
+            invalid += 1;
+            continue;
+        }
+        const ids = [...failure.messageids].sort((left, right) => left - right);
+        const kind = typeof failure.kind === 'string' ? failure.kind : 'unknown';
+        rows.push({
+            id: failure.id,
+            kind,
+            kindLabel: FAILURE_KIND_LABELS[kind] || '未知失败',
+            messageids: ids,
+            messageRange: `${ids[0]}–${ids[ids.length - 1]}`,
+            at: Number.isInteger(failure.at) ? failure.at : null,
+            canRetry: true,
+        });
+    }
+    return { ok: true, rows, total: rows.length, invalid };
+}
+
 const RECALL_LABELS = Object.freeze({
     searching: '检索中',
     ready: '已就绪',
@@ -319,11 +598,210 @@ function formatNumber(value) {
     return String(value).replace(/\B(?=(\d{3})+(?!\d))/g, ',');
 }
 
+function isInteger(value) {
+    return Number.isInteger(value);
+}
+
+const ACCURACY_LABELS = Object.freeze({
+    exact: '精确',
+    approx: '近似',
+    rough: '粗估',
+});
+
+function roundedPercent(value) {
+    if (typeof value !== 'number' || !Number.isFinite(value)) return 0;
+    return Math.max(0, Math.min(100, Math.round(value * 10) / 10));
+}
+
+function contextTokenizerId(view) {
+    const candidates = [
+        view?.official?.tokenizer,
+        view?.local?.tokenizer,
+        view?.actual?.tokenizer,
+    ];
+    for (const tokenizer of candidates) {
+        if (isPlainObject(tokenizer) && typeof tokenizer.id === 'string' && tokenizer.id.length > 0) {
+            return tokenizer.id;
+        }
+    }
+    return null;
+}
+
 /**
- * Token line for the panel. `trigger` is contextTokenBudget × ratio.
- * @param {{current?: number, next?: number, trigger?: number}} input
+ * View model for the plugin context meter (`ui/token/context-meter.mjs` getView).
+ * All labels are plain Chinese; raw accuracy values stay available for tests.
+ */
+function contextMeterTokenView(input) {
+    const status = typeof input.status === 'string' ? input.status : 'unavailable';
+    const total = isInteger(input.total) && input.total >= 0 ? input.total : null;
+    const budget = isInteger(input.budget) && input.budget > 0 ? input.budget : null;
+    const remaining = total !== null && budget !== null ? budget - total : null;
+    const percent = total !== null && budget !== null
+        ? roundedPercent((total / budget) * 100)
+        : null;
+    const accuracy = typeof input.accuracy === 'string' ? input.accuracy : null;
+    const accuracyLabel = accuracy ? (ACCURACY_LABELS[accuracy] || accuracy) : '未知';
+    const level = ['normal', 'near', 'over'].includes(input.level) ? input.level : 'normal';
+
+    const badgeByStatus = {
+        actual: '实际 usage',
+        official_preview: '官方预检',
+        local_preview: '本地预览',
+        unavailable: '计数不可用',
+    };
+    let badgeLabel = badgeByStatus[status] || '计数不可用';
+    let stateText;
+    if (status === 'unavailable' || total === null) {
+        badgeLabel = '计数不可用';
+        stateText = '上下文计数暂不可用；发送消息或重新打开面板后会重新计算。';
+    } else if (status === 'actual') {
+        stateText = input.basis === 'actual_anchor'
+            ? '以上一轮真实 usage 为锚点，之后按本地增量预计。'
+            : '显示上一轮真实 usage。';
+    } else if (status === 'official_preview') {
+        stateText = '官方预检：Gateway 完整请求计数，仅作预览，不代表本轮实际用量。';
+    } else {
+        stateText = '本地预览：尚未获得官方预检，数字仅供预算参考。';
+    }
+
+    const calibrationLabels = {
+        idle: '',
+        pending: '待校准',
+        in_flight: '正在校准…',
+        official: '已官方预检',
+        backoff: '校准退避中，稍后自动重试',
+        failed: '校准未成功，保留本地估算',
+    };
+    let calibrationLabel = calibrationLabels[input.calibrationStatus] || '';
+    if (input.uncalibrated === true && status !== 'actual' && !calibrationLabel) {
+        calibrationLabel = '待校准';
+    }
+    if (input.uncalibrated === true && status === 'actual' && calibrationLabel === '已官方预检') {
+        calibrationLabel = '待校准';
+    }
+    if (input.uncalibrated === true && status !== 'actual' && calibrationLabel
+        && !calibrationLabel.includes('待校准')) {
+        calibrationLabel = `待校准 · ${calibrationLabel}`;
+    }
+    const accuracyText = `准确度：${accuracyLabel}`;
+    const tokenizerId = contextTokenizerId(input);
+    const metaParts = [accuracyText];
+    if (tokenizerId) metaParts.push(`分词器 ${tokenizerId}`);
+    if (calibrationLabel) metaParts.push(calibrationLabel);
+
+    const sourceLabel = status === 'actual'
+        ? (input.basis === 'actual_anchor' ? '真实 usage 锚定' : '真实 usage')
+        : status === 'official_preview'
+            ? '官方预检'
+            : status === 'local_preview' ? '本地预览' : '不可用';
+
+    const componentItems = Array.isArray(input.components)
+        ? input.components.filter((item) => isPlainObject(item))
+        : [];
+    const breakdown = isPlainObject(input.breakdown) ? input.breakdown : null;
+    const componentRows = [];
+    let segments = [];
+    const usedComponents = [];
+    for (const item of componentItems) {
+        if (!isInteger(item.tokens) || item.tokens < 0) continue;
+        const label = typeof item.label === 'string' && item.label.length > 0
+            ? item.label
+            : (typeof item.id === 'string' ? item.id : '组件');
+        usedComponents.push({ id: typeof item.id === 'string' ? item.id : label, label, tokens: item.tokens });
+    }
+    if (usedComponents.length > 0) {
+        for (const item of usedComponents) {
+            componentRows.push({
+                id: item.id,
+                label: item.label,
+                tokens: item.tokens,
+                value: formatNumber(item.tokens),
+            });
+        }
+        segments = usedComponents.map((item) => ({
+            key: item.id,
+            label: item.label,
+            tokens: item.tokens,
+            widthPercent: total !== null && total > 0
+                ? roundedPercent((item.tokens / total) * 100)
+                : 0,
+        }));
+    } else if (breakdown) {
+        const fallback = [
+            ['fixedTokens', '固定注入'],
+            ['historyTokens', '历史对话'],
+            ['recallReserve', '召回预留'],
+            ['draftTokens', '草稿预留'],
+            ['framingTokens', '消息封装预留'],
+        ];
+        for (const [key, label] of fallback) {
+            if (!isInteger(breakdown[key]) || breakdown[key] < 0) continue;
+            componentRows.push({ id: key, label, tokens: breakdown[key], value: formatNumber(breakdown[key]) });
+            segments.push({
+                key,
+                label,
+                tokens: breakdown[key],
+                widthPercent: total !== null && total > 0
+                    ? roundedPercent((breakdown[key] / total) * 100)
+                    : 0,
+            });
+        }
+    }
+
+    const hasValue = status !== 'unavailable' && total !== null;
+    const totalText = hasValue ? formatNumber(total) : '未知';
+    const budgetText = budget !== null ? formatNumber(budget) : '不可用';
+    const remainingText = remaining !== null
+        ? (remaining < 0 ? `超出 ${formatNumber(Math.abs(remaining))}` : formatNumber(remaining))
+        : '未知';
+    const summaryText = hasValue
+        ? `当前 ${totalText} / 预算 ${budgetText} · 剩余 ${remainingText}`
+        : `当前 ${totalText} / 预算 ${budgetText}`;
+
+    return {
+        ok: hasValue,
+        kind: 'context',
+        status,
+        level,
+        total,
+        budget,
+        remaining,
+        percent,
+        accuracy,
+        accuracyLabel,
+        badgeLabel,
+        badgeClass: `ag-token-badge ag-token-${status}`,
+        sourceLabel,
+        stateText,
+        calibrationLabel,
+        metaText: metaParts.join(' · '),
+        summaryText,
+        totalText,
+        budgetText,
+        remainingText,
+        progressPercent: percent === null ? 0 : roundedPercent(Math.min(100, Math.max(0, percent))),
+        segments,
+        componentRows,
+        tokenizerId,
+        text: `${badgeLabel} · ${summaryText} · ${accuracyText}${calibrationLabel ? ` · ${calibrationLabel}` : ''}`,
+    };
+}
+
+/**
+ * Token line for the panel. Supports the legacy `{current,next,trigger}` shape
+ * and the live context meter view from `ui/token/context-meter.mjs`.
+ * `trigger` is contextTokenBudget × ratio.
+ * @param {{current?: number, next?: number, trigger?: number}|object} input
  */
 export function tokenView(input) {
+    if (isPlainObject(input)
+        && typeof input.status === 'string'
+        && (input.status === 'unavailable'
+            || Object.hasOwn(input, 'budget')
+            || Object.hasOwn(input, 'breakdown')
+            || Object.hasOwn(input, 'components'))) {
+        return contextMeterTokenView(input);
+    }
     const current = input?.current;
     const next = input?.next;
     const trigger = input?.trigger;
@@ -338,6 +816,7 @@ export function tokenView(input) {
     const level = next >= trigger ? 'over' : next >= trigger * 0.9 ? 'near' : 'normal';
     return {
         ok: true,
+        kind: 'legacy',
         level,
         current,
         next,

@@ -20,17 +20,19 @@ before(async () => {
     Tags = await import(pathToFileURL(path.join(__dirname, '..', 'ui', 'memory', 'tag-codec.mjs')).href);
 });
 
-const modelId = 'gpt-x';
+const modelId = 'gpt-4o';
 const tokenizer = {
-    id: 'fake-tokenizer',
-    family: 'fake-family',
-    encoding: 'utf8',
-    version: '2026-12',
+    id: 'o200k_base',
+    family: 'tiktoken',
+    encoding: 'o200k_base',
+    version: '1',
 };
 const identity = {
     chatId: 'chat-token',
     modelId,
     catalogRevision: 'catalog-1',
+    epoch: 1,
+    requestSeq: 'req-1',
     structureKey: 'chat-normal-v1',
 };
 
@@ -74,7 +76,10 @@ test('prompt-ready snapshot uses cached exact message counts and derives fixedTo
             chatId: 'chat-token',
             modelId,
             catalogRevision: 'catalog-1',
+            epoch: 1,
+            requestSeq: 'req-1',
             structureKey: 'chat-normal-v1',
+            source: 'actual',
             totalInputTokens: fixedTokens + historyTokens + recallTokens,
             historyTokens,
             recallTokens,
@@ -117,7 +122,7 @@ test('prompt-ready snapshot uses cached exact message counts and derives fixedTo
     assert.equal(cache.size, 2);
 });
 
-test('message count cache reuses keys across recall tags and invalidates with text or tokenizer', async () => {
+test('message count cache reuses keys across recall tags and invalidates with encoding or scope', async () => {
     const plainKey = await Cache.buildMessageCountCacheKey({
         modelId,
         tokenizer,
@@ -132,18 +137,28 @@ test('message count cache reuses keys across recall tags and invalidates with te
     });
     assert.equal(plainKey.key, taggedKey.key);
 
-    const otherTokenizer = await Cache.buildMessageCountCacheKey({
+    const otherEncoding = await Cache.buildMessageCountCacheKey({
         modelId,
+        tokenizer: { ...tokenizer, encoding: 'cl100k_base' },
+        text: '同一段正文',
+        scope: 'visible_story',
+    });
+    assert.notEqual(plainKey.key, otherEncoding.key);
+
+    // Model and tokenizer identity fields stay out of the key; callers clear
+    // the whole cache when model/tokenizer changes.
+    const otherVersion = await Cache.buildMessageCountCacheKey({
+        modelId: 'other-model',
         tokenizer: { ...tokenizer, version: '2027-01' },
         text: '同一段正文',
         scope: 'visible_story',
     });
-    assert.notEqual(plainKey.key, otherTokenizer.key);
+    assert.equal(plainKey.key, otherVersion.key);
 
     const cache = Cache.createMessageCountCache();
     cache.set(plainKey.key, { count: 5, accuracy: 'exact' });
     assert.deepEqual(cache.get(taggedKey.key), { count: 5, accuracy: 'exact' });
-    assert.equal(cache.get(otherTokenizer.key), null);
+    assert.equal(cache.get(otherEncoding.key), null);
 });
 
 test('last request snapshot invalidates on chat switch, model, catalog and request shape', async () => {
@@ -152,7 +167,10 @@ test('last request snapshot invalidates on chat switch, model, catalog and reque
         chatId: 'chat-token',
         modelId,
         catalogRevision: 'catalog-1',
+        epoch: 1,
+        requestSeq: 'req-1',
         structureKey: 'chat-normal-v1',
+        source: 'actual',
         totalInputTokens: 5000,
         historyTokens: 1000,
         recallTokens: 500,
@@ -169,7 +187,10 @@ test('last request snapshot invalidates on chat switch, model, catalog and reque
         chatId: 'chat-token',
         modelId,
         catalogRevision: 'catalog-1',
+        epoch: 1,
+        requestSeq: 'req-1',
         structureKey: 'chat-normal-v1',
+        source: 'actual',
         totalInputTokens: 5000,
         historyTokens: 1000,
         recallTokens: 500,

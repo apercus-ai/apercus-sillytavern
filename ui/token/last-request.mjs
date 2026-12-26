@@ -3,28 +3,34 @@
  *
  * Stores token counts, component totals and tokenizer metadata only. Never
  * stores request text/body. Missing identity fields fail closed; callers must
- * pass the current identity on read so chat, model, catalog or request-shape
- * changes invalidate immediately.
+ * pass the current identity on read so chat, model, catalog, epoch, request
+ * sequence or request-shape changes invalidate immediately. A snapshot is
+ * always an actual-usage anchor paired with local history (fixedTokens can
+ * only be derived from that legal pairing).
  */
 
 import { deriveFixedTokens } from './budget.mjs';
+import { sameTokenizer, tokenizerHasExactKeys } from './model-assets.mjs';
 
 const SNAPSHOT_KEYS = new Set([
     'chatId',
     'modelId',
     'catalogRevision',
+    'epoch',
+    'requestSeq',
     'structureKey',
+    'source',
     'totalInputTokens',
     'historyTokens',
     'recallTokens',
-    'fixedTokens',
     'accuracy',
     'countedBy',
     'tokenizer',
+    'historySource',
 ]);
-const TOKENIZER_KEYS = new Set(['id', 'family', 'encoding', 'version']);
-const ACCURACIES = new Set(['exact', 'approx', 'rough']);
-const COUNTED_BY = new Set(['gateway', 'bytes']);
+const COUNTED_BY = new Set(['gateway']);
+const ACCURACIES = new Set(['exact']);
+const SOURCES = new Set(['actual']);
 
 function isNonEmptyString(value) {
     return typeof value === 'string' && value.length > 0;
@@ -34,13 +40,16 @@ function isNonNegativeInteger(value) {
     return Number.isInteger(value) && value >= 0;
 }
 
+function isRevisionValue(value) {
+    return isNonNegativeInteger(value) || isNonEmptyString(value);
+}
+
 function validTokenizer(tokenizer) {
     if (!tokenizer || typeof tokenizer !== 'object' || Array.isArray(tokenizer)) return false;
-    if (!Object.keys(tokenizer).every((key) => TOKENIZER_KEYS.has(key))) return false;
-    if (!isNonEmptyString(tokenizer.id) || !isNonEmptyString(tokenizer.family)
-        || !isNonEmptyString(tokenizer.version)) return false;
-    if (tokenizer.encoding !== undefined && tokenizer.encoding !== null
-        && typeof tokenizer.encoding !== 'string') return false;
+    if (!tokenizerHasExactKeys(tokenizer)) return false;
+    for (const key of ['id', 'family', 'encoding', 'version']) {
+        if (!isNonEmptyString(tokenizer[key])) return false;
+    }
     return true;
 }
 
@@ -54,29 +63,50 @@ export function createLastRequestSnapshot(input) {
     for (const key of ['chatId', 'modelId', 'catalogRevision', 'structureKey']) {
         if (!isNonEmptyString(input[key])) return { ok: false, reason: `${key}_invalid` };
     }
-    const derived = deriveFixedTokens(input);
-    if (!derived.ok) return derived;
+    if (input.epoch === undefined || !isRevisionValue(input.epoch)) {
+        return { ok: false, reason: 'epoch_invalid' };
+    }
+    if (input.requestSeq === undefined || !isRevisionValue(input.requestSeq)) {
+        return { ok: false, reason: 'requestSeq_invalid' };
+    }
+    if (!SOURCES.has(input.source)) return { ok: false, reason: 'source_invalid' };
     if (!ACCURACIES.has(input.accuracy)) return { ok: false, reason: 'accuracy_invalid' };
-    if (!COUNTED_BY.has(input.countedBy)) return { ok: false, reason: 'countedBy_invalid' };
+    if (input.countedBy !== undefined) {
+        if (typeof input.countedBy !== 'string' || !COUNTED_BY.has(input.countedBy)) {
+            return { ok: false, reason: 'countedBy_invalid' };
+        }
+    }
     if (!validTokenizer(input.tokenizer)) return { ok: false, reason: 'tokenizer_invalid' };
+    if (input.historySource !== undefined && input.historySource !== 'local') {
+        return { ok: false, reason: 'history_source_invalid' };
+    }
+
+    const derived = deriveFixedTokens({
+        ...input,
+        historySource: input.historySource === undefined ? 'local' : input.historySource,
+    });
+    if (!derived.ok) return derived;
 
     const tokenizer = {
         id: input.tokenizer.id,
         family: input.tokenizer.family,
-        ...(input.tokenizer.encoding === undefined ? {} : { encoding: input.tokenizer.encoding }),
+        encoding: input.tokenizer.encoding,
         version: input.tokenizer.version,
     };
     const snapshot = Object.freeze({
         chatId: input.chatId,
         modelId: input.modelId,
         catalogRevision: input.catalogRevision,
+        epoch: input.epoch,
+        requestSeq: input.requestSeq,
         structureKey: input.structureKey,
+        source: input.source,
         totalInputTokens: input.totalInputTokens,
         historyTokens: input.historyTokens,
         recallTokens: input.recallTokens,
         fixedTokens: derived.fixedTokens,
         accuracy: input.accuracy,
-        countedBy: input.countedBy,
+        ...(input.countedBy === undefined ? {} : { countedBy: input.countedBy }),
         tokenizer: Object.freeze(tokenizer),
     });
     return { ok: true, snapshot };
@@ -87,7 +117,9 @@ export function isLastRequestSnapshotValid(snapshot, identity) {
         return { ok: false, reason: 'input_invalid' };
     }
     if (typeof identity.chatId !== 'string' || typeof identity.modelId !== 'string'
-        || typeof identity.catalogRevision !== 'string' || typeof identity.structureKey !== 'string') {
+        || typeof identity.catalogRevision !== 'string' || typeof identity.structureKey !== 'string'
+        || identity.epoch === undefined || !isRevisionValue(identity.epoch)
+        || identity.requestSeq === undefined || !isRevisionValue(identity.requestSeq)) {
         return { ok: false, reason: 'identity_invalid' };
     }
     if (identity.chatId !== snapshot.chatId) return { ok: false, reason: 'chat_changed' };
@@ -95,8 +127,18 @@ export function isLastRequestSnapshotValid(snapshot, identity) {
     if (identity.catalogRevision !== snapshot.catalogRevision) {
         return { ok: false, reason: 'catalog_changed' };
     }
+    if (identity.epoch !== snapshot.epoch) return { ok: false, reason: 'epoch_changed' };
+    if (identity.requestSeq !== snapshot.requestSeq) {
+        return { ok: false, reason: 'request_seq_changed' };
+    }
     if (identity.structureKey !== snapshot.structureKey) {
         return { ok: false, reason: 'structure_changed' };
+    }
+    if (identity.source !== undefined && identity.source !== snapshot.source) {
+        return { ok: false, reason: 'source_changed' };
+    }
+    if (identity.tokenizer !== undefined && !sameTokenizer(identity.tokenizer, snapshot.tokenizer)) {
+        return { ok: false, reason: 'tokenizer_changed' };
     }
     return { ok: true };
 }
@@ -111,6 +153,9 @@ export function createLastRequestStore() {
                 current = null;
                 return null;
             }
+            return current;
+        },
+        getCurrent() {
             return current;
         },
         set(input) {

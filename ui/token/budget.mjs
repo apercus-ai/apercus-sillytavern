@@ -1,12 +1,17 @@
 /**
  * Pure token-budget calculations for memory compression.
  *
- * No SillyTavern imports, network calls, or persistence. Token counts are
- * supplied by the caller from the Gateway counting contract; this module only
- * applies the documented budget rules.
+ * No SillyTavern imports, network calls, or persistence. Fixed injection
+ * tokens come from the final-request usage anchor; deriving them requires the
+ * sole allowed actual-anchor × local-history pairing with the local
+ * o200k_base tokenizer and a confirmed model mapping (docs/memory-retrieval.md
+ * §5.6–5.7).
  */
 
+import { isConfirmedO200kModel, isLocalTokenizer } from './model-assets.mjs';
+
 export const TOKEN_ROUNDING_UNIT = 512;
+export const RECALL_SAFETY_MARGIN = 512;
 
 export const BUDGET_DEFAULTS = Object.freeze({
     contextTokenBudget: 63000,
@@ -53,13 +58,75 @@ export function roundTo512(value) {
 }
 
 /**
+ * Dynamic recall injection token ceiling (`memory-retrieval.md` §4.5):
+ * `min(maxInjectTokens, max(0, contextTokenBudget - fixedTokens - historyTokens - draftTokens - 512))`.
+ *
+ * Callers must only pass `fixedTokens`, `historyTokens` and `draftTokens`
+ * obtained through the admitted memory-1 interfaces; a missing or invalid
+ * component fails closed. The extra 512 is a fixed safety margin, independent
+ * of the empty-draft 512 reserve.
+ *
+ * @param {{
+ *   contextTokenBudget: number,
+ *   fixedTokens: number,
+ *   historyTokens: number,
+ *   draftTokens: number,
+ *   maxInjectTokens: number
+ * }} input
+ */
+export function effectiveRecallTokens(input) {
+    if (!input || typeof input !== 'object' || Array.isArray(input)) {
+        return { ok: false, reason: 'input_invalid' };
+    }
+    if (!Number.isInteger(input.contextTokenBudget) || input.contextTokenBudget < 1) {
+        return { ok: false, reason: 'contextTokenBudget_invalid' };
+    }
+    if (!Number.isInteger(input.maxInjectTokens) || input.maxInjectTokens < 1) {
+        return { ok: false, reason: 'maxInjectTokens_invalid' };
+    }
+    if (!isNonNegativeInteger(input.fixedTokens)) return { ok: false, reason: 'fixedTokens_invalid' };
+    if (!isNonNegativeInteger(input.historyTokens)) return { ok: false, reason: 'historyTokens_invalid' };
+    if (!isNonNegativeInteger(input.draftTokens)) return { ok: false, reason: 'draftTokens_invalid' };
+
+    const remaining = Math.max(
+        0,
+        input.contextTokenBudget
+            - input.fixedTokens
+            - input.historyTokens
+            - input.draftTokens
+            - RECALL_SAFETY_MARGIN,
+    );
+    const tokens = Math.min(input.maxInjectTokens, remaining);
+    return {
+        ok: true,
+        tokens,
+        remainingTokens: remaining,
+        cappedByMaxInjectTokens: remaining > input.maxInjectTokens,
+    };
+}
+
+/**
  * Derive fixed injection tokens from the final request snapshot:
  * fixedTokens = totalInputTokens - visibleHistory - temporaryRecall.
+ *
+ * Only the legal `actual` anchor × `local` history pair with the fixed local
+ * tokenizer and a model confirmed by the vendored official encoding map may
+ * derive fixed tokens.
  */
 export function deriveFixedTokens(input) {
-    if (!input || typeof input !== 'object') return { ok: false, reason: 'input_invalid' };
+    if (!input || typeof input !== 'object' || Array.isArray(input)) {
+        return { ok: false, reason: 'input_invalid' };
+    }
     for (const key of ['totalInputTokens', 'historyTokens', 'recallTokens']) {
         if (!isNonNegativeInteger(input[key])) return { ok: false, reason: `${key}_invalid` };
+    }
+    if (input.source !== 'actual') return { ok: false, reason: 'source_invalid' };
+    if (input.historySource !== 'local') return { ok: false, reason: 'history_source_invalid' };
+    if (!isLocalTokenizer(input.tokenizer)) {
+        return { ok: false, reason: 'tokenizer_invalid' };
+    }
+    if (typeof input.modelId !== 'string' || !isConfirmedO200kModel(input.modelId)) {
+        return { ok: false, reason: 'model_unverified' };
     }
     if (input.historyTokens + input.recallTokens > input.totalInputTokens) {
         return { ok: false, reason: 'fixed_negative' };

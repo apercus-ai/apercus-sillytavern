@@ -31,7 +31,7 @@ function validFileApi(fileApi) {
 // drop the first entry. Serialize appends (and deletes) per fileApi+chatId.
 const appendQueues = new WeakMap();
 
-function enqueueForChat(fileApi, chatId, task) {
+export function enqueueForChat(fileApi, chatId, task) {
     let byChat = appendQueues.get(fileApi);
     if (!byChat) {
         byChat = new Map();

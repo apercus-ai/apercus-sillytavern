@@ -167,6 +167,64 @@ test('token view grades the next request against the trigger', () => {
     });
 });
 
+test('token view renders context-meter states, badges and collapsed breakdown data', () => {
+    const official = P.tokenView({
+        status: 'official_preview',
+        total: 45000,
+        budget: 63000,
+        level: 'near',
+        accuracy: 'exact',
+        uncalibrated: false,
+        calibrationStatus: 'official',
+        basis: 'official_preview',
+        components: [
+            { id: 'preset', kind: 'preset', label: '预设提示', tokens: 30000 },
+            { id: 'history', kind: 'history', label: '历史对话', tokens: 15000 },
+        ],
+        breakdown: { fixedTokens: 30000, historyTokens: 15000, recallReserve: 0, draftTokens: 0, framingTokens: 0 },
+    });
+    assert.equal(official.kind, 'context');
+    assert.equal(official.status, 'official_preview');
+    assert.equal(official.badgeLabel, '官方预检');
+    assert.equal(official.totalText, '45,000');
+    assert.equal(official.budgetText, '63,000');
+    assert.equal(official.remainingText, '18,000');
+    assert.equal(official.accuracyLabel, '精确');
+    assert.equal(official.level, 'near');
+    assert.equal(official.progressPercent, 71.4);
+    assert.equal(official.segments.length, 2);
+    assert.equal(official.componentRows[0].label, '预设提示');
+    assert.ok(official.stateText.includes('仅作预览'));
+
+    const local = P.tokenView({
+        status: 'local_preview', total: 70000, budget: 63000, level: 'over',
+        accuracy: 'rough', uncalibrated: true, calibrationStatus: 'backoff',
+        components: [], breakdown: { fixedTokens: 1000, historyTokens: 70000, recallReserve: 0, draftTokens: 512, framingTokens: 10 },
+    });
+    assert.equal(local.badgeLabel, '本地预览');
+    assert.equal(local.accuracyLabel, '粗估');
+    assert.equal(local.level, 'over');
+    assert.equal(local.remainingText, '超出 7,000');
+    assert.ok(local.metaText.includes('待校准'));
+    assert.ok(local.metaText.includes('校准退避中'));
+    assert.equal(local.componentRows.length, 5);
+
+    const actual = P.tokenView({
+        status: 'actual', total: 1234, budget: 63000, level: 'normal',
+        accuracy: 'approx', basis: 'actual_anchor', uncalibrated: false,
+        calibrationStatus: 'failed', components: [],
+    });
+    assert.equal(actual.badgeLabel, '实际 usage');
+    assert.equal(actual.accuracyLabel, '近似');
+    assert.ok(actual.stateText.includes('真实 usage 为锚点'));
+    assert.equal(actual.tokenizerId, null);
+
+    const unavailable = P.tokenView({ status: 'unavailable' });
+    assert.equal(unavailable.ok, false);
+    assert.equal(unavailable.badgeLabel, '计数不可用');
+    assert.ok(unavailable.stateText.includes('重新计算'));
+});
+
 test('assistant diff view renders signed lines and truncates long values', () => {
     const view = P.assistantDiffView({
         ok: true,
@@ -465,4 +523,226 @@ test('each config validation reason becomes one sentence that names the setting'
     assert.equal(P.configErrorText([]), '设置没有改动，未保存。');
     assert.equal(P.configErrorText(null), '设置没有改动，未保存。');
     assert.equal(P.configErrorText([{ field: 'x', reason: 'never_seen' }]), '内容无效，未保存。');
+});
+
+function panelEntry(index, overrides = {}) {
+    const batchId = index + 1;
+    return {
+        id: `${batchId}-1`,
+        batchId,
+        sources: [{
+            messageid: index,
+            hash: '0123456789abcdef',
+            role: 'assistant',
+            hiddenByMemory: true,
+        }],
+        rev: 1,
+        s: `事件摘要 ${index}`,
+        entities: [{ name: 'Alice', type: 'character' }],
+        status: 'ok',
+        ...overrides,
+    };
+}
+
+test('entries panel view paginates the summary list and clamps out-of-range pages', () => {
+    const entries = Array.from({ length: 23 }, (_, index) => panelEntry(index));
+    const page1 = P.entriesPanelView({ entries }, { page: 1 });
+    assert.equal(page1.ok, true);
+    assert.equal(page1.total, 23);
+    assert.equal(page1.pageSize, P.ENTRIES_PAGE_SIZE);
+    assert.equal(page1.pageCount, 3);
+    assert.equal(page1.rows.length, 10);
+    assert.equal(page1.hasPrev, false);
+    assert.equal(page1.hasNext, true);
+    assert.equal(page1.rows[0].summary, '事件摘要 0');
+
+    const page3 = P.entriesPanelView({ entries }, { page: 3 });
+    assert.equal(page3.page, 3);
+    assert.equal(page3.rows.length, 3);
+    assert.equal(page3.hasPrev, true);
+    assert.equal(page3.hasNext, false);
+    assert.equal(page3.rows[0].summary, '事件摘要 20');
+
+    const clampedHigh = P.entriesPanelView({ entries }, { page: 99 });
+    assert.equal(clampedHigh.page, 3);
+    const clampedLow = P.entriesPanelView({ entries }, { page: 0 });
+    assert.equal(clampedLow.page, 1);
+    const [row] = page1.rows;
+    assert.equal(row.sourceCount, 1);
+    assert.equal(row.canRetry, false);
+    assert.equal(row.canUnhide, true);
+    assert.equal(row.canResummarize, true);
+});
+
+test('entries panel view counts invalid entries without rendering them', () => {
+    const view = P.entriesPanelView({
+        entries: [panelEntry(0), { id: '' }],
+    });
+    assert.equal(view.total, 1);
+    assert.equal(view.invalid, 1);
+    assert.equal(view.rows.length, 1);
+    assert.equal(view.rows[0].batchId, 1);
+});
+
+test('entry edit draft reuses schema validation, bumps rev and reports JSON/entity errors', () => {
+    const entry = panelEntry(0);
+    const valid = P.validateEntryEditDraft({
+        entry,
+        expectedRev: 1,
+        draft: {
+            s: '更新后的摘要',
+            entities: '[{"name":"Bob","type":"object","aliases":["B"]}]',
+        },
+    });
+    assert.equal(valid.ok, true);
+    assert.equal(valid.entry.s, '更新后的摘要');
+    assert.equal(valid.entry.rev, 2);
+    assert.deepEqual(valid.entry.entities, [{ name: 'Bob', type: 'object', aliases: ['B'] }]);
+
+    const emptyEntities = P.validateEntryEditDraft({
+        entry,
+        draft: { s: '只改摘要', entities: '' },
+    });
+    assert.equal(emptyEntities.ok, true);
+    assert.deepEqual(emptyEntities.entry.entities, []);
+
+    const badJson = P.validateEntryEditDraft({
+        entry,
+        draft: { s: '新摘要', entities: '[{bad' },
+    });
+    assert.equal(badJson.ok, false);
+    assert.equal(badJson.errors[0].reason, 'entities_json_invalid');
+
+    const emptySummary = P.validateEntryEditDraft({
+        entry,
+        draft: { s: '', entities: '[]' },
+    });
+    assert.equal(emptySummary.ok, false);
+    assert.equal(emptySummary.errors[0].reason, 'entry_summary_invalid');
+
+    const badEntity = P.validateEntryEditDraft({
+        entry,
+        draft: { s: '新摘要', entities: [{ name: 'Bob', type: 'place' }] },
+    });
+    assert.equal(badEntity.ok, false);
+    assert.equal(badEntity.errors[0].reason, 'entity_type_invalid');
+
+    const stale = P.validateEntryEditDraft({
+        entry,
+        expectedRev: 7,
+        draft: { s: '新摘要', entities: '[]' },
+    });
+    assert.equal(stale.ok, false);
+    assert.equal(stale.errors[0].reason, 'rev_conflict');
+    assert.equal(P.entryEditErrorText(badJson.errors).endsWith('，未保存。'), true);
+    assert.equal(
+        P.entryEditErrorText(stale.errors),
+        '摘要已被修改，请重新打开编辑，未保存。',
+    );
+});
+
+test('entry source view includes manually hidden and visible sources without filtering', () => {
+    const entry = panelEntry(0, {
+        sources: [
+            { messageid: 0, hash: '0123456789abcdef', role: 'assistant', hiddenByMemory: true },
+            { messageid: 1, hash: '0123456789abcdef', role: 'assistant', hiddenByMemory: false },
+            { messageid: 2, hash: '0123456789abcdef', role: 'user', hiddenByMemory: true },
+        ],
+    });
+    const chat = [
+        { mes: '插件隐藏原文', is_system: true },
+        { mes: '用户手动隐藏原文', is_system: true },
+        { mes: '当前可见原文', is_system: false },
+    ];
+    const view = P.entrySourceView(entry, chat);
+    assert.equal(view.ok, true);
+    assert.equal(view.sources.length, 3);
+    assert.equal(view.sources[0].text, '插件隐藏原文');
+    assert.equal(view.sources[0].hiddenByMemory, true);
+    assert.equal(view.sources[0].manuallyHidden, false);
+    assert.equal(view.sources[1].text, '用户手动隐藏原文');
+    assert.equal(view.sources[1].manuallyHidden, true);
+    assert.equal(view.sources[2].text, '当前可见原文');
+    assert.equal(view.sources[2].visible, true);
+    assert.equal(P.entrySourceView(entry, [null, null, null]).sources[0].exists, false);
+});
+
+test('retry hide eligibility accepts mixed flags, hides false visible sources, and keeps true flags', () => {
+    const visibleChat = [{ mes: '可见', is_system: false }];
+    const falseEntry = panelEntry(0, {
+        sources: [{ messageid: 0, hash: '0123456789abcdef', role: 'assistant', hiddenByMemory: false }],
+    });
+    assert.equal(P.canRetryHideEntry(falseEntry, visibleChat), true);
+    assert.equal(P.canRetryHideEntry({ ...falseEntry, status: 'stale' }, visibleChat), false);
+    assert.equal(P.canRetryHideEntry({ ...falseEntry, status: 'orphan' }, visibleChat), false);
+    assert.equal(P.canRetryHideEntry(panelEntry(0), visibleChat), false, 'hiddenByMemory true is not retry-hide');
+    assert.equal(
+        P.canRetryHideEntry(falseEntry, [{ mes: '已隐藏', is_system: true }]),
+        false,
+        'no currently visible source',
+    );
+
+    const mixedEntry = panelEntry(0, {
+        sources: [
+            { messageid: 0, hash: 'aaaaaaaaaaaaaaaa', role: 'assistant', hiddenByMemory: true },
+            { messageid: 1, hash: 'bbbbbbbbbbbbbbbb', role: 'assistant', hiddenByMemory: false },
+        ],
+    });
+    const mixedChat = [
+        { mes: '已隐藏', is_system: true },
+        { mes: '仍可见', is_system: false },
+    ];
+    assert.equal(P.canRetryHideEntry(mixedEntry, mixedChat), true);
+    assert.equal(
+        P.canRetryHideEntry(mixedEntry, [
+            { mes: '已隐藏', is_system: true },
+            { mes: '已被手动隐藏', is_system: true },
+        ]),
+        false,
+        'mixed entry with no false visible source is not eligible',
+    );
+    assert.equal(
+        P.canRetryHideEntry(mixedEntry, [
+            { mes: 'true 来源被原生取消隐藏', is_system: false },
+            { mes: '仍可见', is_system: false },
+        ]),
+        false,
+        'mixed entry with a visible true-flag source is not eligible',
+    );
+    assert.equal(
+        P.canRetryHideEntry(panelEntry(0, {
+            sources: [
+                { messageid: 0, hash: 'aaaaaaaaaaaaaaaa', role: 'assistant', hiddenByMemory: true },
+                { messageid: 1, hash: '', role: 'assistant', hiddenByMemory: false },
+            ],
+        }), mixedChat),
+        false,
+        'invalid source identity is not eligible',
+    );
+    assert.equal(
+        P.canRetryHideEntry(panelEntry(0, {
+            sources: [
+                { messageid: 0, hash: 'aaaaaaaaaaaaaaaa', role: 'assistant', hiddenByMemory: true },
+                { messageid: 1, hash: 'bbbbbbbbbbbbbbbb', role: 'tool', hiddenByMemory: false },
+            ],
+        }), mixedChat),
+        false,
+        'invalid source role is not eligible',
+    );
+});
+
+test('failures view lists valid records with kind labels and counts invalid ones', () => {
+    const view = P.failuresView({
+        failures: [
+            { id: 'auto-1-100', kind: 'request_failed', messageids: [3, 1], hashes: ['a', 'b'], at: 100 },
+            { id: 'auto-2-200', kind: 'invalid_output', messageids: [5], hashes: ['c'], at: 200 },
+            { id: 'bad', kind: 'request_failed', messageids: [1], hashes: [], at: 1 },
+        ],
+    });
+    assert.equal(view.total, 2);
+    assert.equal(view.invalid, 1);
+    assert.equal(view.rows[0].kindLabel, '请求失败');
+    assert.equal(view.rows[0].messageRange, '1–3');
+    assert.equal(view.rows[0].canRetry, true);
+    assert.equal(view.rows[1].kindLabel, '输出无效');
 });

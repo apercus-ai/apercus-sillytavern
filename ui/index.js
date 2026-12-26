@@ -23,8 +23,14 @@
  *   back. The chat completion source is switched only after server success and
  *   through ST's native source entry (direct assignment only as a no-jQuery
  *   fallback). B2 planning reuses the same custom_model.
- * - B3 metering: balance rows plus H/K (display-only) and an estimated context
- *   meter (used / limit) colored against H. Estimation never blocks generation.
+ * - B3 metering: balance rows plus H/K (display-only) and a memory context
+ *   meter built from a local o200k estimate, official dry-run preview and
+ *   actual apercus usage anchor, with budget from memory contextTokenBudget.
+ *   It does not call ST token counters or read ST context limits. Local
+ *   components exclude the worldbook; official preview uses assembled input.
+ *   Estimation never blocks generation; a real generation start waits only
+ *   for an in-flight calibration dry-run preview stage, never for the untimed
+ *   official preview count, which continues in the background.
  * - B2 anti-truncation (default off): one manual /plan call produces the section
  *   list and the entry layers together (via the plugin /plan route, no timeout);
  *   injection writes only the two request-scoped apercus_antitrunc keys into
@@ -33,9 +39,10 @@
  *   silent default, and preset edits never trigger a model call.
  * - Memory panel: summary events are display-only. The character roster, the
  *   analysis settings and the summary settings are written to the chat's own
- *   chat_metadata (apercus_memory, apercus_state) through saveMetadata; the two
- *   profiles (summaryProfile / analysisProfile) are written only to
- *   extension_settings.apercus_state_profile through ST settings save. State
+ *   chat_metadata (apercus_memory, apercus_state) through the single
+ *   POST /memory/metadata route; the two profiles (summaryProfile /
+ *   analysisProfile) are written only to extension_settings.apercus_state_profile
+ *   through ST settings save. State
  *   analysis is triggered after a generation and only sends once it has both a
  *   request budget and a whole-request count (exact or approximate): it counts
  *   through the plugin /memory/count route, then sends the very same request through
@@ -66,9 +73,33 @@ import { readRequestTokenBudget } from './memory/state-store.mjs';
 import { createStatePanel } from './state-panel.mjs';
 import { createStAdapter } from './memory/st-adapter.mjs';
 import { createMemoryFeature } from './memory/feature.mjs';
+import { createMetadataWriter } from './memory/metadata-writer.mjs';
 import { createProfilePanel } from './profile-panel.mjs';
+import { createLastRequestStore } from './token/last-request.mjs';
+import { createContextMeter } from './token/context-meter.mjs';
+import { createFetchObserver } from './token/fetch-observer.mjs';
+import { buildStateBlocks } from './memory/state-injection.mjs';
 
 const ROUTE = '/api/plugins/apercus-gateway';
+// Capture the page's native fetch before the read-only observer wraps it; the
+// plugin's own requests and recall search use this reference directly.
+const NATIVE_FETCH_KEY = Symbol.for('apercus.gateway.nativeFetch');
+function captureNativeFetch() {
+    const existing = globalThis[NATIVE_FETCH_KEY];
+    if (typeof existing === 'function') return existing;
+    const current = typeof globalThis.fetch === 'function' ? globalThis.fetch : null;
+    if (typeof current === 'function') {
+        try {
+            Object.defineProperty(globalThis, NATIVE_FETCH_KEY, {
+                value: current, configurable: false, writable: false,
+            });
+        } catch {
+            globalThis[NATIVE_FETCH_KEY] = current;
+        }
+    }
+    return current;
+}
+const nativeFetch = captureNativeFetch();
 const STATUS_KEYS = L.STATUS_PROTOCOLS;
 // 浮层定位参数。style.css 里的 72px / 70vh 只是脚本定位前的兜底，
 // 打开后由 positionPopover 写内联样式覆盖。
@@ -206,9 +237,16 @@ const injectedExcludeBodies = new WeakMap();
 let ctx = null;
 let els = null;
 let memEls = null;
+let entriesPage = 1;
+let entrySourcesView = null;
+let entryEditDraft = null;
 let statePanel = null;
 let memoryHooks = null;
 let memoryFeature = null;
+let memoryReloadInflight = null;
+let metadataWriter = null;
+let metadataLoadEpoch = 0;
+const metadataWriterOwner = Object.freeze({});
 let profilePanel = null;
 let infoDialog = null;
 let infoOpener = null;
@@ -242,6 +280,12 @@ let modelDialogName = null;
 let modelDialogSwitchSource = false;
 let modelOpener = null;
 let popoverOpen = false;
+let contextMeter = null;
+let contextObserver = null;
+let lastRequestStore = null;
+let latestDryRunRequest = null;
+let dryRunSeq = 0;
+let lastContextIdentityKey = '';
 
 // F7：ST 1.17.0 的 getContext() 每次返回新对象、onlineStatus / oai_settings 等
 // 是值快照。渲染/计量前重新取一次，避免把启动时的旧状态永久缓存。
@@ -490,6 +534,7 @@ function buildPanel() {
             // 立即收窄到 0。同时按新周期重建 timer（60min → 60s）。
             void refreshStatus();
             void refreshAccountSummary();
+            void runMemoryReloadPass();
         }
         // 周期表按「可见性」重建，不看当前是否已经授权：先前状态读失败时
         // state.status 还是 null，若这里被 isAuthorized 挡住，表就停在展开
@@ -642,9 +687,55 @@ function buildMemoryPanel() {
     const recallLine = h('p', 'ag-note');
     const compressionLine = h('p', 'ag-note');
 
+    // 上下文计量：紧凑状态区，签名元素为准确度徽章 + 细分预算条，
+    // 组件分项默认折叠。只读本地/usage 视图，不调用 ST 计数器。
+    const tokenSection = h('div', 'ag-token');
+    const tokenHead = h('div', 'ag-token-head');
+    tokenHead.append(h('h5', 'ag-section-title', '上下文计量'));
+    const tokenBadge = h('span', 'ag-badge ag-token-badge', '计数不可用');
+    tokenBadge.id = 'apercus_memory_token_badge';
+    tokenHead.append(tokenBadge);
+    const tokenLine = h('p', 'ag-token-summary', '正在准备上下文计数…');
+    tokenLine.id = 'apercus_memory_token_summary';
+    const tokenMeta = h('p', 'ag-note ag-token-meta');
+    tokenMeta.id = 'apercus_memory_token_meta';
+    const tokenBar = h('div', 'ag-budget-bar');
+    tokenBar.setAttribute('role', 'img');
+    const tokenBarTrack = h('div', 'ag-budget-track');
+    const tokenBarFill = h('div', 'ag-budget-fill');
+    tokenBarFill.id = 'apercus_memory_token_bar';
+    tokenBarTrack.append(tokenBarFill);
+    tokenBar.append(tokenBarTrack);
+    const tokenDetails = document.createElement('details');
+    tokenDetails.className = 'ag-token-details';
+    tokenDetails.open = false;
+    const tokenSummary = document.createElement('summary');
+    tokenSummary.textContent = '组件分项';
+    const tokenBreakdown = h('div', 'ag-token-breakdown');
+    tokenBreakdown.id = 'apercus_memory_token_breakdown';
+    tokenDetails.append(tokenSummary, tokenBreakdown);
+    tokenSection.append(tokenHead, tokenLine, tokenMeta, tokenBar, tokenDetails);
+
     const entriesTitle = h('h5', 'ag-section-title', '摘要事件');
     const entriesNote = h('p', 'ag-note');
     const entriesList = h('div', 'ag-list');
+    const entriesPager = h('div', 'ag-pager');
+    const entriesPrev = h('button', 'menu_button ag-btn', '上一页');
+    entriesPrev.type = 'button';
+    entriesPrev.id = 'apercus_memory_entries_prev';
+    const entriesPageNote = h('span', 'ag-note');
+    entriesPageNote.id = 'apercus_memory_entries_page';
+    const entriesNext = h('button', 'menu_button ag-btn', '下一页');
+    entriesNext.type = 'button';
+    entriesNext.id = 'apercus_memory_entries_next';
+    entriesPager.append(entriesPrev, entriesPageNote, entriesNext);
+
+    const failuresTitle = h('h5', 'ag-section-title', '摘要失败');
+    const failuresNote = h('p', 'ag-note');
+    const failuresList = h('div', 'ag-list');
+    const failuresBlock = h('div', 'ag-mem-failures');
+    failuresBlock.hidden = true;
+    failuresBlock.append(failuresTitle, failuresNote, failuresList);
 
     // 长期状态区（状态行、人物名册、分析设置、摘要设置、画像）由 state-panel.mjs
     // 与 profile-panel.mjs 填充。
@@ -667,11 +758,11 @@ function buildMemoryPanel() {
     assistantRow.append(assistantButton, assistantNote);
 
     const boundary = h('p', 'ag-boundary');
-    boundary.textContent = '摘要事件只读展示；摘要设置、人物名册与分析设置写入当前聊天的 chat_metadata；画像只写 extension_settings.apercus_state_profile。不写其他 SillyTavern 设置或 secret。';
+    boundary.textContent = '摘要列表支持查看来源原文、编辑摘要与实体、按批次重摘、取消隐藏和重试失败/隐藏；所有写入只经插件元数据写入器并写当前聊天的 chat_metadata；画像只写 extension_settings.apercus_state_profile。不写其他 SillyTavern 设置或 secret。';
 
-    section.append(header, statusLine, recallLine, compressionLine,
-        entriesTitle, entriesNote, entriesList, entriesActions,
-        stateMount,
+    section.append(header, statusLine, recallLine, compressionLine, tokenSection,
+        entriesTitle, entriesNote, entriesList, entriesPager, entriesActions,
+        failuresBlock, stateMount,
         assistantRow, boundary);
 
     memEls = {
@@ -679,9 +770,24 @@ function buildMemoryPanel() {
         statusLine,
         recallLine,
         compressionLine,
+        tokenSection,
+        tokenBadge,
+        tokenLine,
+        tokenMeta,
+        tokenBar,
+        tokenBarFill,
+        tokenDetails,
+        tokenBreakdown,
         entriesNote,
         entriesList,
+        entriesPager,
+        entriesPrev,
+        entriesPageNote,
+        entriesNext,
         entriesActions,
+        failuresBlock,
+        failuresNote,
+        failuresList,
         scanButton,
         backfillButton,
         stateMount,
@@ -697,6 +803,41 @@ function liveContext() {
     return isPlainObj(context) ? context : null;
 }
 
+async function reloadCurrentChat() {
+    const context = liveContext();
+    if (!context) throw new Error('context_unavailable');
+    for (const name of ['reloadChat', 'reloadCurrentChat', 'reload']) {
+        if (typeof context[name] === 'function') {
+            await context[name]();
+            return;
+        }
+    }
+    if (typeof context.loadChat === 'function') {
+        const chatId = typeof context.chatId === 'string' && context.chatId.length > 0
+            ? context.chatId
+            : (typeof context.getCurrentChatId === 'function' ? context.getCurrentChatId() : null);
+        if (typeof chatId !== 'string' || chatId.length === 0) throw new Error('chat_id_unavailable');
+        await context.loadChat(chatId);
+        return;
+    }
+    throw new Error('reload_unavailable');
+}
+
+function ensureMetadataWriter() {
+    if (metadataWriter) return metadataWriter;
+    metadataWriter = createMetadataWriter({
+        owner: metadataWriterOwner,
+        getContext: () => liveContext(),
+        request: (payload) => request('/memory/metadata', {
+            method: 'POST',
+            body: JSON.stringify(payload),
+        }),
+        reloadChat: () => reloadCurrentChat(),
+        getLoadEpoch: () => metadataLoadEpoch,
+    });
+    return metadataWriter;
+}
+
 function currentRequestTokenBudget() {
     return readRequestTokenBudget(liveContext()?.chatMetadata);
 }
@@ -706,9 +847,11 @@ function buildStatePanel() {
     // 数 token 与状态分析都走插件自己的两条固定路由；模型取 B3 模型选择写入的
     // custom_model（与 /plan 同一个来源）。拿不到数或请求失败时钩子如实回答，
     // 运行器因此不发请求或不算成功。
+    if (!lastRequestStore) lastRequestStore = createLastRequestStore();
     memoryHooks = createMemoryRequestHooks({
         request,
         currentModel: currentPlanModel,
+        lastRequestStore,
         onLoginInvalid: async (result) => {
             if (!isLoginInvalidResult(result)) return;
             // 与 /plan 相同的处置（见 requestPlan）：先强制清空 Custom URL，
@@ -744,8 +887,13 @@ function buildStatePanel() {
             const profile = liveContext()?.extensionSettings?.apercus_state_profile?.analysisProfile;
             return isPlainObj(profile) && typeof profile.text === 'string' ? profile.text : '';
         },
-        save: async () => {
-            await liveContext().saveMetadata();
+        writeMetadata: async (operation) => {
+            const outcome = await ensureMetadataWriter().update(operation);
+            if (outcome && outcome.ok === true && outcome.applied === true) {
+                if (contextMeter) contextMeter.markStructureChanged('state');
+                refreshMemory();
+            }
+            return outcome;
         },
         ...memoryHooks,
     });
@@ -775,8 +923,11 @@ async function generateSearchCompletion(body) {
     if (!context || typeof context.getRequestHeaders !== 'function') {
         return { ok: false, status: 0, json: null };
     }
+    if (typeof nativeFetch !== 'function') {
+        return { ok: false, status: 0, json: null };
+    }
     try {
-        const response = await fetch('/api/backends/chat-completions/generate', {
+        const response = await nativeFetch('/api/backends/chat-completions/generate', {
             method: 'POST',
             headers: context.getRequestHeaders(),
             body: JSON.stringify(body),
@@ -793,8 +944,429 @@ async function generateSearchCompletion(body) {
     }
 }
 
+function currentDraftText() {
+    try {
+        const input = typeof document !== 'undefined' ? document.getElementById('send_textarea') : null;
+        return input && typeof input.value === 'string' ? input.value : '';
+    } catch {
+        return '';
+    }
+}
+
+function contextCatalogRevision() {
+    const items = state.models && Array.isArray(state.models.items) ? state.models.items : null;
+    if (!items) return 'catalog:unavailable';
+    if (items.length === 0) return 'catalog:empty';
+    return `catalog:${items.map((item) => (
+        `${typeof item?.name === 'string' ? item.name : ''}:${Array.isArray(item?.protocol_faces)
+            ? item.protocol_faces.join(',') : ''}`
+    )).join('|')}`;
+}
+
+function contextIdentity() {
+    const context = liveContext();
+    if (!context) return null;
+    const chatId = typeof context.chatId === 'string'
+        ? context.chatId
+        : (context.chatId !== undefined && context.chatId !== null ? String(context.chatId) : '');
+    if (chatId.length === 0) return null;
+    const modelId = currentPlanModel();
+    if (typeof modelId !== 'string' || modelId.length === 0) return null;
+    const groupId = context.groupId !== undefined && context.groupId !== null
+        ? String(context.groupId)
+        : '';
+    const memory = readMemory();
+    const epoch = isPlainObj(memory) && Number.isInteger(memory.epoch) && memory.epoch >= 0
+        ? memory.epoch
+        : 0;
+    return {
+        chatId: groupId.length > 0 ? `${groupId}:${chatId}` : chatId,
+        modelId,
+        catalogRevision: contextCatalogRevision(),
+        epoch,
+    };
+}
+
+function contextComponents() {
+    const components = [];
+    const settings = freshChatSettings();
+    if (settings) {
+        const promptTexts = [];
+        const prompts = Array.isArray(settings.prompts) ? settings.prompts : [];
+        const promptById = new Map();
+        for (const prompt of prompts) {
+            if (isPlainObj(prompt) && typeof prompt.identifier === 'string') {
+                promptById.set(prompt.identifier, prompt);
+            }
+        }
+        const order = Array.isArray(settings.prompt_order)
+            && Array.isArray(settings.prompt_order[0]?.order)
+            ? settings.prompt_order[0].order
+            : null;
+        if (order) {
+            for (const entry of order) {
+                if (!isPlainObj(entry) || entry.enabled !== true) continue;
+                const prompt = promptById.get(entry.identifier);
+                if (!prompt || prompt.marker === true) continue;
+                if (typeof prompt.content === 'string' && prompt.content.length > 0) {
+                    promptTexts.push(prompt.content);
+                }
+            }
+        } else {
+            for (const prompt of prompts) {
+                if (!isPlainObj(prompt) || prompt.marker === true) continue;
+                if (typeof prompt.content === 'string' && prompt.content.length > 0) {
+                    promptTexts.push(prompt.content);
+                }
+            }
+        }
+        if (typeof settings.system_prompt === 'string' && settings.system_prompt.length > 0) {
+            promptTexts.unshift(settings.system_prompt);
+        }
+        if (promptTexts.length > 0) {
+            components.push({ id: 'preset', kind: 'preset', text: promptTexts.join('\n') });
+        }
+    }
+    const context = liveContext();
+    const metadata = context?.chatMetadata;
+    if (isPlainObj(metadata)) {
+        const built = buildStateBlocks({
+            metadata,
+            chat: Array.isArray(context.chat) ? context.chat : [],
+        });
+        if (built.ok && isPlainObj(built.blocks)) {
+            for (const [id, text] of Object.entries(built.blocks)) {
+                if (typeof text === 'string') {
+                    components.push({ id: `state:${id}`, kind: 'state', text });
+                }
+            }
+        }
+        const characters = metadata.apercus_memory && Array.isArray(metadata.apercus_memory.characters)
+            ? metadata.apercus_memory.characters
+            : [];
+        if (characters.length > 0) {
+            const lines = [];
+            for (const character of characters) {
+                if (!isPlainObj(character) || typeof character.name !== 'string') continue;
+                const aliases = Array.isArray(character.aliases)
+                    ? character.aliases.filter((alias) => typeof alias === 'string')
+                    : [];
+                lines.push(aliases.length > 0 ? `${character.name}（${aliases.join('、')}）` : character.name);
+            }
+            if (lines.length > 0) {
+                components.push({ id: 'roster', kind: 'roster', text: lines.join('\n') });
+            }
+        }
+    }
+    return components;
+}
+
+function projectCountRequest(request) {
+    if (!isPlainObj(request) || typeof request.model !== 'string' || request.model.length === 0
+        || !Array.isArray(request.messages) || request.messages.length === 0) {
+        return null;
+    }
+    const projected = { model: request.model, messages: request.messages };
+    for (const key of ['tools', 'tool_choice', 'response_format']) {
+        if (Object.hasOwn(request, key)) projected[key] = request[key];
+    }
+    return projected;
+}
+
+function syncContextIdentity() {
+    const identity = contextIdentity();
+    const key = identity ? JSON.stringify(identity) : '';
+    if (key === lastContextIdentityKey) return false;
+    lastContextIdentityKey = key;
+    if (contextMeter) contextMeter.markStructureChanged('identity');
+    return true;
+}
+
+function isPluginPromptKey(key) {
+    return key === 'apercus_recall' || key.startsWith('apercus_state_');
+}
+
+function snapshotPluginPrompts(context) {
+    const prompts = context && context.extensionPrompts;
+    if (!isPlainObj(prompts)) return null;
+    const snapshot = new Map();
+    for (const [key, value] of Object.entries(prompts)) {
+        if (!isPluginPromptKey(key)) continue;
+        snapshot.set(key, isPlainObj(value) ? { ...value } : value);
+    }
+    return snapshot;
+}
+
+function restorePluginPrompts(context, snapshot) {
+    const prompts = context && context.extensionPrompts;
+    if (!isPlainObj(prompts) || !snapshot) return;
+    for (const key of Object.keys(prompts)) {
+        if (isPluginPromptKey(key) && !snapshot.has(key)) delete prompts[key];
+    }
+    for (const [key, value] of snapshot) {
+        prompts[key] = isPlainObj(value) ? { ...value } : value;
+    }
+}
+
+let hostScriptPromise = null;
+
+// Optional ST 1.19.1 script module export `isGenerating`, used only as a
+// read-only guard. When unavailable, fall back to conservative DOM markers.
+function loadHostScriptModule() {
+    if (!hostScriptPromise) {
+        let loading;
+        try {
+            loading = import('/script.js');
+        } catch {
+            loading = Promise.resolve(null);
+        }
+        hostScriptPromise = Promise.resolve(loading).catch(() => null);
+    }
+    return hostScriptPromise;
+}
+
+function domIndicatesGenerating() {
+    try {
+        if (typeof document === 'undefined' || !document) return false;
+        const body = document.body;
+        if (body) {
+            if (body.dataset && body.dataset.generating === 'true') return true;
+            if (typeof body.getAttribute === 'function'
+                && body.getAttribute('data-generating') === 'true') return true;
+        }
+        const stop = typeof document.getElementById === 'function'
+            ? document.getElementById('mes_stop')
+            : null;
+        if (!stop) return false;
+        if (stop.hidden === true) return false;
+        const inline = stop.style && typeof stop.style.display === 'string' ? stop.style.display : '';
+        if (inline && inline.toLowerCase() !== 'none') return true;
+        if (typeof window !== 'undefined' && window && typeof window.getComputedStyle === 'function') {
+            const computed = window.getComputedStyle(stop);
+            const display = computed && typeof computed.display === 'string' ? computed.display : '';
+            if (display && display.toLowerCase() !== 'none') return true;
+        }
+        return false;
+    } catch {
+        return false;
+    }
+}
+
+async function hostIsGenerating() {
+    let moduleGenerating = false;
+    const script = await loadHostScriptModule();
+    if (script && typeof script.isGenerating === 'function') {
+        try {
+            moduleGenerating = script.isGenerating() === true;
+        } catch {
+            moduleGenerating = false;
+        }
+    }
+    // A false module result never hides a visible DOM generating marker.
+    return moduleGenerating || domIndicatesGenerating();
+}
+
+function chatContextMatches(context, snapshot) {
+    return Boolean(context)
+        && context.chatId === snapshot.chatId
+        && context.groupId === snapshot.groupId
+        && context.characterId === snapshot.characterId
+        && context.chat === snapshot.chat;
+}
+
+async function restoreHostCharacterId(expected, target = null) {
+    const matchesTarget = () => target === null || chatContextMatches(liveContext(), target);
+    const current = liveContext();
+    if (!matchesTarget()) return false;
+    if (current && current.characterId === expected) return true;
+    const script = await loadHostScriptModule();
+    if (!script || typeof script.setCharacterId !== 'function') return false;
+    // Recheck after the async module load: never mutate a newly switched chat.
+    if (!matchesTarget()) return false;
+    try {
+        if (liveContext()?.characterId !== expected) script.setCharacterId(expected);
+    } catch {
+        return false;
+    }
+    const refreshed = liveContext();
+    return Boolean(refreshed && refreshed.characterId === expected && matchesTarget());
+}
+
+async function requestOfficialPreview() {
+    const context = liveContext();
+    if (!context || typeof context.generate !== 'function') return null;
+    const groupId = context.groupId;
+    if (groupId !== undefined && groupId !== null && String(groupId).length > 0) {
+        // ST dry-run mutates the current group member characterId and does not
+        // expose a safe restore path; keep group calibration explicitly local.
+        return null;
+    }
+    if (!contextIdentity()) return null;
+    if (await hostIsGenerating()) return null;
+    const active = liveContext();
+    if (!active || typeof active.generate !== 'function') return null;
+    if (active.groupId !== undefined && active.groupId !== null && String(active.groupId).length > 0) {
+        return null;
+    }
+    const identity = contextIdentity();
+    if (!identity) return null;
+    const startTarget = {
+        chatId: active.chatId,
+        groupId: active.groupId,
+        characterId: active.characterId,
+        chat: active.chat,
+    };
+    const promptSnapshot = snapshotPluginPrompts(active);
+    if (promptSnapshot === null) return null;
+    const beforeCharacterId = active.characterId;
+    const before = dryRunSeq;
+    const runtime = memoryFeature && memoryFeature.runtime;
+    if (runtime && typeof runtime.setCalibrationDryRun === 'function') {
+        runtime.setCalibrationDryRun(true);
+    }
+    let failed = false;
+    try {
+        // ST 1.19.1 dry-run assembles preset/worldbook messages without a model
+        // call. It only calibrates the preview; actual usage comes from the
+        // observer's apercus metadata on the real response.
+        await active.generate('normal', {}, true);
+    } catch {
+        failed = true;
+    } finally {
+        if (runtime && typeof runtime.setCalibrationDryRun === 'function') {
+            runtime.setCalibrationDryRun(false);
+        }
+        const afterTarget = liveContext();
+        if (chatContextMatches(afterTarget, startTarget)) {
+            try {
+                restorePluginPrompts(afterTarget || active, promptSnapshot);
+            } catch {
+                failed = true;
+            }
+            try {
+                if (!(await restoreHostCharacterId(beforeCharacterId, startTarget))) failed = true;
+            } catch {
+                failed = true;
+            }
+        } else {
+            // Chat switched mid-dry-run: restore neither prompts nor
+            // characterId on the new chat, and discard the official result.
+            failed = true;
+        }
+    }
+    if (failed) return null;
+    const afterContext = liveContext();
+    if (!chatContextMatches(afterContext, startTarget)) return null;
+    if (afterContext.characterId !== beforeCharacterId) return null;
+    if (dryRunSeq === before || !latestDryRunRequest) return null;
+    const current = contextIdentity();
+    if (!current || current.modelId !== identity.modelId || current.chatId !== identity.chatId) return null;
+    const request = projectCountRequest(latestDryRunRequest);
+    if (!request || request.model !== current.modelId) return null;
+    return { request, dryRun: true };
+}
+
+function ensureContextMeter() {
+    if (contextMeter) return contextMeter;
+    contextMeter = createContextMeter({
+        getIdentity: contextIdentity,
+        getChat: () => {
+            const chat = liveContext()?.chat;
+            return Array.isArray(chat) ? chat : [];
+        },
+        getComponents: contextComponents,
+        getDraft: currentDraftText,
+        getRecallReserve: () => (
+            memoryFeature && typeof memoryFeature.getRecallReserve === 'function'
+                ? memoryFeature.getRecallReserve()
+                : 0
+        ),
+        getRecallReserveSnapshot: () => (
+            memoryFeature && typeof memoryFeature.getRecallReserveSnapshot === 'function'
+                ? memoryFeature.getRecallReserveSnapshot()
+                : 0
+        ),
+        getContextTokenBudget: () => {
+            const memory = readMemory();
+            if (!isPlainObj(memory) || !isPlainObj(memory.config)) return undefined;
+            return memory.config.contextTokenBudget;
+        },
+        getTriggerRatio: () => {
+            const memory = readMemory();
+            if (!isPlainObj(memory) || !isPlainObj(memory.config)) return undefined;
+            return memory.config.compressionTriggerRatio;
+        },
+        getPreviewRequest: requestOfficialPreview,
+        countOfficialPreview: (request, options) => {
+            const projected = projectCountRequest(request);
+            if (!projected || !memoryHooks) {
+                return { status: 'unavailable', reason: 'request_invalid' };
+            }
+            return memoryHooks.estimator.countRequestTokens(projected, {
+                model: isPlainObj(options) && typeof options.model === 'string'
+                    ? options.model
+                    : projected.model,
+                source: 'gateway',
+            });
+        },
+        lastRequestStore,
+        onUpdate: (view) => {
+            state.contextMeter = {
+                used: Number.isInteger(view?.total) ? view.total : null,
+                max: Number.isInteger(view?.budget) ? view.budget : null,
+            };
+            renderContextMeter(view);
+        },
+    });
+    const identity = contextIdentity();
+    lastContextIdentityKey = identity ? JSON.stringify(identity) : '';
+    void contextMeter.refreshLocalNow({ calibrate: false }).catch(() => undefined);
+    return contextMeter;
+}
+
+function ensureFetchObserver() {
+    if (contextObserver) return contextObserver;
+    const prior = globalThis[Symbol.for('apercus.gateway.fetchObserver')];
+    if (prior && typeof prior.uninstall === 'function') {
+        try { prior.uninstall(); } catch { /* ignore stale module wrapper */ }
+    }
+    if (!lastRequestStore) lastRequestStore = createLastRequestStore();
+    ensureContextMeter();
+    const observer = createFetchObserver({
+        fetchImpl: nativeFetch,
+        getIdentity: contextIdentity,
+        onRequestPaired: (pairing) => {
+            if (contextMeter) void Promise.resolve(contextMeter.noteRequestPaired(pairing)).catch(() => undefined);
+        },
+        onUsage: (event) => {
+            if (contextMeter) void Promise.resolve(contextMeter.recordActualUsage(event)).catch(() => undefined);
+        },
+    });
+    try {
+        observer.install(globalThis);
+        globalThis[Symbol.for('apercus.gateway.fetchObserver')] = observer;
+    } catch {
+        // Observation is best-effort; plugin requests already bypass the wrapper.
+    }
+    contextObserver = observer;
+    return observer;
+}
+
+function handleContextChatChanged() {
+    latestDryRunRequest = null;
+    dryRunSeq += 1;
+    if (contextObserver) contextObserver.reset();
+    if (contextMeter) contextMeter.handleChatChanged();
+    const identity = contextIdentity();
+    lastContextIdentityKey = identity ? JSON.stringify(identity) : '';
+    renderContextMeter();
+}
+
 function buildMemoryFeature() {
     if (!memEls || !memoryHooks || memoryFeature) return;
+    if (!lastRequestStore) lastRequestStore = createLastRequestStore();
+    ensureContextMeter();
+    ensureFetchObserver();
     const script = {
         syncMesToSwipe: nativeSyncMesToSwipe,
         extension_prompt_types: nativePromptTypes,
@@ -827,12 +1399,7 @@ function buildMemoryFeature() {
                 const settings = liveContext()?.extensionSettings;
                 return isPlainObj(settings) ? settings : null;
             },
-            saveMetadata: async () => {
-                const context = liveContext();
-                if (context && typeof context.saveMetadata === 'function') {
-                    await context.saveMetadata();
-                }
-            },
+            metadataWriter: ensureMetadataWriter(),
             saveChat: async () => {
                 const context = liveContext();
                 if (context && typeof context.saveChat === 'function') {
@@ -842,15 +1409,393 @@ function buildMemoryFeature() {
             hooks: memoryHooks,
             currentModel: currentPlanModel,
             generate: generateSearchCompletion,
+            getFixedTokens: () => (
+                contextMeter ? contextMeter.getFixedTokens() : { ok: false, reason: 'unavailable' }
+            ),
+            getRecallReserve: () => (
+                memoryFeature && typeof memoryFeature.getRecallReserve === 'function'
+                    ? memoryFeature.getRecallReserve()
+                    : 0
+            ),
+            getDraft: currentDraftText,
+            onGenerationStarted: (type, options, dryRun) => {
+                if (contextObserver) contextObserver.onGenerationStarted(type, options, dryRun);
+            },
+            onCompletionPromptReady: () => {},
+            onGenerateAfterData: (generateData, dryRun) => {
+                onGenerateAfterData(generateData, dryRun);
+            },
+            onGenerationFinished: () => {
+                if (contextObserver) contextObserver.disarm();
+            },
+            onCompressionResult: (result, mode) => {
+                if (mode !== 'auto') return;
+                const message = compressionPauseMessage(result);
+                if (message) agToast('warning', message);
+            },
             onChange: () => {
+                if (contextMeter) contextMeter.markStructureChanged('memory');
                 refreshMemory();
                 if (profilePanel) profilePanel.refresh();
             },
         });
-        void memoryFeature.start().catch(() => undefined);
+        const started = memoryFeature.start().catch(() => undefined);
+        void started.then(() => {
+            if (!memoryFeature) return null;
+            if (!isMemoryChatLoaded()) return null;
+            const feature = memoryFeature;
+            const recallRecovery = typeof feature.invalidateSearchingRecall === 'function'
+                ? Promise.resolve(feature.invalidateSearchingRecall()).catch(() => null)
+                : Promise.resolve(null);
+            return recallRecovery.then(() => {
+                if (!memoryFeature || !isMemoryChatLoaded()) return null;
+                return runMemoryReloadPass();
+            });
+        }).catch(() => undefined);
     } catch {
         memoryFeature = null;
     }
+}
+
+function isMemoryChatLoaded() {
+    const context = liveContext();
+    if (!isPlainObj(context)) return false;
+    if (typeof context.chatId !== 'string' || context.chatId.length === 0) return false;
+    if (!Array.isArray(context.chat)) return false;
+    return isPlainObj(context.chatMetadata);
+}
+
+function compressionPauseMessage(result) {
+    if (!result || typeof result.pauseReason !== 'string') return null;
+    const count = Number.isInteger(result.unresolvedEntries) ? result.unresolvedEntries : 0;
+    const countText = count > 0 ? `${count} 条` : '';
+    if (result.pauseReason === 'unresolved_false_entry_retry_hide') {
+        return `记忆压缩有 ${countText}Entry 未完成隐藏；已保留 false Entry 供重试隐藏，不会解除已隐藏楼层，也不会自动重新调用模型。请稍后重试隐藏或运行「校验来源」。`;
+    }
+    if (result.pauseReason === 'unresolved_entries_marked_stale') {
+        return `记忆压缩有 ${countText}Entry 未能完成隐藏，已取消本次隐藏并标为待重摘；下次自动压缩会重做这些来源。`;
+    }
+    if (result.pauseReason === 'unresolved_false_entry_unhide_failed') {
+        return `记忆压缩有 ${countText}未完成隐藏的 false Entry；取消本次隐藏未全部成功，已保留原 false Entry。请返回该聊天后重试重摘，已隐藏来源需先手动取消隐藏，或由后续可见性扫描修复（校验只修复已隐藏但 Entry 仍为 false 的来源，不会修复仍可见的 false 来源）。`;
+    }
+    if (result.pauseReason === 'unresolved_false_entry_context_changed') {
+        return `记忆压缩留下 ${countText}未完成隐藏的 false Entry；聊天已切换或消息已变化，已停止后续写入并保留原 false Entry。请返回原聊天后重摘或运行「校验来源」；已隐藏来源需先手动取消隐藏，或由后续可见性扫描修复（校验只修复已隐藏但 Entry 仍为 false 的来源，不会修复仍可见的 false 来源）。`;
+    }
+    if (result.pauseReason === 'unresolved_false_entry_write_failed') {
+        return `记忆压缩有 ${countText}未完成隐藏的 false Entry，状态写入失败；已保留原 false Entry，请检查聊天存储后返回该聊天重试重摘，或运行「校验来源」核对。已隐藏来源需先手动取消隐藏，或由后续可见性扫描修复（校验只修复已隐藏但 Entry 仍为 false 的来源，不会修复仍可见的 false 来源）。`;
+    }
+    if (result.pauseReason === 'compression_write_context_changed') {
+        return '记忆压缩在写入期间遇到聊天切换或消息变化，已停止后续写入；请返回原聊天后重摘或运行「校验来源」核对。已隐藏来源需先手动取消隐藏，或由后续可见性扫描修复；校验不会修复仍可见的 false 来源，可见来源需要重摘。';
+    }
+    if (result.pauseReason === 'unresolved_false_entry_visibility_repair') {
+        return `记忆压缩留下 ${countText}未完成隐藏的 false Entry；请返回该聊天后重摘这些来源，或先手动取消隐藏；运行「校验来源」可修复已隐藏但 Entry 仍为 false 的可见性状态，不会修复仍可见的 false 来源。`;
+    }
+    if (result.pauseReason === 'entry_false_write_failed') {
+        return '记忆压缩的 Entry 首次持久化失败，已停止隐藏；请检查聊天存储后返回该聊天重试。';
+    }
+    return '记忆压缩未完成隐藏写入；请返回该聊天后重试重摘，或运行「校验来源」核对（校验不修复仍可见的 false 来源）。';
+}
+
+function entryActionErrorText(reason) {
+    if (reason === 'rev_conflict' || reason === 'entry_changed') return '摘要已被其他操作修改，未保存；请刷新后重试。';
+    if (reason === 'metadata_conflict') return '元数据发生冲突，操作未完成；已重新加载当前聊天。';
+    if (reason === 'context_changed' || reason === 'context_unavailable') return '聊天已切换，操作已中止。';
+    if (reason === 'source_conflict') return '来源仍被其他有效摘要覆盖，未取消隐藏。';
+    if (reason === 'coordinate_mismatch' || reason === 'source_changed') return '来源楼层身份已变化，未执行操作。';
+    if (reason === 'metadata_write_failed' || reason === 'metadata_invalid') return '元数据写入失败，操作未完成。';
+    return '操作未完成。';
+}
+
+function handleEntrySources(entryId) {
+    if (entrySourcesView && entrySourcesView.loaded && entrySourcesView.entryId === entryId) {
+        entrySourcesView = null;
+        refreshMemory();
+        return;
+    }
+    if (!memoryFeature || typeof memoryFeature.getEntrySources !== 'function') {
+        agToast('warning', '记忆运行器未启动，无法查看来源原文。');
+        return;
+    }
+    Promise.resolve(memoryFeature.getEntrySources(entryId)).then((result) => {
+        entrySourcesView = { ...(result || {}), entryId, loaded: true };
+        refreshMemory();
+    }).catch(() => {
+        agToast('warning', '来源原文读取失败。');
+    });
+}
+
+function handleEntryEditStart(entryId) {
+    const memory = readMemory();
+    const raw = memory && Array.isArray(memory.entries)
+        ? memory.entries.find((entry) => isPlainObj(entry) && entry.id === entryId)
+        : null;
+    if (!raw) {
+        agToast('warning', '找不到要编辑的摘要事件。');
+        return;
+    }
+    entrySourcesView = null;
+    entryEditDraft = {
+        entryId,
+        expectedRev: raw.rev,
+        s: typeof raw.s === 'string' ? raw.s : '',
+        entitiesText: JSON.stringify(Array.isArray(raw.entities) ? raw.entities : [], null, 2),
+        error: '',
+    };
+    refreshMemory();
+}
+
+function handleEntryEditSave(entryId) {
+    if (!entryEditDraft || entryEditDraft.entryId !== entryId) return;
+    const memory = readMemory();
+    const raw = memory && Array.isArray(memory.entries)
+        ? memory.entries.find((entry) => isPlainObj(entry) && entry.id === entryId)
+        : null;
+    if (!raw) {
+        entryEditDraft.error = '找不到要编辑的摘要事件。';
+        refreshMemory();
+        return;
+    }
+    if (!memoryFeature || typeof memoryFeature.patchEntry !== 'function') {
+        entryEditDraft.error = '记忆运行器未启动，未保存。';
+        refreshMemory();
+        return;
+    }
+    if (entryEditDraft.sInput && typeof entryEditDraft.sInput.value === 'string') {
+        entryEditDraft.s = entryEditDraft.sInput.value;
+    }
+    if (entryEditDraft.eInput && typeof entryEditDraft.eInput.value === 'string') {
+        entryEditDraft.entitiesText = entryEditDraft.eInput.value;
+    }
+    const checked = MP.validateEntryEditDraft({
+        entry: raw,
+        expectedRev: entryEditDraft.expectedRev,
+        draft: { s: entryEditDraft.s, entities: entryEditDraft.entitiesText },
+    });
+    if (!checked.ok) {
+        entryEditDraft.error = MP.entryEditErrorText(checked.errors);
+        refreshMemory();
+        return;
+    }
+    const input = {
+        id: entryId,
+        expectedRev: entryEditDraft.expectedRev,
+        s: entryEditDraft.s,
+        entitiesText: entryEditDraft.entitiesText,
+    };
+    entryEditDraft.pending = true;
+    Promise.resolve(memoryFeature.patchEntry(input)).then((result) => {
+        if (result && result.ok) {
+            entryEditDraft = null;
+            agToast('success', '摘要已保存。');
+        } else if (entryEditDraft && entryEditDraft.entryId === entryId) {
+            entryEditDraft.pending = false;
+            entryEditDraft.error = result && Array.isArray(result.errors) && result.errors.length > 0
+                ? MP.entryEditErrorText(result.errors)
+                : entryActionErrorText(result && result.reason);
+        }
+        refreshMemory();
+    }).catch(() => {
+        if (entryEditDraft && entryEditDraft.entryId === entryId) {
+            entryEditDraft.pending = false;
+            entryEditDraft.error = '保存失败，摘要未改动。';
+        }
+        refreshMemory();
+    });
+}
+
+function resummarizeResultMessage(result) {
+    if (result && result.ok) {
+        return { kind: 'success', text: `已按批次重摘并隐藏 ${result.floors ?? 0} 个来源楼层。` };
+    }
+    const kind = result && result.kind;
+    if (kind === 'busy') return { kind: 'warning', text: '已有摘要任务在运行，请稍后再试。' };
+    if (kind === 'batch_not_found') return { kind: 'info', text: '找不到该批次的摘要事件。' };
+    if (kind === 'coordinate_mismatch' || kind === 'source_changed') {
+        return { kind: 'warning', text: '部分来源楼层身份已变化，重摘已取消，旧 Entry 保留。' };
+    }
+    if (kind === 'hide_failed' || kind === 'old_entry_cleanup_failed') {
+        return {
+            kind: 'warning',
+            text: '重摘未完成隐藏：新 Entry 保留为未隐藏状态，旧 Entry 未清理；请核对后再次重摘或取消隐藏。',
+        };
+    }
+    if (kind === 'model_unavailable' || kind === 'config_unavailable') {
+        return { kind: 'warning', text: '摘要设置或模型不可用，未调用模型。' };
+    }
+    if (kind === 'invalid_output') return { kind: 'warning', text: '模型输出无效，重摘未完成，旧 Entry 保留。' };
+    if (kind === 'metadata_conflict') return { kind: 'warning', text: entryActionErrorText('metadata_conflict') };
+    if (kind === 'context_changed') return { kind: 'warning', text: entryActionErrorText('context_changed') };
+    return { kind: 'warning', text: '重摘没有完成，旧 Entry 保留；请稍后重试。' };
+}
+
+function handleResummarizeBatch(batchId) {
+    if (!memoryFeature || typeof memoryFeature.resummarizeBatch !== 'function') {
+        agToast('warning', '记忆运行器未启动，无法重摘。');
+        return;
+    }
+    agToast('info', '正在按批次重摘，请稍候…');
+    Promise.resolve(memoryFeature.resummarizeBatch(batchId)).then((result) => {
+        const message = resummarizeResultMessage(result);
+        agToast(message.kind, message.text);
+        refreshMemory();
+    }).catch(() => {
+        agToast('warning', '重摘没有完成，旧 Entry 保留。');
+        refreshMemory();
+    });
+}
+
+function openUnhideDialog(entryId) {
+    const dialog = h('dialog', 'ag-dialog');
+    const title = h('h4', 'ag-title', '取消隐藏');
+    const body = h('div', 'ag-dialog-body');
+    const line = h('p', 'ag-dialog-line',
+        '取消隐藏会恢复该摘要来源楼层的可见性，写入 excluded 墓碑并将摘要保留为待重摘；不会删除摘要，也不会改动属于其他摘要或用户手动隐藏的楼层。确认继续？');
+    body.append(line);
+    const actions = h('div', 'ag-dialog-actions');
+    const confirm = h('button', 'menu_button ag-btn', '确认取消隐藏');
+    confirm.type = 'button';
+    const cancel = h('button', 'menu_button ag-btn', '取消');
+    cancel.type = 'button';
+    actions.append(confirm, cancel);
+    dialog.append(title, body, actions);
+    document.body.append(dialog);
+    const cleanup = () => {
+        try { dialog.close(); } catch { /* stub */ }
+        if (dialog.parentElement && typeof dialog.parentElement.removeChild === 'function') {
+            dialog.parentElement.removeChild(dialog);
+        }
+    };
+    cancel.addEventListener('click', cleanup);
+    dialog.addEventListener('cancel', cleanup);
+    confirm.addEventListener('click', () => {
+        cleanup();
+        handleUnhideEntry(entryId);
+    });
+    if (typeof dialog.showModal === 'function') dialog.showModal();
+}
+
+function handleUnhideEntry(entryId) {
+    if (!memoryFeature || typeof memoryFeature.unhideEntry !== 'function') {
+        agToast('warning', '记忆运行器未启动，无法取消隐藏。');
+        return;
+    }
+    Promise.resolve(memoryFeature.unhideEntry(entryId)).then((result) => {
+        if (result && result.ok) {
+            agToast('success', '已取消隐藏并写入 excluded 墓碑；摘要保留为待重摘。');
+        } else if (result && result.kind === 'source_conflict') {
+            agToast('warning', entryActionErrorText('source_conflict'));
+        } else if (result && result.kind === 'unhide_failed') {
+            agToast('warning', result.restored
+                ? '取消隐藏失败，已回滚已解除隐藏的楼层；摘要保持原状。'
+                : (result.restoreFailed
+                    ? '取消隐藏失败，楼层已回滚，但摘要恢复失败；摘要保留为待重摘并写入 excluded，请运行校验来源确认。'
+                    : (result.unresolved
+                        ? '取消隐藏失败，部分楼层回滚未确认；摘要已标为待重摘并写入 excluded，请运行校验来源确认。'
+                        : '取消隐藏失败，已回滚已解除隐藏的楼层；摘要已标为待重摘并写入 excluded。')));
+        } else if (result && result.committed === true && result.flagResetFailed === true) {
+            agToast('warning', '已取消隐藏，但未清理待重摘摘要的隐藏标记；请运行校验来源确认。');
+        } else if (result && (result.kind === 'metadata_write_failed' || result.kind === 'metadata_conflict')) {
+            agToast('warning', result.kind === 'metadata_conflict'
+                ? entryActionErrorText('metadata_conflict')
+                : '元数据写入失败，取消隐藏未完成；来源隐藏状态未改动。');
+        } else if (result && result.committed === true
+            && (result.kind === 'context_changed' || result.kind === 'context_unavailable')) {
+            agToast('warning', '聊天已切换，取消隐藏已中止；原聊天的摘要已标为待重摘并写入 excluded，部分楼层状态未确认，请返回原聊天运行校验来源确认。');
+        } else if (result && (result.kind === 'context_changed' || result.kind === 'context_unavailable')) {
+            agToast('warning', entryActionErrorText('context_changed'));
+        } else {
+            agToast('warning', entryActionErrorText(result && result.kind));
+        }
+        refreshMemory();
+    }).catch(() => {
+        agToast('warning', '取消隐藏未完成，摘要保留不变。');
+        refreshMemory();
+    });
+}
+
+function retryFailureResultMessage(result) {
+    if (result && result.ok) {
+        return { kind: 'success', text: `失败批次已重试并完成摘要（${result.floors ?? 0} 个楼层）。` };
+    }
+    const kind = result && result.kind;
+    if (kind === 'failure_source_changed') {
+        return { kind: 'warning', text: '失败记录对应的楼层已变化，已丢弃该失败记录，未调用模型。' };
+    }
+    if (kind === 'failure_invalid') {
+        return { kind: 'warning', text: '失败记录无效，已丢弃，未调用模型。' };
+    }
+    if (kind === 'invalid_output' || kind === 'request_failed') {
+        return {
+            kind: 'warning',
+            text: result && result.recorded
+                ? '重试仍然失败；失败记录已保留，未自动重新发送，请稍后手动重试。'
+                : '重试仍然失败，未自动重新发送，请稍后手动重试。',
+        };
+    }
+    if (kind === 'hide_failed') {
+        return { kind: 'warning', text: '重试已生成摘要但未完成隐藏：Entry 保留为未隐藏状态，请稍后重试隐藏或取消隐藏。' };
+    }
+    if (kind === 'busy') return { kind: 'warning', text: '已有摘要任务在运行，请稍后再试。' };
+    if (kind === 'metadata_conflict') return { kind: 'warning', text: entryActionErrorText('metadata_conflict') };
+    if (kind === 'context_changed') return { kind: 'warning', text: entryActionErrorText('context_changed') };
+    if (kind === 'model_unavailable' || kind === 'config_unavailable') {
+        return { kind: 'warning', text: '摘要设置或模型不可用，未调用模型。' };
+    }
+    return { kind: 'warning', text: '失败重试没有完成，失败记录保留；不会自动重新发送。' };
+}
+
+function handleRetryFailure(failureId) {
+    if (!memoryFeature || typeof memoryFeature.retryFailure !== 'function') {
+        agToast('warning', '记忆运行器未启动，无法重试失败批次。');
+        return;
+    }
+    agToast('info', '正在按失败记录重试，请稍候…');
+    Promise.resolve(memoryFeature.retryFailure(failureId)).then((result) => {
+        const message = retryFailureResultMessage(result);
+        agToast(message.kind, message.text);
+        refreshMemory();
+    }).catch(() => {
+        agToast('warning', '失败重试没有完成；不会自动重新发送。');
+        refreshMemory();
+    });
+}
+
+function retryHideResultMessage(result) {
+    if (result && result.ok) return { kind: 'success', text: '重试隐藏完成，Entry 已写入隐藏成功。' };
+    const kind = result && result.kind;
+    if (kind === 'hide_failed') {
+        return {
+            kind: 'warning',
+            text: '重试隐藏未完成：false Entry 已保留并已持久化，未写入隐藏成功；未调用摘要模型，可稍后再次重试隐藏。',
+        };
+    }
+    if (kind === 'not_eligible') {
+        if (result && result.reason === 'hidden_flag_mismatch') {
+            return { kind: 'warning', text: '该 Entry 的 hiddenByMemory:true 来源当前已可见（可能被原生取消隐藏），未执行重试隐藏；请运行校验来源或重摘。' };
+        }
+        return { kind: 'warning', text: '该 Entry 当前不满足重试隐藏条件（仅待隐藏且来源仍可见的 Entry 可重试）。' };
+    }
+    if (kind === 'metadata_conflict') return { kind: 'warning', text: entryActionErrorText('metadata_conflict') };
+    if (kind === 'context_changed') return { kind: 'warning', text: entryActionErrorText('context_changed') };
+    if (kind === 'metadata_write_failed') {
+        return { kind: 'warning', text: '重试隐藏前的 false Entry 持久化失败，已停止隐藏；未调用摘要模型。' };
+    }
+    return { kind: 'warning', text: '重试隐藏没有完成，false Entry 保留；未调用摘要模型。' };
+}
+
+function handleRetryHideEntry(entryId) {
+    if (!memoryFeature || typeof memoryFeature.retryHideEntry !== 'function') {
+        agToast('warning', '记忆运行器未启动，无法重试隐藏。');
+        return;
+    }
+    Promise.resolve(memoryFeature.retryHideEntry(entryId)).then((result) => {
+        const message = retryHideResultMessage(result);
+        agToast(message.kind, message.text);
+        refreshMemory();
+    }).catch(() => {
+        agToast('warning', '重试隐藏没有完成，false Entry 保留；未调用摘要模型。');
+        refreshMemory();
+    });
 }
 
 function handleMemoryScan() {
@@ -858,13 +1803,21 @@ function handleMemoryScan() {
         agToast('warning', '记忆运行器未启动，无法校验来源。');
         return;
     }
-    Promise.resolve(memoryFeature.scanVisibility()).then((result) => {
+    const reconcile = typeof memoryFeature.reconcileReload === 'function'
+        ? memoryFeature.reconcileReload
+        : memoryFeature.scanVisibility;
+    Promise.resolve(reconcile.call(memoryFeature)).then((result) => {
         refreshMemory();
         if (result && result.ok) {
             const stale = Array.isArray(result.staleEntryIds) ? result.staleEntryIds.length : 0;
-            agToast(stale > 0 ? 'warning' : 'success', stale > 0
-                ? `已校验来源：${stale} 条摘要因来源被取消隐藏而标为待重摘。`
-                : '已校验来源。');
+            const repaired = Array.isArray(result.markedHiddenIds) ? result.markedHiddenIds.length : 0;
+            if (stale > 0) {
+                agToast('warning', `已校验来源：${stale} 条摘要因来源被取消隐藏而标为待重摘。`);
+            } else if (repaired > 0) {
+                agToast('warning', `已校验来源：修复了 ${repaired} 处已隐藏但 Entry 仍为 false 的可见性状态。`);
+            } else {
+                agToast('success', '已校验来源。');
+            }
         } else {
             agToast('warning', '来源校验没有完成，当前聊天数据可能无效。');
         }
@@ -881,7 +1834,10 @@ function handleMemoryBackfill() {
     if (memEls) memEls.backfillButton.disabled = true;
     Promise.resolve(memoryFeature.runBackfill()).then((result) => {
         refreshMemory();
-        if (result && result.ok) {
+        if (result && typeof result.pauseReason === 'string') {
+            const message = compressionPauseMessage(result);
+            if (message) agToast('warning', message);
+        } else if (result && result.ok) {
             if (result.skipped === 'paused') {
                 agToast('warning', '存在未处理的摘要失败，已暂停自动摘要；请先重试失败批次。');
             } else if (result.skipped === 'count_unavailable') {
@@ -911,8 +1867,93 @@ function readMemory() {
     return memory && typeof memory === 'object' ? memory : null;
 }
 
+function renderEntrySources(entryId) {
+    const view = entrySourcesView;
+    if (!view || view.entryId !== entryId) return null;
+    const wrap = h('div', 'ag-mem-sources');
+    if (!view.ok) {
+        wrap.append(h('p', 'ag-note ag-warn', entryActionErrorText(view.reason)));
+        return wrap;
+    }
+    const sources = Array.isArray(view.sources) ? view.sources : [];
+    if (sources.length === 0) {
+        wrap.append(h('p', 'ag-note', '没有可显示来源。'));
+        return wrap;
+    }
+    for (const source of sources) {
+        const meta = [`#${source.messageid}`, source.role || '未知'];
+        if (source.exists === false) meta.push('楼层已不存在');
+        else if (source.visible === true) meta.push('当前可见');
+        else meta.push('当前隐藏');
+        if (source.manuallyHidden === true) meta.push('手动隐藏');
+        if (source.hiddenByMemory === true) meta.push('插件隐藏');
+        if (source.isSystem === true) meta.push('系统楼层');
+        const block = h('div', 'ag-mem-source');
+        block.append(h('span', 'ag-mem-reason', meta.join(' · ')));
+        const text = h('div', 'ag-mem-source-text');
+        text.textContent = typeof source.text === 'string' && source.text.length > 0
+            ? source.text
+            : '（无原文）';
+        block.append(text);
+        wrap.append(block);
+    }
+    return wrap;
+}
+
+function renderEntryEditForm(entryId) {
+    const draft = entryEditDraft;
+    if (!draft || draft.entryId !== entryId) return null;
+    const form = h('div', 'ag-form ag-mem-edit');
+    const sLabel = h('label', 'ag-field');
+    sLabel.append(h('span', 'ag-note', '摘要 s'));
+    const sInput = document.createElement('textarea');
+    sInput.id = `apercus_memory_entry_s_${entryId}`;
+    sInput.value = draft.s;
+    sInput.className = 'ag-mem-edit-input';
+    sInput.setAttribute('aria-label', '摘要 s');
+    sInput.addEventListener('input', () => {
+        if (entryEditDraft && entryEditDraft.entryId === entryId) entryEditDraft.s = sInput.value;
+    });
+    sLabel.append(sInput);
+    draft.sInput = sInput;
+    const eLabel = h('label', 'ag-field');
+    eLabel.append(h('span', 'ag-note', '实体 entities（JSON 数组）'));
+    const eInput = document.createElement('textarea');
+    eInput.id = `apercus_memory_entry_entities_${entryId}`;
+    eInput.value = draft.entitiesText;
+    eInput.className = 'ag-mem-edit-input';
+    eInput.setAttribute('aria-label', '实体 entities');
+    eInput.addEventListener('input', () => {
+        if (entryEditDraft && entryEditDraft.entryId === entryId) {
+            entryEditDraft.entitiesText = eInput.value;
+        }
+    });
+    eLabel.append(eInput);
+    draft.eInput = eInput;
+    form.append(sLabel, eLabel);
+    if (draft.error) form.append(h('p', 'ag-note ag-warn', draft.error));
+    const actions = h('div', 'ag-actions');
+    const save = h('button', 'menu_button ag-btn', '保存');
+    save.type = 'button';
+    save.id = `apercus_memory_entry_save_${entryId}`;
+    save.disabled = draft.pending === true;
+    save.addEventListener('click', () => handleEntryEditSave(entryId));
+    const cancel = h('button', 'menu_button ag-btn', '取消');
+    cancel.type = 'button';
+    cancel.id = `apercus_memory_entry_cancel_${entryId}`;
+    cancel.addEventListener('click', () => {
+        entryEditDraft = null;
+        refreshMemory();
+    });
+    actions.append(save, cancel);
+    form.append(actions);
+    return form;
+}
+
 function refreshMemory() {
     if (!memEls) return;
+    syncContextIdentity();
+    renderContextMeter();
     const memory = readMemory();
 
     const recall = MP.recallView(memory ? memory.recall : null);
@@ -925,20 +1966,93 @@ function refreshMemory() {
     });
     memEls.compressionLine.textContent = compression.text;
 
-    const view = MP.entriesView(memory);
+    const view = MP.entriesPanelView(memory, {
+        page: entriesPage,
+        pageSize: MP.ENTRIES_PAGE_SIZE,
+    });
+    entriesPage = view.page;
+    const context = liveContext();
+    const chat = context && Array.isArray(context.chat) ? context.chat : null;
+    const rawEntries = memory && Array.isArray(memory.entries) ? memory.entries : [];
     clear(memEls.entriesList);
     for (const row of view.rows) {
+        const rawEntry = rawEntries.find((entry) => isPlainObj(entry) && entry.id === row.id);
         const item = h('div', `ag-mem-item${row.status === 'ok' ? '' : ' ag-mem-off'}`);
         const top = h('div', 'ag-mem-top');
         top.append(h('span', 'ag-mem-name', row.summary || row.id));
         top.append(h('span', `ag-mem-badge${row.status === 'ok' ? '' : ' ag-mem-badge-dim'}`, row.statusLabel));
         item.append(top);
         item.append(h('span', 'ag-mem-reason', `${row.sourceCount} 个来源 · rev ${row.rev ?? '?'}`));
+
+        const actions = h('div', 'ag-mem-actions');
+        const viewButton = h('button', 'menu_button ag-btn ag-mem-action', '查看原文');
+        viewButton.type = 'button';
+        viewButton.id = `apercus_memory_entry_view_${row.id}`;
+        viewButton.addEventListener('click', () => handleEntrySources(row.id));
+        const editButton = h('button', 'menu_button ag-btn ag-mem-action', '编辑');
+        editButton.type = 'button';
+        editButton.id = `apercus_memory_entry_edit_${row.id}`;
+        editButton.addEventListener('click', () => handleEntryEditStart(row.id));
+        const resummarizeButton = h('button', 'menu_button ag-btn ag-mem-action', '重摘');
+        resummarizeButton.type = 'button';
+        resummarizeButton.id = `apercus_memory_entry_resummarize_${row.id}`;
+        resummarizeButton.addEventListener('click', () => handleResummarizeBatch(row.batchId));
+        actions.append(viewButton, editButton, resummarizeButton);
+        const canUnhide = rawEntry && row.status === 'ok'
+            && Array.isArray(rawEntry.sources)
+            && rawEntry.sources.some((source) => source.hiddenByMemory === true);
+        if (canUnhide) {
+            const unhideButton = h('button', 'menu_button ag-btn ag-mem-action', '取消隐藏');
+            unhideButton.type = 'button';
+            unhideButton.id = `apercus_memory_entry_unhide_${row.id}`;
+            unhideButton.addEventListener('click', () => openUnhideDialog(row.id));
+            actions.append(unhideButton);
+        }
+        if (rawEntry && chat && MP.canRetryHideEntry(rawEntry, chat)) {
+            const retryHideButton = h('button', 'menu_button ag-btn ag-mem-action', '重试隐藏');
+            retryHideButton.type = 'button';
+            retryHideButton.id = `apercus_memory_entry_retry_hide_${row.id}`;
+            retryHideButton.addEventListener('click', () => handleRetryHideEntry(row.id));
+            actions.append(retryHideButton);
+        }
+        item.append(actions);
+        const sourceBlock = renderEntrySources(row.id);
+        if (sourceBlock) item.append(sourceBlock);
+        const editForm = renderEntryEditForm(row.id);
+        if (editForm) item.append(editForm);
         memEls.entriesList.append(item);
     }
     memEls.entriesNote.textContent = view.total === 0
         ? '当前聊天没有摘要事件。'
         : `共 ${view.total} 条${view.invalid > 0 ? ` · 忽略 ${view.invalid} 条无效数据` : ''}`;
+    memEls.entriesPrev.disabled = !view.hasPrev;
+    memEls.entriesNext.disabled = !view.hasNext;
+    memEls.entriesPageNote.textContent = `第 ${view.page} / ${view.pageCount} 页 · 每页 ${view.pageSize} 条`;
+    memEls.entriesPager.hidden = view.pageCount <= 1;
+
+    const failures = MP.failuresView(memory);
+    clear(memEls.failuresList);
+    for (const failure of failures.rows) {
+        const item = h('div', 'ag-mem-item ag-mem-off ag-mem-failure');
+        const top = h('div', 'ag-mem-top');
+        top.append(h('span', 'ag-mem-name', `${failure.kindLabel} · ${failure.messageRange}`));
+        top.append(h('span', 'ag-mem-badge ag-mem-badge-dim', failure.id));
+        item.append(top);
+        const actions = h('div', 'ag-mem-actions');
+        if (failure.canRetry) {
+            const retryButton = h('button', 'menu_button ag-btn ag-mem-action', '重试');
+            retryButton.type = 'button';
+            retryButton.id = `apercus_memory_failure_retry_${failure.id}`;
+            retryButton.addEventListener('click', () => handleRetryFailure(failure.id));
+            actions.append(retryButton);
+        }
+        item.append(actions);
+        memEls.failuresList.append(item);
+    }
+    memEls.failuresBlock.hidden = failures.total === 0 && failures.invalid === 0;
+    memEls.failuresNote.textContent = failures.total === 0
+        ? (failures.invalid > 0 ? `忽略 ${failures.invalid} 条无效失败记录。` : '当前没有失败记录。')
+        : `共 ${failures.total} 条失败记录${failures.invalid > 0 ? ` · 忽略 ${failures.invalid} 条无效数据` : ''}；重试不会自动重复发送。`;
 
     memEls.statusLine.textContent = memory
         ? '摘要事件来自当前聊天。'
@@ -1178,6 +2292,18 @@ async function refreshPopover() {
 }
 
 function attach() {
+    const events = (ctx && ctx.eventTypes) || {};
+    ensureMetadataWriter();
+    // A chat load starts a new load epoch: any in-flight metadata response is
+    // discarded before the panels or runtime react to the event.
+    if (ctx && ctx.eventSource && typeof ctx.eventSource.on === 'function') {
+        for (const name of ['CHAT_CHANGED', 'CHAT_LOADED']) {
+            if (events[name]) ctx.eventSource.on(events[name], () => {
+                metadataLoadEpoch += 1;
+                ensureMetadataWriter().noteChatLoaded();
+            });
+        }
+    }
     const settings = document.getElementById('extensions_settings')
         || document.getElementById('extensions_settings2')
         || document.body;
@@ -1190,23 +2316,79 @@ function attach() {
     if (memEls) {
         memEls.scanButton.addEventListener('click', handleMemoryScan);
         memEls.backfillButton.addEventListener('click', handleMemoryBackfill);
+        memEls.entriesPrev.addEventListener('click', () => {
+            if (entriesPage > 1) {
+                entriesPage -= 1;
+                refreshMemory();
+            }
+        });
+        memEls.entriesNext.addEventListener('click', () => {
+            entriesPage += 1;
+            refreshMemory();
+        });
     }
 
-    const events = (ctx && ctx.eventTypes) || {};
     if (ctx && ctx.eventSource && typeof ctx.eventSource.on === 'function') {
-        for (const name of ['CHAT_CHANGED', 'CHAT_LOADED', 'MESSAGE_SENT', 'MESSAGE_RECEIVED', 'GENERATION_ENDED']) {
+        for (const name of ['CHAT_CHANGED', 'CHAT_LOADED', 'MESSAGE_SENT', 'MESSAGE_RECEIVED', 'MESSAGE_DELETED', 'GENERATION_ENDED']) {
             if (events[name]) ctx.eventSource.on(events[name], () => {
+                if (name === 'CHAT_CHANGED' || name === 'CHAT_LOADED') {
+                    entriesPage = 1;
+                    entrySourcesView = null;
+                    entryEditDraft = null;
+                }
                 refreshMemory();
                 if (profilePanel) profilePanel.refresh();
             });
         }
+        // 结构变化先更新本地预览；typing 事件不订阅、不计数。600ms 防抖与
+        // 官方预览校准限频由 context-meter 统一负责。
+        for (const name of ['PRESET_CHANGED', 'WORLDINFO_UPDATED',
+            'WORLDINFO_SETTINGS_UPDATED', 'MESSAGE_SENT', 'MESSAGE_RECEIVED', 'MESSAGE_DELETED',
+            'MESSAGE_EDITED', 'MESSAGE_SWIPED', 'GENERATION_ENDED']) {
+            if (events[name]) ctx.eventSource.on(events[name], () => {
+                if (contextMeter) contextMeter.markStructureChanged(name);
+            });
+        }
+        if (events.GENERATION_STARTED) {
+            // First handler: a real generation waits only for the in-flight
+            // calibration dry-run preview stage (never for the untimed
+            // /memory/count network request). Official count continues in the
+            // background and is discarded if structure/identity changes.
+            // Dry-run events pass immediately.
+            const generationGate = async (type, options, dryRun) => {
+                if (dryRun === true) return;
+                if (!contextMeter) return;
+                contextMeter.markStructureChanged('GENERATION_STARTED');
+                if (typeof contextMeter.waitForCalibrationPreview === 'function') {
+                    await contextMeter.waitForCalibrationPreview();
+                } else if (typeof contextMeter.waitForCalibration === 'function') {
+                    await contextMeter.waitForCalibration();
+                }
+            };
+            if (typeof ctx.eventSource.makeFirst === 'function') {
+                ctx.eventSource.makeFirst(events.GENERATION_STARTED, generationGate);
+            } else {
+                ctx.eventSource.on(events.GENERATION_STARTED, generationGate);
+            }
+        }
         // 长期状态：切聊或加载聊天后丢弃在途结果；生成结束后按间隔触发一次分析。
+        // CHAT_CHANGED 的监听由 ST await；返回状态世代写回，避免它在下一
+        // 次 CHAT_LOADED 已递增加载 epoch 后才完成而被丢弃。
         for (const name of ['CHAT_CHANGED', 'CHAT_LOADED']) {
-            if (events[name]) ctx.eventSource.on(events[name], () => statePanel && statePanel.chatChanged());
+            if (events[name]) ctx.eventSource.on(events[name], () => {
+                handleContextChatChanged();
+                if (statePanel) return statePanel.chatChanged();
+            });
         }
         if (events.GENERATION_ENDED) {
             ctx.eventSource.on(events.GENERATION_ENDED, () => {
                 if (statePanel) void statePanel.afterGeneration();
+            });
+        }
+        if (events.SETTINGS_UPDATED) {
+            ctx.eventSource.on(events.SETTINGS_UPDATED, () => {
+                syncContextIdentity();
+                renderContextMeter();
             });
         }
     }
@@ -1862,11 +3044,38 @@ async function runApplyModel(name, switchSource, applySeq, applyPresetSeq) {
     renderAntitrunc();
 }
 
+function runMemoryReloadPass(options) {
+    if (!memoryFeature || typeof memoryFeature.reconcileReload !== 'function') {
+        return Promise.resolve(null);
+    }
+    if (memoryReloadInflight) return memoryReloadInflight;
+    const notifyStale = Boolean(options && options.notifyStale);
+    const feature = memoryFeature;
+    const pass = Promise.resolve()
+        .then(() => feature.reconcileReload())
+        .then((result) => {
+            refreshMemory();
+            if (notifyStale && result && result.ok && Array.isArray(result.staleEntryIds)
+                && result.staleEntryIds.length > 0) {
+                agToast('warning', `加载核对：${result.staleEntryIds.length} 条摘要来源发生位移，已标为待重摘，需确认后再重摘。`);
+            }
+            return result;
+        })
+        .catch(() => null)
+        .finally(() => {
+            if (memoryReloadInflight === pass) memoryReloadInflight = null;
+        });
+    memoryReloadInflight = pass;
+    return pass;
+}
+
 function openPanel() {
     if (!els) return;
     void estimateContextMeter(); // 面板打开时对当前 chat 估算一次（fire-and-forget）。
     // G7：面板打开时也刷新状态（同时触发服务端机会式探活）。
     void refreshStatus();
+    // 面板打开时按 reload.mjs 的 ±5 规则核对来源与记录坐标。
+    void runMemoryReloadPass({ notifyStale: true });
     const drawer = document.getElementById('rm_extensions_block');
     if (drawer && drawer.classList.contains('closedDrawer')) {
         const toggle = document.querySelector('#extensions-settings-button .drawer-icon');
@@ -1913,7 +3122,10 @@ async function request(path, options = {}) {
         const headers = ctx && typeof ctx.getRequestHeaders === 'function'
             ? ctx.getRequestHeaders()
             : { 'Content-Type': 'application/json' };
-        const response = await fetch(`${ROUTE}${path}`, {
+        if (typeof nativeFetch !== 'function') {
+            return { ok: false, status: 0, json: null, error: { code: 'network_error', message: '网络请求失败' } };
+        }
+        const response = await nativeFetch(`${ROUTE}${path}`, {
             method: options.method || 'GET',
             headers,
             signal,
@@ -3063,7 +4275,9 @@ async function refreshModels() {
     }
     state.models = parsed;
     state.modelsError = null;
+    syncContextIdentity();
     renderModels();
+    renderContextMeter();
 }
 
 function renderModels() {
@@ -3542,14 +4756,11 @@ function renderBalancePanel() {
     renderContextMeter();
 }
 
-// ===== B3 上下文计量（集成层）=====
-// 预算优先级（F7）：getMaxPromptTokens（运行时若暴露则优先；ST 1.17.0 的
-// getContext 不暴露，属未来版本/宿主扩展点）→ oai_settings（ctx.chatCompletion
-// Settings）的 openai_max_context - openai_max_tokens（ST 1.17.0 script.js:
-// 5867/5892 口径）→ ctx.maxContext。文本补全源的旧特判已删除：只要 oai_settings
-// 两值齐全就用差值，否则统一回退 maxContext。
-// 计数只用 ctx.getTokenCountAsync 且只喂字符串（joinMessageText 聚合；喂对象
-// 数组会静默返回 0）。任何异常/缺失 → null → UI 显「未知」，绝不打断生成。
+// ===== B3 旧计量口径（仅防截断建议 max_tokens 仍用）=====
+// 预算优先级（F7）：getMaxPromptTokens → chatCompletionSettings 的
+// openai_max_context - openai_max_tokens → ctx.maxContext。这里的函数只服务
+// 防截断 max_tokens 建议；记忆上下文计量已改走插件 context-meter 与本地
+// tokenizer / usage 锚点，不调用 ST getTokenCountAsync。
 
 function readContextLimit() {
     refreshCtx();
@@ -3579,70 +4790,97 @@ function readContextLimit() {
     return null;
 }
 
-async function countChatTokens() {
-    refreshCtx();
-    if (!ctx || typeof ctx.getTokenCountAsync !== 'function') return null;
-    const joined = L.joinMessageText(ctx.chat, 'mes');
-    if (!joined) return null;
-    try {
-        const total = await ctx.getTokenCountAsync(joined);
-        return Number.isInteger(total) && total >= 0 ? total : null;
-    } catch {
-        return null;
-    }
-}
+// 这两个入口都只驱动插件上下文计量器（本地 tokenizer / 官方预览 / 真实
+// usage 锚定）；不调用 ST getTokenCountAsync，也不读取 ST 上下文预算。
 
 async function estimateContextMeter() {
-    const generation = state.authGeneration;
-    const max = readContextLimit();
-    const used = await countChatTokens();
-    // H4：等待计数期间账号已切换 → 丢弃旧账号的估算结果。
-    if (generation !== state.authGeneration) return;
-    state.contextMeter.max = max;
-    state.contextMeter.used = used;
+    refreshCtx();
+    syncContextIdentity();
+    if (contextMeter) {
+        try {
+            await contextMeter.refreshLocalNow({ calibrate: false });
+        } catch {
+            // 计量失败不打断面板或生成。
+        }
+    }
     renderContextMeter();
 }
 
-// GENERATE_AFTER_DATA：同步入口、内部 fire-and-forget；dryRun（PromptManager
-// 预览）不计；载荷 prompt / messages 双键聚合 content，无文本则跳过。
+// 官方预览校准只消费 dry-run 组装出的完整请求；真实请求路径不在这里计数。
+// ST 的 GENERATE_AFTER_DATA 在 Chat Completions 下给出 {prompt:[...]}（无
+// model 字段），模型取当前插件所选模型。
 function onGenerateAfterData(generateData, dryRun) {
     try {
-        if (dryRun) return;
-        if (!isPlainObj(generateData) || !ctx || typeof ctx.getTokenCountAsync !== 'function') return;
-        const joined = L.joinMessageText(generateData.prompt, 'content')
-            ?? L.joinMessageText(generateData.messages, 'content');
-        if (!joined) return;
-        // H4：账号切换后旧生成请求的计数结果不得覆盖新账号的计量。
-        const generation = state.authGeneration;
-        ctx.getTokenCountAsync(joined).then((total) => {
-            if (generation !== state.authGeneration) return;
-            state.contextMeter.used = Number.isInteger(total) && total >= 0 ? total : null;
-            state.contextMeter.max = readContextLimit();
-            renderContextMeter();
-        }).catch(() => {
-            state.contextMeter.used = null;
-            renderContextMeter();
-        });
+        if (dryRun !== true || !isPlainObj(generateData)) return;
+        const messages = Array.isArray(generateData.prompt)
+            ? generateData.prompt
+            : (Array.isArray(generateData.messages) ? generateData.messages : null);
+        if (!messages || messages.length === 0) return;
+        const model = currentPlanModel();
+        if (typeof model !== 'string' || model.length === 0) return;
+        const request = { model, messages };
+        dryRunSeq += 1;
+        latestDryRunRequest = request;
+        if (contextMeter) contextMeter.notePreviewRequest(request, { dryRun: true });
     } catch {
         // 计量绝不打断生成。
     }
 }
 
-function renderContextMeter() {
-    if (!els || !els.meterLine) return;
-    refreshCtx();
-    if (!L.isAuthorized(state.status)) {
-        els.meterLine.className = 'ag-meter';
-        els.meterLine.textContent = '登录后可用。';
-        return;
+function renderContextMeter(view) {
+    let currentView = view;
+    if (!currentView) {
+        if (contextMeter) {
+            syncContextIdentity();
+            currentView = contextMeter.getView();
+        } else {
+            currentView = { status: 'unavailable' };
+        }
     }
-    const view = L.contextMeterView(state.contextMeter.used, state.contextMeter.max);
-    const usedText = view.used === null ? '未知' : String(view.used);
-    const maxText = view.max === null ? '未知' : String(view.max);
-    const threshold = state.balance ? state.balance.penalty_input_threshold : null;
-    const band = threshold !== null ? L.penaltyBand(view.used, threshold) : null;
-    els.meterLine.className = band ? `ag-meter ag-meter-${band}` : 'ag-meter';
-    els.meterLine.textContent = `上下文：已用 ${usedText} / 预算 ${maxText}`;
+    const token = MP.tokenView(currentView);
+    if (els && els.meterLine) {
+        const levelClass = !token.ok ? 'ag-meter'
+            : token.level === 'over' ? 'ag-meter ag-meter-danger'
+                : token.level === 'near' ? 'ag-meter ag-meter-warn' : 'ag-meter ag-meter-ok';
+        els.meterLine.className = levelClass;
+        els.meterLine.textContent = token.ok
+            ? `上下文：${token.badgeLabel} · ${token.totalText} / 预算 ${token.budgetText}`
+            : '上下文：计数不可用。';
+    }
+    if (!memEls || !memEls.tokenBadge) return;
+    memEls.tokenBadge.textContent = token.badgeLabel;
+    memEls.tokenBadge.className = token.badgeClass || 'ag-badge ag-token-badge';
+    memEls.tokenLine.textContent = token.ok ? token.summaryText : '上下文计数暂不可用。';
+    const metaParts = [token.metaText, token.stateText].filter((text) => typeof text === 'string' && text.length > 0);
+    memEls.tokenMeta.textContent = metaParts.join(' · ');
+    memEls.tokenBarFill.className = `ag-budget-fill ag-budget-${token.level}`;
+    memEls.tokenBarFill.style.width = `${token.progressPercent}%`;
+    clear(memEls.tokenBarFill);
+    const segments = Array.isArray(token.segments) ? token.segments : [];
+    for (let index = 0; index < segments.length; index += 1) {
+        const segment = segments[index];
+        const fill = h('span', `ag-budget-seg ag-budget-seg-${index % 5}`);
+        fill.style.width = `${segment.widthPercent}%`;
+        fill.title = `${segment.label}：${segment.tokens}`;
+        memEls.tokenBarFill.append(fill);
+    }
+    memEls.tokenBar.setAttribute('aria-label', token.ok
+        ? `上下文预算 ${token.totalText} / ${token.budgetText}`
+        : '上下文预算不可用');
+    clear(memEls.tokenBreakdown);
+    const rows = Array.isArray(token.componentRows) ? token.componentRows : [];
+    if (rows.length === 0) {
+        memEls.tokenBreakdown.append(h('p', 'ag-empty', '暂无组件明细。'));
+    } else {
+        for (const row of rows) {
+            const line = h('div', 'ag-token-row');
+            line.append(
+                h('span', 'ag-token-row-label', row.label),
+                h('span', 'ag-token-row-value', row.value),
+            );
+            memEls.tokenBreakdown.append(line);
+        }
+    }
 }
 
 // ===== B2 防截断分节：集成层 =====
@@ -4198,6 +5436,14 @@ function onPresetChanged(payload) {
     }
 }
 
+function observeCompletionSettings(generateData) {
+    try {
+        if (contextObserver) contextObserver.onSettingsReady(generateData);
+    } catch {
+        // Observation must never affect ST's generation flow.
+    }
+}
+
 function onChatCompletionSettingsReady(generateData) {
     try {
         // F11/G3：活动 custom_url 落到第三方域时清理插件自有 Custom key。ST 会
@@ -4206,11 +5452,17 @@ function onChatCompletionSettingsReady(generateData) {
         const cleanup = cleanupCustomKey(generateData);
         // 开关关闭/功能不支持时不进入注入流程，但插件旧键清理仍必须执行（评审 B）。
         cleanStaleAntitruncBody(generateData);
-        if (!antitrunc.supported || !antitrunc.enabled) return cleanup;
+        if (!antitrunc.supported || !antitrunc.enabled) {
+            observeCompletionSettings(generateData);
+            return cleanup;
+        }
         // ST 的 emit 会 await 监听器返回值：返回 Promise 保证合并结果先于请求发出。
         // 任何注入异常都必须吞掉，绝不能打断原生成流程。
         const injection = Promise.resolve(injectAntitrunc(generateData)).catch(() => undefined);
-        return Promise.all([cleanup, injection]).then(() => undefined);
+        return Promise.all([cleanup, injection]).then(() => {
+            observeCompletionSettings(generateData);
+            return undefined;
+        });
     } catch {
         // 注入是附加能力：任何异常都不允许打断原生成流程。
         return undefined;
@@ -4660,10 +5912,8 @@ function init() {
     if (antitrunc.supported) {
         void evaluateAntitrunc();
     }
-    // 上下文计量独立于防截断：事件存在才订阅（ST 1.17.0 events.js 有该事件）。
-    if (canListen && typeof events.GENERATE_AFTER_DATA === 'string') {
-        ctx.eventSource.on(events.GENERATE_AFTER_DATA, onGenerateAfterData);
-    }
+    // GENERATE_AFTER_DATA 由记忆 runtime 转发（dry-run 仅作预览校准）；
+    // 面板入口与 runtime 共用 onGenerateAfterData，不重复订阅。
     if (canListen && typeof events.ONLINE_STATUS_CHANGED === 'string') {
         ctx.eventSource.on(events.ONLINE_STATUS_CHANGED, onOnlineStatusChanged);
     }
@@ -4680,17 +5930,23 @@ function init() {
         // 会一直停在 60min，也拿不到一次新的摘要。
         const outer = document.getElementById('rm_extensions_block');
         if (outer && typeof MutationObserver === 'function') {
+            let outerHidden = outer.classList.contains('closedDrawer');
             const observer = new MutationObserver(() => {
+                const hidden = outer.classList.contains('closedDrawer');
+                const reopened = outerHidden && !hidden;
+                outerHidden = hidden;
                 if (!els) return;
                 if (!els.drawerIcon.classList.contains('up')) return;
-                if (outer.classList.contains('closedDrawer')) {
+                if (hidden) {
                     // 变不可见：立刻收周期，不必等下一次判定。
                     ensureStatusRefresh(true);
                     return;
                 }
-                // 变可见：重取一次并重新计周期。
+                // 变可见：重取一次并重新计周期；外层重新可见时再跑一次
+                // reload 核对（幂等）。
                 void refreshStatus();
                 void refreshAccountSummary();
+                if (reopened) void runMemoryReloadPass();
                 ensureStatusRefresh(true);
             });
             observer.observe(outer, { attributes: true, attributeFilter: ['class'] });

@@ -22,6 +22,7 @@ import {
     readFailures,
     readLastCompression,
     readMemoryContainer,
+    readMemoryEpoch,
     readRecall,
     readValidEntries,
     recordFailure,
@@ -29,11 +30,13 @@ import {
     writeExcluded,
     writeFailures,
     writeLastCompression,
+    writeMemoryEpoch,
+    writeNextBatchId,
     writeRecall,
 } from './memory-store.mjs';
 import { applyRosterOps } from './roster.mjs';
 import { buildSourceIdentity } from './source-identity.mjs';
-import { createStateId, readRoster, writeRoster } from './state-store.mjs';
+import { createStateId, MEMORY_KEY, readRoster, snapshotExpectedBase, writeRoster } from './state-store.mjs';
 import {
     SUMMARY_RESPONSE_FORMAT,
     buildExistingEntities,
@@ -112,12 +115,14 @@ async function buildMessageViews(chat) {
         } catch {
             return { ok: false, reason: `chat_${messageid}_text_invalid` };
         }
-        const role = item.role === 'user' || item.role === 'assistant'
-            ? item.role
-            : (item.is_user === true ? 'user' : 'assistant');
+        const role = item.role === 'tool'
+            ? 'tool'
+            : (item.role === 'user' || item.role === 'assistant'
+                ? item.role
+                : (item.is_user === true ? 'user' : 'assistant'));
         let hash = typeof item.hash === 'string' && item.hash.length > 0 ? item.hash : null;
         if (hash === null) {
-            const isUser = typeof item.is_user === 'boolean' ? item.is_user : role === 'user';
+            const isUser = role === 'user';
             const built = await buildSourceIdentity({ messageid, text: rawText, isUser });
             if (!built.ok) return { ok: false, reason: built.reason };
             hash = built.source.hash;
@@ -175,7 +180,9 @@ function configErrorFor(config, mode) {
 }
 
 async function computeFixedRequestTokens(input, config, entries, structuredUnsupported) {
-    if (typeof input.countRequestTokens !== 'function') return 0;
+    if (typeof input.countRequestTokens !== 'function') {
+        return { ok: false, reason: 'countRequestTokens_unavailable' };
+    }
     const existingEntities = buildExistingEntities(entries);
     const payload = {};
     if (existingEntities.length > 0) payload.existing_entities = existingEntities;
@@ -194,8 +201,19 @@ async function computeFixedRequestTokens(input, config, entries, structuredUnsup
     };
     if (!structuredUnsupported) request.response_format = SUMMARY_RESPONSE_FORMAT;
     const result = await callSafely(input.countRequestTokens, request);
-    if (result && result.status === 'ok' && isNonNegativeInteger(result.total)) return result.total;
-    return 0;
+    if (result && result.status === 'ok' && isNonNegativeInteger(result.total)) {
+        if (result.scope !== undefined && result.scope !== 'request') {
+            return { ok: false, reason: 'count_invalid_response' };
+        }
+        if (result.source === 'gateway' || result.source === undefined) {
+            return { ok: true, tokens: result.total };
+        }
+        return { ok: false, reason: 'count_source_invalid' };
+    }
+    return {
+        ok: false,
+        reason: result && typeof result.reason === 'string' ? result.reason : 'count_unavailable',
+    };
 }
 
 function fixStaleEntries(entries, oldEntry, workingEntries) {
@@ -227,18 +245,45 @@ function fixStaleEntries(entries, oldEntry, workingEntries) {
     return { ok: true, entries: fixed };
 }
 
-async function hideEntries(chat, entries, hideRange) {
+function sameJson(left, right) {
+    if (left === right) return true;
+    if (left === undefined || right === undefined) return left === right;
+    try {
+        return JSON.stringify(left) === JSON.stringify(right);
+    } catch {
+        return false;
+    }
+}
+
+// Roster changes are not a whole-field diff: pending roster ops are applied to
+// the latest draft only after the writer's expectedBase guard accepts it.
+const MEMORY_FIELD_WRITERS = Object.freeze([
+    ['entries', (metadata, value) => writeEntries(metadata, value)],
+    ['excluded', (metadata, value) => writeExcluded(metadata, value)],
+    ['failures', (metadata, value) => writeFailures(metadata, value)],
+    ['lastCompression', (metadata, value) => writeLastCompression(metadata, value)],
+    ['recall', (metadata, value) => writeRecall(metadata, value)],
+    ['nextBatchId', (metadata, value) => writeNextBatchId(metadata, value)],
+    ['epoch', (metadata, value) => writeMemoryEpoch(metadata, value)],
+]);
+
+async function hideEntries(chat, entries, hideRange, isCurrent) {
+    const state = () => (typeof isCurrent === 'function' ? isCurrent() === true : true);
     for (const entry of entries) {
+        if (!state()) return { aborted: true, entries: [], hiddenFailed: 0 };
         const ranges = planHideRanges(entry.sources.map((source) => source.messageid));
         if (!ranges.ok) continue;
         for (const range of ranges.ranges) {
+            if (!state()) return { aborted: true, entries: [], hiddenFailed: 0 };
             try {
                 await hideRange(range.start, range.end, false);
             } catch {
                 // Readback below records the sources that stayed visible.
             }
+            if (!state()) return { aborted: true, entries: [], hiddenFailed: 0 };
         }
     }
+    if (!state()) return { aborted: true, entries: [], hiddenFailed: 0 };
     const readback = new Map();
     for (const entry of entries) {
         for (const source of entry.sources) {
@@ -327,26 +372,39 @@ function pruneRecallForEntries(metadata, entries) {
 }
 
 /**
- * Scan ok entries against the current chat, applying visibility repairs to
- * `metadata` (`memory-retrieval.md` §2.1):
+ * Compute the visibility repair plan without mutating `metadata` or calling
+ * `hideRange` (`memory-retrieval.md` §2.1):
  * - relocated sources get their new `messageid`;
  * - crash/interrupted hides get `hiddenByMemory:true`;
- * - user-unhidden sources mark the entry stale, add excluded tombstones for
- *   every source and unhide the remaining plugin-hidden sources;
+ * - user-unhidden sources mark the entry stale and add excluded tombstones for
+ *   every source; remaining plugin-hidden sources are returned as unhide plans;
  * - ambiguous entries are marked stale; missing entries are left untouched
  *   (deletion rollback is a separate flow).
+ *
+ * Callers commit the metadata patch first and only then execute the returned
+ * unhide plan, so a failed metadata write never leaves floor side effects.
  *
  * @param {{
  *   metadata: object,
  *   chat: Array,
- *   hideRange?: (start: number, end: number, unhide: boolean) => Promise<void>|void,
+ *   isCurrent?: () => boolean,
  *   now?: number
  * }} input
  */
-export async function scanMemoryVisibility(input) {
+export async function planMemoryVisibility(input) {
     if (!isPlainObject(input)) return { ok: false, reason: 'input_invalid' };
     if (!isPlainObject(input.metadata)) return { ok: false, reason: 'metadata_invalid' };
     if (!Array.isArray(input.chat)) return { ok: false, reason: 'chat_invalid' };
+    const state = () => {
+        if (typeof input.isCurrent !== 'function') return true;
+        try {
+            return input.isCurrent() === true;
+        } catch {
+            return false;
+        }
+    };
+    const stale = () => ({ ok: false, reason: 'context_changed' });
+    if (!state()) return stale();
     const now = isNonNegativeInteger(input.now) ? input.now : Date.now();
     const containerRead = readMemoryContainer(input.metadata);
     if (!containerRead.ok) return { ok: false, reason: containerRead.reason };
@@ -357,6 +415,7 @@ export async function scanMemoryVisibility(input) {
         : readExcluded(input.metadata);
     if (!excludedRead.ok) return { ok: false, reason: excludedRead.reason };
     const viewsBuilt = await buildMessageViews(input.chat);
+    if (!state()) return stale();
     if (!viewsBuilt.ok) return { ok: false, reason: viewsBuilt.reason };
 
     const plan = planVisibilityScan({ entries: entriesRead.entries, messages: viewsBuilt.views });
@@ -449,50 +508,132 @@ export async function scanMemoryVisibility(input) {
         }
     }
 
-    if (entriesChanged) {
-        const written = writeEntries(input.metadata, entries);
-        if (!written.ok) return { ok: false, reason: written.reason };
-    }
-    if (excludedChanged) {
-        const written = writeExcluded(input.metadata, excluded);
-        if (!written.ok) return { ok: false, reason: written.reason };
-    }
-
-    const unhiddenIds = [];
-    const unhideFailedIds = [];
-    let unhideChanged = false;
-    for (const stale of plan.staleEntries) {
-        if (!Array.isArray(stale.unhideMessageIds) || stale.unhideMessageIds.length === 0) continue;
-        const ranges = planHideRanges(stale.unhideMessageIds);
-        if (!ranges.ok) continue;
-        for (const range of ranges.ranges) {
-            if (typeof input.hideRange !== 'function') {
-                for (let id = range.start; id <= range.end; id += 1) unhideFailedIds.push(id);
-                continue;
-            }
-            try {
-                await input.hideRange(range.start, range.end, true);
-                for (let id = range.start; id <= range.end; id += 1) {
-                    if (!unhiddenIds.includes(id)) unhiddenIds.push(id);
-                }
-                unhideChanged = true;
-            } catch {
-                for (let id = range.start; id <= range.end; id += 1) unhideFailedIds.push(id);
-            }
-        }
-    }
-
     return {
         ok: true,
-        changed: entriesChanged || excludedChanged || unhideChanged,
+        changed: entriesChanged || excludedChanged,
+        entriesChanged,
+        excludedChanged,
+        entries,
+        excluded,
+        staleEntries: plan.staleEntries.map((item) => ({
+            entryId: item.entryId,
+            unhideMessageIds: Array.isArray(item.unhideMessageIds) ? [...item.unhideMessageIds] : [],
+        })),
         staleEntryIds,
-        unhiddenIds,
         relocatedEntryIds,
         markedHiddenIds,
         ambiguousEntryIds: [...plan.ambiguousEntryIds],
         missingEntryIds: [...plan.missingEntryIds],
         excludedAdded,
-        unhideFailedIds,
+    };
+}
+
+/** Apply a pure visibility plan to `metadata` through the store writers. */
+export function applyMemoryVisibilityPlan(metadata, plan) {
+    if (!isPlainObject(metadata)) return { ok: false, reason: 'metadata_invalid' };
+    if (!isPlainObject(plan) || plan.ok !== true) return { ok: false, reason: 'plan_invalid' };
+    if (plan.entriesChanged) {
+        const written = writeEntries(metadata, plan.entries);
+        if (!written.ok) return { ok: false, reason: written.reason };
+    }
+    if (plan.excludedChanged) {
+        const written = writeExcluded(metadata, plan.excluded);
+        if (!written.ok) return { ok: false, reason: written.reason };
+    }
+    return { ok: true };
+}
+
+/**
+ * Execute the unhide ranges planned by `planMemoryVisibility`. The caller must
+ * only invoke this after the metadata patch was persisted successfully, and
+ * `isCurrent` is checked before every hideRange call and after every await.
+ */
+export async function executeMemoryVisibilityPlan(plan, hideRange, isCurrent) {
+    const state = () => {
+        if (typeof isCurrent !== 'function') return true;
+        try {
+            return isCurrent() === true;
+        } catch {
+            return false;
+        }
+    };
+    const result = {
+        ok: true,
+        aborted: false,
+        unhiddenIds: [],
+        unhideFailedIds: [],
+        unhideChanged: false,
+    };
+    if (!isPlainObject(plan) || plan.ok !== true) {
+        return { ...result, ok: false, reason: 'plan_invalid' };
+    }
+    const staleEntries = Array.isArray(plan.staleEntries) ? plan.staleEntries : [];
+    for (const stale of staleEntries) {
+        if (!isPlainObject(stale) || !Array.isArray(stale.unhideMessageIds)
+            || stale.unhideMessageIds.length === 0) continue;
+        const ranges = planHideRanges(stale.unhideMessageIds);
+        if (!ranges.ok) continue;
+        for (const range of ranges.ranges) {
+            if (!state()) {
+                return { ...result, ok: false, aborted: true, reason: 'context_changed' };
+            }
+            if (typeof hideRange !== 'function') {
+                for (let id = range.start; id <= range.end; id += 1) result.unhideFailedIds.push(id);
+                continue;
+            }
+            try {
+                await hideRange(range.start, range.end, true);
+                if (!state()) {
+                    return { ...result, ok: false, aborted: true, reason: 'context_changed' };
+                }
+                for (let id = range.start; id <= range.end; id += 1) {
+                    if (!result.unhiddenIds.includes(id)) result.unhiddenIds.push(id);
+                }
+                result.unhideChanged = true;
+            } catch {
+                for (let id = range.start; id <= range.end; id += 1) result.unhideFailedIds.push(id);
+            }
+        }
+    }
+    if (!state()) {
+        return { ...result, ok: false, aborted: true, reason: 'context_changed' };
+    }
+    return result;
+}
+
+/**
+ * Direct visibility scan helper for callers that own live metadata. It applies
+ * the pure plan to `metadata` first, then executes unhide ranges with context
+ * checks. Metadata-writer callers must use `planMemoryVisibility` plus
+ * `applyMemoryVisibilityPlan` so hideRange never runs inside an apply callback.
+ */
+export async function scanMemoryVisibility(input) {
+    const plan = await planMemoryVisibility(input);
+    if (!plan.ok) return plan;
+    const state = () => {
+        if (typeof input.isCurrent !== 'function') return true;
+        try {
+            return input.isCurrent() === true;
+        } catch {
+            return false;
+        }
+    };
+    if (!state()) return { ok: false, reason: 'context_changed' };
+    const applied = applyMemoryVisibilityPlan(input.metadata, plan);
+    if (!applied.ok) return { ok: false, reason: applied.reason };
+    const effects = await executeMemoryVisibilityPlan(plan, input.hideRange, input.isCurrent);
+    if (!effects.ok) return { ok: false, reason: effects.reason || 'context_changed' };
+    return {
+        ok: true,
+        changed: plan.changed || effects.unhideChanged,
+        staleEntryIds: [...plan.staleEntryIds],
+        unhiddenIds: effects.unhiddenIds,
+        relocatedEntryIds: [...plan.relocatedEntryIds],
+        markedHiddenIds: [...plan.markedHiddenIds],
+        ambiguousEntryIds: [...plan.ambiguousEntryIds],
+        missingEntryIds: [...plan.missingEntryIds],
+        excludedAdded: plan.excludedAdded,
+        unhideFailedIds: effects.unhideFailedIds,
     };
 }
 
@@ -514,10 +655,10 @@ export async function scanMemoryVisibility(input) {
  *   config: object,
  *   model: string,
  *   profileText?: string,
- *   fixedTokens: number,
+ *   fixedTokens?: number,
  *   fixedTokensAccuracy?: string,
- *   recallReserve: number,
- *   draftTokens: number,
+ *   recallReserve?: number,
+ *   draftTokens?: number,
  *   draftTokensAccuracy?: string,
  *   now?: number,
  *   mode?: 'auto'|'backfill'|'retry',
@@ -559,7 +700,11 @@ export async function runCompressionFlow(input) {
         return { ok: false, kind: 'input_invalid', reason: 'estimator_invalid' };
     }
     for (const key of ['fixedTokens', 'recallReserve', 'draftTokens']) {
-        if (!isNonNegativeInteger(input[key])) {
+        if (mode === 'auto') {
+            if (!isNonNegativeInteger(input[key])) {
+                return { ok: false, kind: 'input_invalid', reason: `${key}_invalid` };
+            }
+        } else if (input[key] !== undefined && !isNonNegativeInteger(input[key])) {
             return { ok: false, kind: 'input_invalid', reason: `${key}_invalid` };
         }
     }
@@ -572,24 +717,82 @@ export async function runCompressionFlow(input) {
     }
     const now = isNonNegativeInteger(input.now) ? input.now : Date.now();
     const config = input.config;
+    const liveState = typeof input.getLiveState === 'function' ? input.getLiveState : null;
+    const frozen = {
+        chatId: typeof input.chatId === 'string' && input.chatId.length > 0 ? input.chatId : null,
+        epoch: isNonNegativeInteger(input.epoch) ? input.epoch : readMemoryEpoch(input.metadata),
+        generation: input.chatGeneration === undefined ? null : input.chatGeneration,
+        chat: input.chat,
+    };
+    // All planning works on a private metadata copy. The live metadata is the
+    // fixed SillyTavern chat_metadata object and only the metadata route may
+    // replace its namespaces, after the request succeeds for the same chat.
+    let model;
+    let persisted;
+    let expectedBase;
+    try {
+        model = structuredClone(input.metadata);
+        persisted = structuredClone(input.metadata);
+        expectedBase = snapshotExpectedBase(persisted);
+    } catch {
+        expectedBase = null;
+    }
+    if (!expectedBase) {
+        return { ok: false, kind: 'metadata_invalid', reason: 'metadata_invalid' };
+    }
 
-    const containerRead = readMemoryContainer(input.metadata);
+    function isContextCurrent() {
+        if (readMemoryEpoch(input.metadata) !== frozen.epoch) return false;
+        if (!liveState) return true;
+        let live;
+        try {
+            live = liveState();
+        } catch {
+            return false;
+        }
+        if (!isPlainObject(live)) return false;
+        if (frozen.chatId !== null && live.chatId !== frozen.chatId) return false;
+        if (live.epoch !== frozen.epoch) return false;
+        if (frozen.generation !== null && live.generation !== frozen.generation) return false;
+        if (live.chat !== undefined && live.chat !== frozen.chat) return false;
+        return true;
+    }
+
+    function abortContextChanged(extra = {}) {
+        return {
+            ok: false,
+            kind: 'context_changed',
+            mode,
+            batchesRun: 0,
+            batchesFailed: 0,
+            failuresAdded: 0,
+            remainingUnits: 0,
+            entriesAdded: 0,
+            entriesReplaced: 0,
+            hiddenFailed: 0,
+            ...extra,
+        };
+    }
+
+    if (!isContextCurrent()) return abortContextChanged();
+
+    const containerRead = readMemoryContainer(model);
     if (!containerRead.ok) return { ok: false, kind: 'metadata_invalid', reason: containerRead.reason };
     let hasMemory = containerRead.memory !== null;
     const failuresRead = hasMemory
-        ? readFailures(input.metadata)
+        ? readFailures(model)
         : { ok: true, failures: [] };
     if (!failuresRead.ok) return { ok: false, kind: 'metadata_invalid', reason: failuresRead.reason };
     if ((mode === 'auto' || mode === 'backfill') && failuresRead.failures.length > 0) {
         return skippedResult(mode, 'paused');
     }
-    const entriesRead = readValidEntries(input.metadata);
+    const entriesRead = readValidEntries(model);
     if (!entriesRead.ok) return { ok: false, kind: 'metadata_invalid', reason: entriesRead.reason };
     const excludedRead = hasMemory
-        ? readExcluded(input.metadata)
+        ? readExcluded(model)
         : { ok: true, excluded: [] };
     if (!excludedRead.ok) return { ok: false, kind: 'metadata_invalid', reason: excludedRead.reason };
-    const lastRead = readLastCompression(input.metadata);
+    const lastRead = readLastCompression(model);
     if (!lastRead.ok) return { ok: false, kind: 'metadata_invalid', reason: lastRead.reason };
 
     let workingEntries = entriesRead.entries.map((entry) => structuredClone(entry));
@@ -597,6 +800,7 @@ export async function runCompressionFlow(input) {
     let lastCompression = lastRead.lastCompression;
 
     const viewsBuilt = await buildMessageViews(input.chat);
+    if (!isContextCurrent()) return abortContextChanged();
     if (!viewsBuilt.ok) return { ok: false, kind: 'chat_invalid', reason: viewsBuilt.reason };
     const views = viewsBuilt.views;
     const viewsById = new Map(views.map((view) => [view.messageid, view]));
@@ -604,11 +808,13 @@ export async function runCompressionFlow(input) {
     const countResult = await callSafely(
         input.countMessageTokens,
         views,
-        { model: input.model, source: 'gateway' },
+        { model: input.model, source: 'auto' },
     );
+    if (!isContextCurrent()) return abortContextChanged();
     if (!countResult || countResult.status !== 'ok'
-        || countResult.scope !== 'visible_story'
+        || countResult.scope !== 'message_text'
         || countResult.accuracy !== 'exact'
+        || (countResult.source !== undefined && countResult.source !== 'local')
         || !countResult.counts) {
         return skippedResult(mode, 'count_unavailable');
     }
@@ -625,29 +831,61 @@ export async function runCompressionFlow(input) {
     }
 
     let compressSet = null;
+    let effectiveDraftTokens = input.draftTokens;
     if (mode === 'auto') {
+        if (!isPlainObject(input.fixedTokensMeta) || input.fixedTokensMeta.source !== 'actual') {
+            return skippedResult(mode, 'count_unavailable');
+        }
         const estimate = await callSafely(input.estimateNextRequestTokens, {
             fixedTokens: input.fixedTokens,
+            fixedTokensMeta: input.fixedTokensMeta,
             fixedTokensAccuracy: input.fixedTokensAccuracy,
             messages: visibleViews,
-            draft: null,
+            draft: input.draft === undefined ? null : input.draft,
             draftTokens: input.draftTokens,
             draftTokensAccuracy: input.draftTokensAccuracy,
             recallReserve: input.recallReserve,
             model: input.model,
-            source: 'gateway',
+            source: 'auto',
         });
+        if (!isContextCurrent()) return abortContextChanged();
         if (!estimate || estimate.status !== 'ok'
             || !isPlainObject(estimate.componentAccuracy)
             || estimate.componentAccuracy.fixedTokens !== 'exact'
             || estimate.componentAccuracy.historyTokens !== 'exact') {
             return skippedResult(mode, 'count_unavailable');
         }
+        if (estimate.componentSources !== undefined && !(
+            isPlainObject(estimate.componentSources)
+            && estimate.componentSources.fixedTokens === 'actual'
+            && estimate.componentSources.historyTokens === 'local'
+        )) {
+            return skippedResult(mode, 'count_unavailable');
+        }
+        if (estimate.source !== undefined && estimate.source !== 'actual') {
+            return skippedResult(mode, 'count_unavailable');
+        }
+        if (isPlainObject(estimate.breakdown)) {
+            const draftFromEstimate = estimate.breakdown.draftTokens;
+            if (isNonNegativeInteger(draftFromEstimate)) effectiveDraftTokens = draftFromEstimate;
+            if (isNonNegativeInteger(estimate.breakdown.fixedTokens)
+                && estimate.breakdown.fixedTokens !== input.fixedTokens) {
+                return skippedResult(mode, 'count_unavailable');
+            }
+            if (isNonNegativeInteger(estimate.breakdown.historyTokens)
+                && estimate.breakdown.historyTokens !== visibleFloors.reduce((sum, floor) => sum + floor.tokens, 0)) {
+                return skippedResult(mode, 'count_unavailable');
+            }
+            if (isNonNegativeInteger(estimate.breakdown.recallReserve)
+                && estimate.breakdown.recallReserve !== input.recallReserve) {
+                return skippedResult(mode, 'count_unavailable');
+            }
+        }
         const trigger = config.contextTokenBudget * config.compressionTriggerRatio;
         const ownTotal = input.fixedTokens
             + visibleFloors.reduce((sum, floor) => sum + floor.tokens, 0)
             + input.recallReserve
-            + input.draftTokens;
+            + effectiveDraftTokens;
         const total = isNonNegativeInteger(estimate.total) ? estimate.total : ownTotal;
         if (total < trigger) {
             return skippedResult(mode, 'below_threshold', { total, trigger });
@@ -656,7 +894,7 @@ export async function runCompressionFlow(input) {
             fixedTokens: input.fixedTokens,
             messages: visibleFloors.map(({ messageid, tokens }) => ({ messageid, tokens })),
             recallReserve: input.recallReserve,
-            draftTokens: input.draftTokens,
+            draftTokens: effectiveDraftTokens,
             contextTokenBudget: config.contextTokenBudget,
             compressionTriggerRatio: config.compressionTriggerRatio,
             compressionTargetTokens: config.compressionTargetTokens,
@@ -730,9 +968,21 @@ export async function runCompressionFlow(input) {
     if (!ordered.ok) return { ok: false, kind: 'config_invalid', reason: ordered.reason };
 
     let structuredUnsupported = input.structuredCapability?.unsupported === true;
-    const fixedRequestTokens = ordered.units.length > 0
-        ? await computeFixedRequestTokens(input, config, workingEntries, structuredUnsupported)
-        : 0;
+    let fixedRequestTokens = 0;
+    if (ordered.units.length > 0) {
+        if (!isContextCurrent()) return abortContextChanged();
+        const computedFixed = await computeFixedRequestTokens(
+            input,
+            config,
+            workingEntries,
+            structuredUnsupported,
+        );
+        if (!isContextCurrent()) return abortContextChanged();
+        if (!computedFixed.ok) {
+            return skippedResult(mode, 'count_unavailable', { reason: computedFixed.reason });
+        }
+        fixedRequestTokens = computedFixed.tokens;
+    }
     const batchesPlan = planCompressionBatches({
         units: ordered.units,
         requestTokenBudget: config.requestTokenBudget,
@@ -751,6 +1001,7 @@ export async function runCompressionFlow(input) {
         entriesAdded: 0,
         entriesReplaced: 0,
         hiddenFailed: 0,
+        unresolvedEntries: 0,
         batchesDiscarded: 0,
         batchesPlanned: batchesPlan.batches.length,
         skippedUnits: batchesPlan.skipped.length,
@@ -758,22 +1009,133 @@ export async function runCompressionFlow(input) {
     };
     let mutated = false;
     let persistFailed = false;
+    let pendingRosterOps = [];
+    let appliedRosterCharacters = null;
+
+    const buildPersistOperation = () => {
+        const modelMemory = isPlainObject(model[MEMORY_KEY]) ? model[MEMORY_KEY] : null;
+        const baseMemory = isPlainObject(persisted[MEMORY_KEY]) ? persisted[MEMORY_KEY] : null;
+        const changes = [];
+        if (modelMemory) {
+            for (const [field, writer] of MEMORY_FIELD_WRITERS) {
+                const after = modelMemory[field];
+                if (after === undefined) continue;
+                const before = baseMemory ? baseMemory[field] : undefined;
+                if (!sameJson(before, after)) {
+                    changes.push([writer, structuredClone(after)]);
+                }
+            }
+        }
+        const rosterOps = pendingRosterOps.map((op) => structuredClone(op));
+        appliedRosterCharacters = null;
+        return {
+            namespaces: [MEMORY_KEY],
+            expectedBase: structuredClone(expectedBase),
+            apply(draft) {
+                let changed = false;
+                for (const [writer, value] of changes) {
+                    const written = writer(draft, value);
+                    if (!written || written.ok !== true) {
+                        return { ok: false, reason: written && written.reason ? written.reason : 'metadata_write_failed' };
+                    }
+                    changed = true;
+                }
+                let rosterChanged = false;
+                if (rosterOps.length > 0) {
+                    const rosterResult = applyRosterOpsToMetadata(draft, rosterOps);
+                    if (!rosterResult.ok) {
+                        return { ok: false, reason: rosterResult.reason || 'metadata_write_failed' };
+                    }
+                    rosterChanged = rosterResult.changed === true;
+                    if (rosterChanged) {
+                        const read = readRoster(draft);
+                        if (read.ok) appliedRosterCharacters = structuredClone(read.characters);
+                    }
+                }
+                if (!changed && !rosterChanged) return { ok: true, skipWrite: true };
+                return { ok: true };
+            },
+        };
+    };
+
+    const acceptPersistedModel = () => {
+        if (appliedRosterCharacters !== null) {
+            if (!isPlainObject(model[MEMORY_KEY])) model[MEMORY_KEY] = {};
+            const written = writeRoster(model, appliedRosterCharacters);
+            if (!written.ok) return false;
+        }
+        pendingRosterOps = [];
+        persisted = structuredClone(model);
+        const nextBase = snapshotExpectedBase(persisted);
+        if (!nextBase) return false;
+        expectedBase = nextBase;
+        return true;
+    };
+
+    const persistModel = async () => {
+        if (typeof input.persist !== 'function') {
+            return { ok: false, stale: false, reason: 'persist_unavailable' };
+        }
+        if (!isContextCurrent()) return { ok: false, stale: true, reason: 'context_changed' };
+        let result;
+        try {
+            result = await input.persist(buildPersistOperation());
+        } catch {
+            return {
+                ok: false,
+                stale: !isContextCurrent(),
+                reason: 'metadata_write_failed',
+            };
+        }
+        if (isPlainObject(result)) {
+            if (result.ok === true) {
+                if (!acceptPersistedModel()) {
+                    return { ok: false, stale: false, reason: 'metadata_invalid' };
+                }
+                if (!isContextCurrent()) return { ok: false, stale: true, reason: 'context_changed' };
+                return { ok: true, applied: result.applied === true, skipped: result.skipped === true };
+            }
+            if (result.discarded === true || result.reason === 'context_changed') {
+                return { ok: false, stale: true, reason: 'context_changed' };
+            }
+            return {
+                ok: false,
+                stale: !isContextCurrent(),
+                reason: typeof result.reason === 'string' ? result.reason : 'metadata_write_failed',
+            };
+        }
+        if (result === false) {
+            return { ok: false, stale: !isContextCurrent(), reason: 'metadata_write_failed' };
+        }
+        // A legacy void persist is only a success when it did not return false.
+        if (!acceptPersistedModel()) {
+            return { ok: false, stale: false, reason: 'metadata_invalid' };
+        }
+        if (!isContextCurrent()) return { ok: false, stale: true, reason: 'context_changed' };
+        return { ok: true, applied: true };
+    };
 
     const flushPersist = async () => {
-        if (!mutated || typeof input.persist !== 'function') return;
-        try {
-            await input.persist();
-        } catch {
+        if (!mutated || typeof input.persist !== 'function') return true;
+        if (!isContextCurrent()) return false;
+        const result = await persistModel();
+        if (!result.ok) {
             persistFailed = true;
+        } else {
+            mutated = false;
         }
+        return true;
     };
     const resultFields = () => ({
         ...stats,
         structuredUnsupported,
         remainingUnits: batchesPlan.remaining.length,
     });
+    const abortStopped = (extra = {}) => abortContextChanged({ ...resultFields(), ...extra });
     const failFlow = async (kind, extra = {}) => {
-        await flushPersist();
+        if (!isContextCurrent()) return abortStopped();
+        const flushed = await flushPersist();
+        if (!flushed) return abortStopped();
         return {
             ok: false,
             kind,
@@ -783,19 +1145,37 @@ export async function runCompressionFlow(input) {
             ...extra,
         };
     };
+    const countUnresolvedEntries = (entries) => entries.filter((entry) => (
+        entry && entry.status === 'ok' && Array.isArray(entry.sources)
+        && entry.sources.some((source) => source.hiddenByMemory !== true)
+    )).length;
+    const persistStaged = async () => {
+        if (!isContextCurrent()) return { ok: false, stale: true };
+        if (typeof input.persist !== 'function') return { ok: false, stale: false };
+        const result = await persistModel();
+        if (!result.ok) {
+            return {
+                ok: false,
+                stale: result.stale === true || !isContextCurrent(),
+                reason: result.reason,
+            };
+        }
+        mutated = false;
+        return { ok: true };
+    };
     const recordAutoFailure = (failureKind, batchIndex, staleEntry, snapshotFloors) => {
         if (mode !== 'auto') return {};
         // memory-store's recordFailure expects the container to exist; create
         // it through the store before appending when this is the chat's first
         // memory write.
         if (!hasMemory) {
-            const initialized = writeFailures(input.metadata, []);
+            const initialized = writeFailures(model, []);
             if (!initialized.ok) return {};
             hasMemory = true;
             mutated = true;
         }
         const failureId = `${staleEntry ? staleEntry.batchId : `auto-${batchIndex + 1}`}-${now}`;
-        const recorded = recordFailure(input.metadata, {
+        const recorded = recordFailure(model, {
             id: failureId,
             at: now,
             kind: failureKind,
@@ -809,6 +1189,7 @@ export async function runCompressionFlow(input) {
     };
 
     for (let batchIndex = 0; batchIndex < batchesPlan.batches.length; batchIndex += 1) {
+        if (!isContextCurrent()) return abortStopped();
         const batch = batchesPlan.batches[batchIndex];
         const isStale = batch.units.length === 1 && batch.units[0].kind === 'stale';
         let staleEntry = null;
@@ -861,6 +1242,7 @@ export async function runCompressionFlow(input) {
             summary = { ok: false, kind: 'request_failed' };
         }
 
+        if (!isContextCurrent()) return abortStopped();
         if (!summary.ok) {
             const failureKind = summary.kind === 'invalid_output' ? 'invalid_output' : 'request_failed';
             stats.batchesFailed += 1;
@@ -892,6 +1274,7 @@ export async function runCompressionFlow(input) {
         // Writeback snapshot check: any source whose current hash/role differs
         // discards that whole event without a failure record.
         const currentBuilt = await buildMessageViews(input.chat);
+        if (!isContextCurrent()) return abortStopped();
         if (!currentBuilt.ok) {
             stats.batchesDiscarded += 1;
             continue;
@@ -929,12 +1312,14 @@ export async function runCompressionFlow(input) {
         if (isStale) {
             batchId = staleEntry.batchId;
         } else {
-            const allocated = allocateBatchId(input.metadata);
+            if (!isContextCurrent()) return abortStopped();
+            const allocated = allocateBatchId(model);
             if (!allocated.ok) return failFlow('metadata_invalid', { reason: allocated.reason });
             mutated = true;
             batchId = allocated.batchId;
         }
 
+        if (!isContextCurrent()) return abortStopped();
         const prepared = prepareSummaryWrite({ events: keptEvents, floors: keptFloors, batchId });
         if (!prepared.ok) {
             stats.batchesFailed += 1;
@@ -971,34 +1356,177 @@ export async function runCompressionFlow(input) {
             newEntries = fixed.entries;
         }
 
-        const hidden = await hideEntries(input.chat, newEntries, input.hideRange);
-        stats.hiddenFailed += hidden.hiddenFailed;
-        const finalEntries = hidden.entries;
-
-        if (isStale) {
-            const index = workingEntries.findIndex((entry) => entry.id === staleEntry.id);
-            if (index >= 0) workingEntries.splice(index, 1, ...finalEntries);
-            else workingEntries.push(...finalEntries);
-            stats.entriesReplaced += 1;
-            if (finalEntries.length > 1) stats.entriesAdded += finalEntries.length - 1;
-        } else {
-            workingEntries.push(...finalEntries);
-            stats.entriesAdded += finalEntries.length;
-        }
-
-        const entriesWritten = writeEntries(input.metadata, workingEntries);
-        if (!entriesWritten.ok) {
-            return failFlow('metadata_invalid', { reason: entriesWritten.reason });
+        if (!isContextCurrent()) return abortStopped();
+        const falseEntries = newEntries.map((entry) => ({
+            ...entry,
+            status: 'ok',
+            sources: entry.sources.map((source) => ({
+                ...source,
+                hiddenByMemory: false,
+            })),
+        }));
+        const mergeIntoWorking = (base, replacement) => {
+            if (!isStale) return [...base, ...replacement];
+            const next = base.slice();
+            const index = next.findIndex((entry) => entry.id === staleEntry.id);
+            if (index >= 0) next.splice(index, 1, ...replacement);
+            else next.push(...replacement);
+            return next;
+        };
+        const previousWorking = workingEntries;
+        const falseCandidate = mergeIntoWorking(previousWorking, falseEntries);
+        const falseWritten = writeEntries(model, falseCandidate);
+        if (!falseWritten.ok) {
+            return failFlow('metadata_invalid', { reason: falseWritten.reason });
         }
         mutated = true;
+        const falsePersist = await persistStaged();
+        if (!falsePersist.ok) {
+            // First write failed: never call hideRange without a persisted
+            // false Entry. The live metadata is left at its last accepted state.
+            if (falsePersist.stale || !isContextCurrent()) {
+                workingEntries = falseCandidate;
+                mutated = false;
+                stats.unresolvedEntries = countUnresolvedEntries(falseCandidate);
+                return abortStopped({
+                    pauseReason: 'unresolved_false_entry_context_changed',
+                    unresolvedEntries: stats.unresolvedEntries,
+                });
+            }
+            workingEntries = previousWorking;
+            mutated = false;
+            persistFailed = true;
+            stats.batchesFailed += 1;
+            return {
+                ok: false,
+                kind: 'metadata_write_failed',
+                mode,
+                ...resultFields(),
+                reason: 'entry_false_persist_failed',
+                persistFailed: true,
+                pauseReason: 'entry_false_write_failed',
+            };
+        }
+        if (!isContextCurrent()) {
+            workingEntries = falseCandidate;
+            stats.unresolvedEntries = countUnresolvedEntries(falseCandidate);
+            return abortStopped({
+                pauseReason: 'unresolved_false_entry_context_changed',
+                unresolvedEntries: stats.unresolvedEntries,
+            });
+        }
+        mutated = false;
+        workingEntries = falseCandidate;
+        if (isStale) {
+            stats.entriesReplaced += 1;
+            if (falseEntries.length > 1) stats.entriesAdded += falseEntries.length - 1;
+        } else {
+            stats.entriesAdded += falseEntries.length;
+        }
 
+        const hidden = await hideEntries(input.chat, falseEntries, input.hideRange, isContextCurrent);
+        if (hidden.aborted || !isContextCurrent()) {
+            // The persisted false Entry already covers every source; never
+            // unhide by old messageid ranges after stale/chat switch.
+            stats.hiddenFailed += hidden.hiddenFailed || 0;
+            stats.unresolvedEntries += countUnresolvedEntries(falseCandidate);
+            return abortStopped({
+                pauseReason: 'unresolved_false_entry_context_changed',
+                unresolvedEntries: stats.unresolvedEntries,
+            });
+        }
+        stats.hiddenFailed += hidden.hiddenFailed;
+        const hiddenEntries = hidden.entries;
+        const unresolvedEntries = hiddenEntries.filter((entry) => (
+            !entry.sources.every((source) => source.hiddenByMemory === true)
+        ));
+        if (unresolvedEntries.length > 0) {
+            // Strict v0.8 contract: the persisted false Entry (status ok,
+            // every source hiddenByMemory:false) is kept as-is. Never unhide
+            // floors or mark it stale here; the panel retries hiding from
+            // this Entry without re-running model extraction.
+            workingEntries = falseCandidate;
+            mutated = false;
+            stats.unresolvedEntries = countUnresolvedEntries(falseCandidate);
+            stats.batchesRun += 1;
+            return {
+                ok: true,
+                mode,
+                ...resultFields(),
+                pauseReason: 'unresolved_false_entry_retry_hide',
+                unresolvedEntries: stats.unresolvedEntries,
+            };
+        }
+
+        if (!isContextCurrent()) {
+            stats.unresolvedEntries += falseEntries.length;
+            return abortStopped({
+                pauseReason: 'unresolved_false_entry_context_changed',
+                unresolvedEntries: countUnresolvedEntries(falseCandidate),
+            });
+        }
+        const hiddenCandidate = mergeIntoWorking(previousWorking, hiddenEntries);
+        const trueWritten = writeEntries(model, hiddenCandidate);
+        if (!trueWritten.ok) {
+            workingEntries = falseCandidate;
+            stats.unresolvedEntries += falseEntries.length;
+            mutated = false;
+            return failFlow('metadata_invalid', {
+                reason: trueWritten.reason,
+                pauseReason: 'unresolved_false_entry_write_failed',
+                unresolvedEntries: stats.unresolvedEntries,
+            });
+        }
+        mutated = true;
+        const truePersist = await persistStaged();
+        if (!truePersist.ok) {
+            // The live metadata stays at the last accepted false Entry.
+            if (truePersist.stale || !isContextCurrent()) {
+                workingEntries = hiddenCandidate;
+                mutated = false;
+                stats.unresolvedEntries += falseEntries.length;
+                return abortStopped({
+                    pauseReason: 'compression_write_context_changed',
+                    unresolvedEntries: stats.unresolvedEntries,
+                });
+            }
+            workingEntries = falseCandidate;
+            mutated = false;
+            stats.unresolvedEntries += falseEntries.length;
+            persistFailed = true;
+            return {
+                ok: false,
+                kind: 'metadata_write_failed',
+                mode,
+                ...resultFields(),
+                reason: 'entry_true_persist_failed',
+                persistFailed: true,
+                pauseReason: 'unresolved_false_entry_visibility_repair',
+                unresolvedEntries: stats.unresolvedEntries,
+            };
+        }
+        if (!isContextCurrent()) {
+            // Do not restore old entries after the target changed.
+            workingEntries = hiddenCandidate;
+            mutated = false;
+            stats.unresolvedEntries += falseEntries.length;
+            return abortStopped({
+                pauseReason: 'compression_write_context_changed',
+                unresolvedEntries: stats.unresolvedEntries,
+            });
+        }
+        mutated = false;
+        workingEntries = hiddenCandidate;
+
+        const finalEntries = hiddenEntries;
         const allHidden = finalEntries.every((entry) => (
             entry.sources.every((source) => source.hiddenByMemory === true)
         ));
         if (allHidden) {
             const candidate = buildLastCompression(batchId, finalEntries, snapshotById, currentById);
             if (candidate && isLaterCompression(candidate, lastCompression)) {
-                const written = writeLastCompression(input.metadata, candidate);
+                if (!isContextCurrent()) return abortStopped();
+                const written = writeLastCompression(model, candidate);
                 if (written.ok) {
                     lastCompression = candidate;
                     mutated = true;
@@ -1007,24 +1535,54 @@ export async function runCompressionFlow(input) {
         }
 
         if (Array.isArray(prepared.rosterOps) && prepared.rosterOps.length > 0) {
-            const rosterResult = applyRosterOpsToMetadata(input.metadata, prepared.rosterOps);
-            if (!rosterResult.ok) {
-                return failFlow('metadata_invalid', { reason: rosterResult.reason });
-            }
-            if (rosterResult.changed) mutated = true;
+            if (!isContextCurrent()) return abortStopped();
+            pendingRosterOps.push(...prepared.rosterOps.map((op) => structuredClone(op)));
+            mutated = true;
         }
 
-        const pruned = pruneRecallForEntries(input.metadata, workingEntries);
+        if (!isContextCurrent()) return abortStopped();
+        const pruned = pruneRecallForEntries(model, workingEntries);
         if (pruned.changed) mutated = true;
+
+        if (mutated) {
+            const postPersist = await persistStaged();
+            if (!postPersist.ok) {
+                if (postPersist.stale || !isContextCurrent()) return abortStopped();
+                persistFailed = true;
+                stats.unresolvedEntries = countUnresolvedEntries(workingEntries);
+                return {
+                    ok: false,
+                    kind: 'metadata_write_failed',
+                    mode,
+                    ...resultFields(),
+                    reason: 'post_hide_metadata_persist_failed',
+                    persistFailed: true,
+                    ...(stats.unresolvedEntries > 0 ? {
+                        pauseReason: 'unresolved_false_entry_visibility_repair',
+                        unresolvedEntries: stats.unresolvedEntries,
+                    } : {}),
+                };
+            }
+            if (!isContextCurrent()) return abortStopped();
+            mutated = false;
+        }
 
         stats.batchesRun += 1;
     }
 
-    await flushPersist();
+    if (!(await flushPersist())) return abortStopped();
+    if (!isContextCurrent()) return abortStopped();
+    const unresolved = countUnresolvedEntries(workingEntries);
+    if (unresolved > 0) stats.unresolvedEntries = unresolved;
+    const pauseReason = unresolved > 0 ? 'unresolved_false_entry_retry_hide' : null;
     return {
         ok: true,
         mode,
         ...resultFields(),
+        ...(pauseReason ? {
+            pauseReason,
+            unresolvedEntries: stats.unresolvedEntries,
+        } : {}),
         ...(persistFailed ? { persistFailed: true } : {}),
     };
 }

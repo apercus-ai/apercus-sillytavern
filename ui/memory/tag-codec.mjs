@@ -158,3 +158,13 @@ export function hashText(text) {
     if (typeof text !== 'string') throw new TypeError('text must be a string');
     return sha256Hex(stripRecallTags(text)).slice(0, HASH_HEX_LENGTH);
 }
+
+/**
+ * Exact sha-256 (UTF-8) without recall-tag stripping, for request body
+ * fingerprinting. Callers keep only hash and length, never the body.
+ * @param {string} text
+ */
+export function sha256Exact(text) {
+    if (typeof text !== 'string') throw new TypeError('text must be a string');
+    return sha256Hex(text);
+}

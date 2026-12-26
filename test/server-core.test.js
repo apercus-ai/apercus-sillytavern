@@ -648,6 +648,7 @@ test('registerRoutes wires the exact fixed paths and methods', () => {
         'POST /plan',
         'POST /memory/count',
         'POST /memory/chat',
+        'POST /memory/metadata',
         'POST /apply-model',
         'POST /connect',
         'GET /connect/status',
@@ -659,7 +660,7 @@ test('registerRoutes wires the exact fixed paths and methods', () => {
 test('F1 host allowlist: default loopback hosts pass, attacker hosts are 403 host_not_allowed', async () => {
     const core = buildCore();
     const handlers = ['status', 'keys', 'models', 'balance', 'accountSummary', 'modelHealth', 'login', 'plan',
-        'memoryCount', 'memoryChat',
+        'memoryCount', 'memoryChat', 'memoryMetadata',
         'applyModel', 'connect', 'connectStatus', 'logout', 'releaseCustomKey'];
     // 所有路由（含 GET）在身份校验之前先过 Host 闸：attacker.example 一律 403。
     for (const name of handlers) {

@@ -8,7 +8,7 @@
 // 覆盖：活动设置优先级、两次调用顺序、F1 自动重分层、三道闸与旧键清理、
 // 守卫首次 toast、max_tokens 一键应用、生成失败无回退名单。
 
-const { before, test } = require('node:test');
+const { after, before, test } = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
@@ -45,6 +45,7 @@ let planQueue = [];
 let planSignals = [];
 let memoryCalls = [];
 let memoryQueue = [];
+let metadataCalls = [];
 let applyCalls = [];
 let releaseCalls = [];
 let queryFixtures = null;
@@ -62,6 +63,8 @@ let summaryCalls = 0;
 let connectStatusCalls = 0;
 let connectStatusQueue = [];
 let fetchEvents = [];
+let chatFetchCalls = [];
+let chatFetchHandler = null;
 let openCalls = [];
 let orderLog = [];
 let logoutCalls = 0;
@@ -72,6 +75,8 @@ globalThis.__AG_TEST_PROMPT_TYPES__ = { IN_CHAT: 0, BEFORE_AFTER: 1, NONE: -1 };
 globalThis.__AG_TEST_PROMPT_ROLES__ = { SYSTEM: 0, USER: 1, ASSISTANT: 2 };
 globalThis.__AG_TEST_HIDE_RANGE__ = async () => {};
 let defaultNativeSave = null;
+let LOCAL_TOKENIZER = null;
+let testTokenizerEngine = null;
 
 // ---------- 最小 DOM stub ----------
 
@@ -161,6 +166,22 @@ function makeElement(tag) {
 function installDom() {
     const body = makeElement('body');
     const settingsRoot = makeElement('div');
+    const outerDrawer = makeElement('div');
+    outerDrawer.id = 'rm_extensions_block';
+    const mutationObservers = [];
+    globalThis.MutationObserver = class {
+        constructor(callback) {
+            this.callback = callback;
+            this.target = null;
+            this.options = null;
+            mutationObservers.push(this);
+        }
+        observe(target, options) {
+            this.target = target;
+            this.options = options;
+        }
+        disconnect() {}
+    };
     // ST 原生 Custom 面板的两个展示控件（W5 同步目标）。
     const nativeInputs = {
         custom_api_url_text: makeElement('input'),
@@ -170,10 +191,13 @@ function installDom() {
         readyState: 'loading',
         body,
         nativeInputs,
+        outerDrawer,
+        mutationObservers,
         listeners: Object.create(null),
         createElement(tag) { return makeElement(tag); },
         getElementById(id) {
             if (id === 'extensions_settings' || id === 'extensions_settings2') return settingsRoot;
+            if (id === 'rm_extensions_block') return outerDrawer;
             if (Object.hasOwn(nativeInputs, id)) return nativeInputs[id];
             return null;
         },
@@ -503,6 +527,22 @@ async function fetchImpl(url, options) {
         }
         return jsonResponse(200, { text: next.text });
     }
+    if (target === `${ROUTE}/memory/metadata`) {
+        // The metadata route's request is recorded; the response only carries a
+        // fresh integrity slug (the server-side behavior is covered separately).
+        metadataCalls.push({
+            body: JSON.parse(options.body),
+            signal: options && options.signal ? options.signal : undefined,
+        });
+        if (queryFixtures.metadataDeferred) await queryFixtures.metadataDeferred;
+        if (typeof queryFixtures.metadataHandler === 'function') {
+            return queryFixtures.metadataHandler(metadataCalls[metadataCalls.length - 1], metadataCalls.length);
+        }
+        return jsonResponse(200, {
+            ok: true,
+            integrity: `00000000-0000-4000-8000-${String(metadataCalls.length).padStart(12, '0')}`,
+        });
+    }
     if (target === `${ROUTE}/memory/count` || target === `${ROUTE}/memory/chat`) {
         memoryCalls.push({
             path: target.slice(ROUTE.length),
@@ -521,6 +561,15 @@ async function fetchImpl(url, options) {
             });
         }
         return jsonResponse(200, next.payload);
+    }
+    if (target === '/api/backends/chat-completions/generate') {
+        chatFetchCalls.push({
+            url: target,
+            method: options && options.method,
+            body: options && typeof options.body === 'string' ? options.body : null,
+        });
+        if (typeof chatFetchHandler === 'function') return chatFetchHandler(target, options);
+        throw new Error(`unexpected chat generate fetch: ${target}`);
     }
     throw new Error(`unexpected fetch: ${target}`);
 }
@@ -585,7 +634,14 @@ function makeCtx() {
                 if (!listeners[event]) listeners[event] = [];
                 listeners[event].push(handler);
             },
+            makeFirst(event, handler) {
+                if (!listeners[event]) listeners[event] = [];
+                const index = listeners[event].indexOf(handler);
+                if (index >= 0) listeners[event].splice(index, 1);
+                listeners[event].unshift(handler);
+            },
         },
+        extensionPrompts: {},
         chatCompletionSettings: makeSettings(),
         extensionSettings: {},
         chat: [],
@@ -604,7 +660,15 @@ function makeCtx() {
         chatMetadata: undefined,
         saveMetadata: async () => {},
         saveChat: async () => {},
-        setExtensionPrompt() {},
+        setExtensionPrompt(key, value, position, depth, scan, role) {
+            context.extensionPrompts[key] = {
+                value: String(value),
+                position,
+                depth,
+                scan,
+                role,
+            };
+        },
         _listeners: listeners,
     };
     // ST 1.17.0 getContext()（st-context.js:135、218）：eventTypes 是正式名，
@@ -630,7 +694,12 @@ async function loadUiModule() {
     const stateStoreUrl = pathToFileURL(path.join(__dirname, '..', 'ui', 'memory', 'state-store.mjs')).href;
     const stAdapterUrl = pathToFileURL(path.join(__dirname, '..', 'ui', 'memory', 'st-adapter.mjs')).href;
     const featureUrl = pathToFileURL(path.join(__dirname, '..', 'ui', 'memory', 'feature.mjs')).href;
+    const metadataWriterUrl = pathToFileURL(path.join(__dirname, '..', 'ui', 'memory', 'metadata-writer.mjs')).href;
     const profilePanelUrl = pathToFileURL(path.join(__dirname, '..', 'ui', 'profile-panel.mjs')).href;
+    const lastRequestUrl = pathToFileURL(path.join(__dirname, '..', 'ui', 'token', 'last-request.mjs')).href;
+    const contextMeterUrl = pathToFileURL(path.join(__dirname, '..', 'ui', 'token', 'context-meter.mjs')).href;
+    const fetchObserverUrl = pathToFileURL(path.join(__dirname, '..', 'ui', 'token', 'fetch-observer.mjs')).href;
+    const stateInjectionUrl = pathToFileURL(path.join(__dirname, '..', 'ui', 'memory', 'state-injection.mjs')).href;
     const importLine = "import { getContext } from '../../../extensions.js';";
     const logicLine = "import * as L from './logic.mjs';";
     const panelLogicLine = "import * as MP from './memory/panel-logic.mjs';";
@@ -639,7 +708,12 @@ async function loadUiModule() {
     const stateStoreLine = "import { readRequestTokenBudget } from './memory/state-store.mjs';";
     const stAdapterLine = "import { createStAdapter } from './memory/st-adapter.mjs';";
     const featureLine = "import { createMemoryFeature } from './memory/feature.mjs';";
+    const metadataWriterLine = "import { createMetadataWriter } from './memory/metadata-writer.mjs';";
     const profilePanelLine = "import { createProfilePanel } from './profile-panel.mjs';";
+    const lastRequestLine = "import { createLastRequestStore } from './token/last-request.mjs';";
+    const contextMeterLine = "import { createContextMeter } from './token/context-meter.mjs';";
+    const fetchObserverLine = "import { createFetchObserver } from './token/fetch-observer.mjs';";
+    const stateInjectionLine = "import { buildStateBlocks } from './memory/state-injection.mjs';";
     const saveLine = "import { saveSettings as nativeSaveSettings } from '../../../../script.js';";
     const scriptExtraLine = [
         'import {',
@@ -657,7 +731,12 @@ async function loadUiModule() {
     assert.equal(source.includes(stateStoreLine), true, 'state-store import line changed');
     assert.equal(source.includes(stAdapterLine), true, 'st-adapter import line changed');
     assert.equal(source.includes(featureLine), true, 'feature import line changed');
+    assert.equal(source.includes(metadataWriterLine), true, 'metadata-writer import line changed');
     assert.equal(source.includes(profilePanelLine), true, 'profile-panel import line changed');
+    assert.equal(source.includes(lastRequestLine), true, 'last-request import line changed');
+    assert.equal(source.includes(contextMeterLine), true, 'context-meter import line changed');
+    assert.equal(source.includes(fetchObserverLine), true, 'fetch-observer import line changed');
+    assert.equal(source.includes(stateInjectionLine), true, 'state-injection import line changed');
     assert.equal(source.includes(saveLine), true, 'script.js saveSettings import line changed');
     assert.equal(source.includes(scriptExtraLine), true, 'script.js memory imports changed');
     assert.equal(source.includes(chatsLine), true, 'chats.js hideChatMessageRange import changed');
@@ -675,7 +754,14 @@ async function loadUiModule() {
         .replace(stateStoreLine, `import { readRequestTokenBudget } from ${JSON.stringify(stateStoreUrl)};`)
         .replace(stAdapterLine, `import { createStAdapter } from ${JSON.stringify(stAdapterUrl)};`)
         .replace(featureLine, `import { createMemoryFeature } from ${JSON.stringify(featureUrl)};`)
+        .replace(metadataWriterLine, `import { createMetadataWriter } from ${JSON.stringify(metadataWriterUrl)};`)
         .replace(profilePanelLine, `import { createProfilePanel } from ${JSON.stringify(profilePanelUrl)};`)
+        .replace(lastRequestLine, `import { createLastRequestStore } from ${JSON.stringify(lastRequestUrl)};`)
+        .replace(contextMeterLine, `import { createContextMeter } from ${JSON.stringify(contextMeterUrl)};`)
+        .replace('contextMeter = createContextMeter({', 'contextMeter = createContextMeter({ counter: globalThis.__AG_TEST_CONTEXT_COUNTER__,')
+        .replace(fetchObserverLine, `import { createFetchObserver } from ${JSON.stringify(fetchObserverUrl)};`)
+        .replace("import('/script.js')", "(globalThis.__AG_TEST_IMPORT_SCRIPT__ ? globalThis.__AG_TEST_IMPORT_SCRIPT__() : import('/script.js'))")
+        .replace(stateInjectionLine, `import { buildStateBlocks } from ${JSON.stringify(stateInjectionUrl)};`)
         + '\nexport { init, injectAntitrunc, onChatCompletionSettingsReady, evaluateAntitrunc, '
         + 'generateSections, cancelGeneration, applySuggestedMaxTokens, onAntitruncToggleChange, onPresetChanged, '
         + 'readSelectedPreset, resetAntitruncView, antitrunc, state, els, '
@@ -686,9 +772,10 @@ async function loadUiModule() {
         + 'renderContextMeter, estimateContextMeter, onGenerateAfterData, openModelDialog, '
         + 'applyModelSelection, modelDialog, modelDialogLine, modelDialogSourceLine, '
         + 'modelDialogConfirm, modelDialogCancel, renderStatus, doLogout, doConnect, '
-        + 'readContextLimit, switchToCustomSource, refreshStatus, persistSettings, memoryHooks, currentRequestTokenBudget, statePanel, memoryFeature, profilePanel, '
+        + 'readContextLimit, switchToCustomSource, refreshStatus, persistSettings, memoryHooks, currentRequestTokenBudget, statePanel, memoryFeature, metadataWriter, profilePanel, '
+        + 'contextMeter, contextObserver, lastRequestStore, handleContextChatChanged, observeCompletionSettings, '
         + 'cleanupCustomKey, stopStatusRefresh, stopConnectPolling, startConnectPolling, openPanel, '
-        + 'openPopover, closePopover, positionPopover, refreshPopover, pollConnectOnce, cleanupTimers };\n'
+        + 'openPopover, closePopover, positionPopover, refreshPopover, pollConnectOnce, cleanupTimers, refreshMemory };\n'
         // data: URL 模块缓存按 URL 缓存；追加实例注释让每次加载都是新模块。
         + `\n// test-instance-${moduleInstance}\n`;
     const url = `data:text/javascript;base64,${Buffer.from(transformed, 'utf8').toString('base64')}`;
@@ -711,6 +798,10 @@ function resetAll() {
     mod.closePopover(false);
     mod.stopStatusRefresh();
     mod.stopConnectPolling();
+    // Route-returned integrity slugs belong to one test's fake chat lifetime.
+    if (mod.metadataWriter && typeof mod.metadataWriter.clearRouteSlugs === 'function') {
+        mod.metadataWriter.clearRouteSlugs();
+    }
     // 浮层监听器与在途标记不跨用例遗留（用例中途失败时也不污染后续用例）。
     if (windowListeners) {
         delete windowListeners.keydown;
@@ -722,7 +813,17 @@ function resetAll() {
     }
     ctx.chatCompletionSettings = makeSettings();
     ctx.extensionSettings = {};
+    ctx.extensionPrompts = {};
     ctx.chat = [];
+    ctx.chatId = 'chat-test';
+    ctx.groupId = null;
+    ctx.characters = [{ avatar: 'char-a.png', name: 'char-a' }];
+    ctx.characterId = 0;
+    delete ctx.chatMetadata;
+    delete ctx.generate;
+    delete ctx.worldInfo;
+    chatFetchCalls = [];
+    chatFetchHandler = null;
     ctx.maxContext = 4096;
     selectedName = 'Preset A';
     savedPreset = makeSettings();
@@ -731,6 +832,7 @@ function resetAll() {
     planSignals = [];
     memoryCalls = [];
     memoryQueue = [];
+    metadataCalls = [];
     applyCalls = [];
     releaseCalls = [];
     queryFixtures = defaultQueryFixtures();
@@ -905,6 +1007,14 @@ async function withHeldDigest(holdAt, run) {
 }
 
 before(async () => {
+    const modelAssets = await import(pathToFileURL(path.join(__dirname, '..', 'ui', 'token', 'model-assets.mjs')).href);
+    LOCAL_TOKENIZER = modelAssets.LOCAL_TOKENIZER;
+    const tokenizerEngine = await import(pathToFileURL(path.join(__dirname, '..', 'ui', 'token', 'tokenizer-engine.mjs')).href);
+    const assetBase = path.join(__dirname, '..', 'ui', 'token');
+    testTokenizerEngine = await tokenizerEngine.loadTokenizerEngine({
+        loadAsset: async (relative) => fs.readFileSync(path.join(assetBase, relative)),
+    });
+    globalThis.__AG_TEST_CONTEXT_COUNTER__ = testTokenizerEngine;
     installDom();
     installWindow();
     globalThis.fetch = fetchImpl;
@@ -928,6 +1038,10 @@ before(async () => {
     mod.init();
     await settle();
     assert.equal(mod.state.status && mod.state.status.ok, true);
+});
+
+after(() => {
+    if (testTokenizerEngine) testTokenizerEngine.dispose();
 });
 
 test('panel is mounted as an ST inline-drawer with a collapsible header', () => {
@@ -2516,37 +2630,555 @@ test('stale balance renders the live quota tier plus a fixed portal link', async
     assert.ok(mod.els.balanceNote.textContent.includes('门户'));
 });
 
-test('context meter colors at 90% and 100% of H and never blocks on dry runs', async () => {
+test('context metering panel renders the local/official/actual view without ST token counters', async () => {
     resetAll();
-    queryFixtures.balance = { ...defaultQueryFixtures().balance, penalty_input_threshold: '1000' };
-    await mod.refreshBalance();
-    await settle();
-    ctx.maxContext = 4096;
+    let stCounterCalls = 0;
+    ctx.getTokenCountAsync = async () => { stCounterCalls += 1; return 123; };
+    mod.renderContextMeter({
+        status: 'official_preview',
+        budget: 63000,
+        total: 45000,
+        remaining: 18000,
+        percent: 71.4,
+        level: 'near',
+        accuracy: 'exact',
+        uncalibrated: false,
+        calibrationStatus: 'official',
+        basis: 'official_preview',
+        components: [
+            { id: 'preset', kind: 'preset', label: '预设提示', tokens: 30000, accuracy: 'rough' },
+            { id: 'history', kind: 'history', label: '历史对话', tokens: 15000, accuracy: 'rough' },
+        ],
+        breakdown: { fixedTokens: 30000, historyTokens: 15000, recallReserve: 0, draftTokens: 0, framingTokens: 0 },
+    });
+    const badge = findById(mod.els.root, 'apercus_memory_token_badge');
+    const summary = findById(mod.els.root, 'apercus_memory_token_summary');
+    const meta = findById(mod.els.root, 'apercus_memory_token_meta');
+    const bar = findById(mod.els.root, 'apercus_memory_token_bar');
+    const breakdown = findById(mod.els.root, 'apercus_memory_token_breakdown');
+    assert.equal(badge.textContent, '官方预检');
+    assert.ok(summary.textContent.includes('当前 45,000 / 预算 63,000'));
+    assert.ok(summary.textContent.includes('剩余 18,000'));
+    assert.ok(meta.textContent.includes('准确度：精确'));
+    assert.ok(meta.textContent.includes('官方预检'));
+    assert.equal(bar.style.width, '71.4%');
+    assert.equal(bar.children.length, 2);
+    assert.equal(breakdown.parentElement.open, false, 'component breakdown collapsed by default');
+    assert.ok(textOf(breakdown).includes('预设提示'));
+    assert.ok(mod.els.meterLine.textContent.includes('45,000 / 预算 63,000'));
 
-    await mod.onGenerateAfterData({ messages: [{ content: 'x'.repeat(500) }] }, false);
+    mod.renderContextMeter({ status: 'unavailable' });
+    assert.equal(badge.textContent, '计数不可用');
+    await mod.onGenerateAfterData({ prompt: [{ role: 'user', content: 'x'.repeat(500) }] }, false);
+    await mod.onGenerateAfterData({ prompt: [{ role: 'user', content: 'x'.repeat(500) }, { role: 'assistant', content: 'y' }] }, true);
+    await mod.estimateContextMeter();
     await settle();
-    assert.ok(mod.els.meterLine.textContent.includes('已用 500'));
-    assert.ok(mod.els.meterLine.className.includes('ag-meter-ok'));
+    assert.equal(stCounterCalls, 0, 'ST getTokenCountAsync is never called');
+});
 
-    await mod.onGenerateAfterData({ messages: [{ content: 'y'.repeat(900) }] }, false);
-    await settle();
-    assert.ok(mod.els.meterLine.textContent.includes('已用 900'));
-    assert.ok(mod.els.meterLine.className.includes('ag-meter-warn'));
+test('UI fetch observer installs, bypasses plugin requests, and records real generation usage', async () => {
+    await prepareMemoryContext();
+    const observerFetch = globalThis.fetch;
+    try {
+        assert.ok(mod.memoryFeature, 'memory feature starts with the full event set');
+        assert.equal(mod.contextObserver.installed, true);
+        assert.notEqual(observerFetch, fetchImpl, 'global fetch is wrapped by the observer');
+        assert.equal(globalThis[Symbol.for('apercus.gateway.fetchObserver')], mod.contextObserver);
 
-    await mod.onGenerateAfterData({ messages: [{ content: 'z'.repeat(1000) }] }, false);
-    await settle();
-    assert.ok(mod.els.meterLine.textContent.includes('已用 1000'));
-    assert.ok(mod.els.meterLine.className.includes('ag-meter-danger'));
+        // Plugin requests use the native fetch captured before the wrapper.
+        globalThis.fetch = () => { throw new Error('plugin request must not use global wrapper'); };
+        await mod.refreshStatus();
+        await settle();
+        assert.equal(mod.state.status && mod.state.status.ok, true);
+        assert.ok(fetchEvents.includes('/status'));
+        globalThis.fetch = observerFetch;
 
-    // dryRun 不更新计量。
-    await mod.onGenerateAfterData({ messages: [{ content: 'w'.repeat(2000) }] }, true);
-    await settle();
-    assert.ok(mod.els.meterLine.textContent.includes('已用 1000'));
+        const data = {
+            type: 'normal',
+            chat_completion_source: 'custom',
+            custom_url: 'https://api.apercus.ai/v1',
+            model: 'gpt-4o',
+            messages: [{ role: 'user', content: 'secret prompt body' }],
+        };
+        await fireWith('generation_started', 'normal', {}, false);
+        assert.equal(mod.contextObserver.getState().armed.type, 'normal');
+        await fireWith('chat_completion_settings_ready', data);
+        const permitState = mod.contextObserver.getState();
+        assert.ok(permitState.permit, 'permit is armed after settings-ready');
+        assert.equal(permitState.permit.model, 'gpt-4o');
+        const expectedSeq = permitState.permit.requestSeq;
 
-    // H 未知 → 不着色。
-    mod.state.balance = { ...mod.state.balance, penalty_input_threshold: null };
-    mod.renderContextMeter();
-    assert.equal(mod.els.meterLine.className, 'ag-meter');
+        let cloneCount = 0;
+        const responseBody = {
+            choices: [{ message: { content: 'ok' } }],
+            apercus: {
+                usage: { input_tokens: 150, output_tokens: 20, cached_tokens: 0 },
+                model: 'gpt-4o',
+                source: 'actual',
+                accuracy: 'exact',
+                scope: 'request',
+                tokenizer: { ...LOCAL_TOKENIZER },
+            },
+        };
+        chatFetchHandler = async (url) => {
+            assert.equal(url, '/api/backends/chat-completions/generate');
+            const response = new Response(JSON.stringify(responseBody), {
+                status: 200,
+                headers: { 'content-type': 'application/json' },
+            });
+            const originalClone = response.clone.bind(response);
+            response.clone = () => {
+                cloneCount += 1;
+                return originalClone();
+            };
+            return response;
+        };
+        const body = JSON.stringify(data);
+        const returned = await globalThis.fetch('/api/backends/chat-completions/generate', {
+            method: 'POST',
+            body,
+        });
+        assert.equal(returned.status, 200);
+        assert.deepEqual(await returned.json(), responseBody);
+        assert.equal(chatFetchCalls.length, 1);
+        assert.equal(chatFetchCalls[0].body, body);
+        assert.ok(await waitFor(() => {
+            const current = mod.contextMeter.getView();
+            return current.actual && current.actual.anchored === true;
+        }), 'actual usage anchor recorded');
+        const view = mod.contextMeter.getView();
+        assert.equal(view.status, 'actual');
+        assert.equal(view.basis, 'actual_anchor');
+        assert.equal(view.actual.totalInputTokens, 150);
+        assert.equal(view.actual.requestSeq, expectedSeq);
+        assert.equal(view.anchor.anchorTotal, 150);
+        assert.equal(cloneCount, 1);
+        assert.equal(JSON.stringify(mod.contextObserver.getState()).includes('secret prompt body'), false);
+        assert.equal(JSON.stringify(mod.contextObserver.getState()).includes(body), false);
+        await fireWith('generation_ended', 1);
+        assert.equal(mod.contextObserver.getState().armed, null);
+    } finally {
+        globalThis.fetch = observerFetch;
+        chatFetchHandler = null;
+        mod.contextMeter.reset();
+    }
+});
+
+test('single-chat calibration dry-run preserves prompts and characterId and reports official preview', async () => {
+    await prepareMemoryContext({
+        characterId: 'char-a',
+        chat: [{ is_user: true, mes: 'hello', name: 'You' }],
+    });
+    try {
+        globalThis.__AG_TEST_HOST_GENERATING__ = false;
+        globalThis.__AG_TEST_SCRIPT_MODULE__ = {
+            isGenerating: () => globalThis.__AG_TEST_HOST_GENERATING__,
+            setCharacterId(value) { ctx.characterId = value; },
+        };
+        globalThis.__AG_TEST_IMPORT_SCRIPT__ = async () => globalThis.__AG_TEST_SCRIPT_MODULE__;
+        ctx.worldInfo = 'SECRET WORLD INFO';
+        ctx.extensionPrompts = {
+            'apercus_state_alice.png': { value: 'STATE ALIVE', position: 0, depth: 4, scan: false, role: 0 },
+            other_prompt: { value: 'KEEP' },
+        };
+        let generateCalls = 0;
+        let promptDuringDryRun = null;
+        ctx.generate = async (type, options, dryRun) => {
+            generateCalls += 1;
+            assert.equal(type, 'normal');
+            assert.equal(dryRun, true);
+            await fireWith('generation_started', type, options || {}, true);
+            promptDuringDryRun = ctx.extensionPrompts['apercus_state_alice.png']?.value;
+            ctx.extensionPrompts['apercus_state_alice.png'] = { value: 'MUTATED' };
+            ctx.extensionPrompts['apercus_state_temp'] = { value: 'TEMP' };
+            await fireWith('generate_after_data', {
+                prompt: [{ role: 'user', content: 'assembled prompt' }],
+            }, true);
+        };
+        memoryQueue.push({
+            payload: {
+                status: 'ok',
+                model: 'gpt-4o',
+                total: 1234,
+                accuracy: 'exact',
+                scope: 'request',
+                countedBy: 'official_count',
+                tokenizer: { ...LOCAL_TOKENIZER },
+            },
+        });
+        await mod.contextMeter.refreshLocalNow({ calibrate: true });
+        await mod.contextMeter.waitForCalibration();
+        await settle();
+
+        assert.equal(generateCalls, 1);
+        assert.equal(promptDuringDryRun, 'STATE ALIVE', 'runtime skips state prompt cleanup for calibration dry-run');
+        assert.equal(ctx.extensionPrompts['apercus_state_alice.png'].value, 'STATE ALIVE');
+        assert.equal(Object.hasOwn(ctx.extensionPrompts, 'apercus_state_temp'), false);
+        assert.equal(ctx.extensionPrompts.other_prompt.value, 'KEEP');
+        assert.equal(ctx.characterId, 'char-a');
+        assert.equal(memoryCalls.length, 1);
+        assert.equal(memoryCalls[0].path, '/memory/count');
+        assert.equal(memoryCalls[0].body.model, 'gpt-4o');
+        assert.deepEqual(memoryCalls[0].body.messages, [{ role: 'user', content: 'assembled prompt' }]);
+        const view = mod.contextMeter.getView();
+        assert.equal(view.calibrationStatus, 'official');
+        assert.equal(view.uncalibrated, false);
+        assert.equal(view.status, 'official_preview');
+        assert.equal(view.total, 1234);
+        assert.equal(view.components.some((item) => item.kind === 'worldbook' || item.id === 'worldbook'), false);
+        assert.equal(JSON.stringify(view).includes('SECRET WORLD INFO'), false);
+    } finally {
+        delete globalThis.__AG_TEST_HOST_GENERATING__;
+        delete globalThis.__AG_TEST_SCRIPT_MODULE__;
+        delete globalThis.__AG_TEST_IMPORT_SCRIPT__;
+        mod.contextMeter.reset();
+    }
+});
+
+test('a real generation start waits for an in-flight calibration dry-run (single flight)', async () => {
+    await prepareMemoryContext({ characterId: 'char-a' });
+    try {
+        globalThis.__AG_TEST_HOST_GENERATING__ = false;
+        globalThis.__AG_TEST_SCRIPT_MODULE__ = {
+            isGenerating: () => globalThis.__AG_TEST_HOST_GENERATING__,
+            setCharacterId(value) { ctx.characterId = value; },
+        };
+        globalThis.__AG_TEST_IMPORT_SCRIPT__ = async () => globalThis.__AG_TEST_SCRIPT_MODULE__;
+        let generateCalls = 0;
+        let releaseDryRun = null;
+        ctx.generate = () => {
+            generateCalls += 1;
+            return new Promise((resolve) => { releaseDryRun = resolve; });
+        };
+        await mod.contextMeter.refreshLocalNow({ calibrate: true });
+        await mod.contextMeter.refreshLocalNow({ calibrate: true });
+        await waitFor(() => typeof releaseDryRun === 'function');
+        assert.equal(generateCalls, 1, 'calibration is single-flight');
+
+        let started = false;
+        const startPromise = fireWith('generation_started', 'normal', {}, false).then(() => {
+            started = true;
+        });
+        await settle();
+        assert.equal(started, false, 'real generation is gated behind calibration');
+        assert.equal(mod.contextObserver.getState().armed, null, 'runtime handler did not run before the gate');
+        releaseDryRun();
+        await startPromise;
+        assert.equal(started, true);
+        assert.equal(generateCalls, 1);
+        assert.equal(mod.contextObserver.getState().armed.type, 'normal');
+        await fireWith('generation_ended', 0);
+    } finally {
+        delete globalThis.__AG_TEST_HOST_GENERATING__;
+        delete globalThis.__AG_TEST_SCRIPT_MODULE__;
+        delete globalThis.__AG_TEST_IMPORT_SCRIPT__;
+        mod.contextMeter.reset();
+    }
+});
+
+test('official preview skips prompt and character restores and discards result on chat target change', async () => {
+    for (const mutation of ['chatId', 'groupId', 'characterId', 'chat']) {
+        await prepareMemoryContext({
+            characterId: 'char-a',
+            chat: [{ is_user: true, mes: 'hello', name: 'You' }],
+        });
+        try {
+            globalThis.__AG_TEST_HOST_GENERATING__ = false;
+            let setCharacterCalls = 0;
+            globalThis.__AG_TEST_SCRIPT_MODULE__ = {
+                isGenerating: () => globalThis.__AG_TEST_HOST_GENERATING__,
+                setCharacterId(value) { setCharacterCalls += 1; ctx.characterId = value; },
+            };
+            globalThis.__AG_TEST_IMPORT_SCRIPT__ = async () => globalThis.__AG_TEST_SCRIPT_MODULE__;
+            ctx.extensionPrompts = {
+                'apercus_state_alice.png': { value: 'STATE ALIVE', position: 0, depth: 4, scan: false, role: 0 },
+                other_prompt: { value: 'KEEP' },
+            };
+            let generateCalls = 0;
+            ctx.generate = async (type, options, dryRun) => {
+                generateCalls += 1;
+                assert.equal(dryRun, true);
+                await fireWith('generation_started', type, options || {}, true);
+                ctx.extensionPrompts['apercus_state_alice.png'] = { value: 'MUTATED' };
+                ctx.extensionPrompts['apercus_state_temp'] = { value: 'TEMP' };
+                if (mutation === 'chatId') ctx.chatId = 'chat-2';
+                if (mutation === 'groupId') ctx.groupId = 'group-2';
+                if (mutation === 'characterId') ctx.characterId = 'char-copy';
+                if (mutation === 'chat') ctx.chat = [{ is_user: true, mes: 'new chat' }];
+                await fireWith('generate_after_data', {
+                    prompt: [{ role: 'user', content: `assembled ${mutation}` }],
+                }, true);
+            };
+            memoryQueue.push({
+                payload: {
+                    status: 'ok',
+                    model: 'gpt-4o',
+                    total: 999,
+                    accuracy: 'exact',
+                    scope: 'request',
+                    countedBy: 'official_count',
+                    tokenizer: { ...LOCAL_TOKENIZER },
+                },
+            });
+            await mod.contextMeter.refreshLocalNow({ calibrate: true });
+            await mod.contextMeter.waitForCalibration();
+            await settle();
+            assert.equal(generateCalls, 1, `${mutation}: dry-run ran`);
+            assert.equal(memoryCalls.length, 0, `${mutation}: official result discarded`);
+            assert.equal(setCharacterCalls, 0, `${mutation}: character restore skipped`);
+            const expectedCharacterId = mutation === 'characterId' ? 'char-copy' : 'char-a';
+            assert.equal(ctx.characterId, expectedCharacterId, `${mutation}: character not restored`);
+            assert.equal(ctx.extensionPrompts['apercus_state_alice.png'].value, 'MUTATED');
+            assert.equal(ctx.extensionPrompts['apercus_state_temp'].value, 'TEMP');
+            assert.equal(ctx.extensionPrompts.other_prompt.value, 'KEEP');
+            const view = mod.contextMeter.getView();
+            assert.equal(view.official, null, `${mutation}: official preview discarded`);
+            assert.notEqual(view.calibrationStatus, 'official');
+        } finally {
+            delete globalThis.__AG_TEST_HOST_GENERATING__;
+            delete globalThis.__AG_TEST_SCRIPT_MODULE__;
+            delete globalThis.__AG_TEST_IMPORT_SCRIPT__;
+            mod.contextMeter.reset();
+            mod.contextObserver.reset();
+        }
+    }
+});
+
+test('calibration dry-run preserves an armed real-generation observer permit', async () => {
+    await prepareMemoryContext({ characterId: 'char-a' });
+    try {
+        globalThis.__AG_TEST_HOST_GENERATING__ = false;
+        globalThis.__AG_TEST_SCRIPT_MODULE__ = {
+            isGenerating: () => globalThis.__AG_TEST_HOST_GENERATING__,
+            setCharacterId(value) { ctx.characterId = value; },
+        };
+        globalThis.__AG_TEST_IMPORT_SCRIPT__ = async () => globalThis.__AG_TEST_SCRIPT_MODULE__;
+        ctx.generate = async (type, options, dryRun) => {
+            assert.equal(dryRun, true);
+            await fireWith('generation_started', type, options || {}, true);
+            await fireWith('generate_after_data', {
+                prompt: [{ role: 'user', content: 'assembled prompt' }],
+            }, true);
+        };
+        memoryQueue.push({
+            payload: {
+                status: 'ok',
+                model: 'gpt-4o',
+                total: 1234,
+                accuracy: 'exact',
+                scope: 'request',
+                countedBy: 'official_count',
+                tokenizer: { ...LOCAL_TOKENIZER },
+            },
+        });
+        await fireWith('generation_started', 'normal', {}, false);
+        await fireWith('chat_completion_settings_ready', {
+            type: 'normal',
+            chat_completion_source: 'custom',
+            custom_url: 'https://api.apercus.ai/v1',
+            model: 'gpt-4o',
+            messages: [{ role: 'user', content: 'real request' }],
+        });
+        const before = mod.contextObserver.getState().permit;
+        assert.ok(before && before.requestSeq, 'real generation permit armed');
+        await mod.contextMeter.refreshLocalNow({ calibrate: true });
+        await mod.contextMeter.waitForCalibration();
+        await settle();
+        const after = mod.contextObserver.getState().permit;
+        assert.ok(after, 'calibration dry-run did not clear the real permit');
+        assert.equal(after.requestSeq, before.requestSeq);
+        assert.deepEqual(after.fingerprint, before.fingerprint);
+        assert.equal(mod.contextMeter.getView().calibrationStatus, 'official');
+    } finally {
+        delete globalThis.__AG_TEST_HOST_GENERATING__;
+        delete globalThis.__AG_TEST_SCRIPT_MODULE__;
+        delete globalThis.__AG_TEST_IMPORT_SCRIPT__;
+        mod.contextMeter.reset();
+        mod.contextObserver.reset();
+    }
+});
+
+test('generation start gate waits for the calibration preview stage, not the untimed official count', async () => {
+    await prepareMemoryContext({ characterId: 'char-a' });
+    let releaseCount = null;
+    try {
+        globalThis.__AG_TEST_HOST_GENERATING__ = false;
+        globalThis.__AG_TEST_SCRIPT_MODULE__ = {
+            isGenerating: () => globalThis.__AG_TEST_HOST_GENERATING__,
+            setCharacterId(value) { ctx.characterId = value; },
+        };
+        globalThis.__AG_TEST_IMPORT_SCRIPT__ = async () => globalThis.__AG_TEST_SCRIPT_MODULE__;
+        let generateCalls = 0;
+        ctx.generate = async (type, options, dryRun) => {
+            generateCalls += 1;
+            assert.equal(dryRun, true);
+            await fireWith('generation_started', type, options || {}, true);
+            await fireWith('generate_after_data', {
+                prompt: [{ role: 'user', content: 'assembled prompt' }],
+            }, true);
+        };
+        memoryQueue.push({
+            payload: {
+                status: 'ok',
+                model: 'gpt-4o',
+                total: 4321,
+                accuracy: 'exact',
+                scope: 'request',
+                countedBy: 'official_count',
+                tokenizer: { ...LOCAL_TOKENIZER },
+            },
+        });
+        queryFixtures.memoryDeferred = new Promise((resolve) => { releaseCount = resolve; });
+        await mod.contextMeter.refreshLocalNow({ calibrate: true });
+        assert.ok(await waitFor(() => memoryCalls.some((call) => call.path === '/memory/count')), 'official count request in flight');
+        assert.equal(mod.contextMeter.getCalibrationState().inFlight, true);
+        let timer = null;
+        const outcome = await Promise.race([
+            fireWith('generation_started', 'normal', {}, false).then(() => 'started'),
+            new Promise((resolve) => { timer = setTimeout(() => resolve('blocked'), 250); }),
+        ]);
+        clearTimeout(timer);
+        assert.equal(outcome, 'started', 'gate did not await the untimed /memory/count request');
+        assert.equal(generateCalls, 1);
+        assert.equal(mod.contextObserver.getState().armed?.type, 'normal');
+        assert.equal(mod.contextMeter.getCalibrationState().inFlight, true, 'official count still in flight');
+        releaseCount();
+        releaseCount = null;
+        assert.ok(await waitFor(() => mod.contextMeter.getCalibrationState().inFlight === false));
+        await settle();
+        const view = mod.contextMeter.getView();
+        assert.notEqual(view.calibrationStatus, 'official');
+        assert.equal(view.official, null, 'stale official count result discarded');
+        assert.equal(view.uncalibrated, true);
+    } finally {
+        if (releaseCount) releaseCount();
+        if (queryFixtures) queryFixtures.memoryDeferred = null;
+        delete globalThis.__AG_TEST_HOST_GENERATING__;
+        delete globalThis.__AG_TEST_SCRIPT_MODULE__;
+        delete globalThis.__AG_TEST_IMPORT_SCRIPT__;
+        mod.contextMeter.reset();
+        mod.contextObserver.reset();
+    }
+});
+
+test('group chat skips automatic calibration and reports local uncalibrated', async () => {
+    await prepareMemoryContext({ groupId: 'group-1' });
+    try {
+        let generateCalls = 0;
+        ctx.generate = async () => { generateCalls += 1; };
+        await mod.contextMeter.refreshLocalNow({ calibrate: true });
+        await mod.contextMeter.waitForCalibration();
+        await settle();
+        assert.equal(generateCalls, 0);
+        const view = mod.contextMeter.getView();
+        assert.equal(view.calibrationStatus, 'pending');
+        assert.equal(view.uncalibrated, true);
+        assert.equal(view.status, 'local_preview');
+        assert.equal(view.official, null);
+        const meta = findById(mod.els.root, 'apercus_memory_token_meta');
+        const badge = findById(mod.els.root, 'apercus_memory_token_badge');
+        assert.ok(meta.textContent.includes('待校准'));
+        assert.equal(badge.textContent, '本地预览');
+    } finally {
+        mod.contextMeter.reset();
+    }
+});
+
+test('automatic calibration respects host isGenerating and the conservative DOM fallback', async () => {
+    await prepareMemoryContext();
+    try {
+        let generateCalls = 0;
+        ctx.generate = async () => { generateCalls += 1; };
+        globalThis.__AG_TEST_HOST_GENERATING__ = true;
+        globalThis.__AG_TEST_SCRIPT_MODULE__ = {
+            isGenerating: () => globalThis.__AG_TEST_HOST_GENERATING__,
+            setCharacterId(value) { ctx.characterId = value; },
+        };
+        globalThis.__AG_TEST_IMPORT_SCRIPT__ = async () => globalThis.__AG_TEST_SCRIPT_MODULE__;
+        await mod.contextMeter.refreshLocalNow({ calibrate: true });
+        await mod.contextMeter.waitForCalibration();
+        await settle();
+        assert.equal(generateCalls, 0, 'host isGenerating blocks calibration');
+        assert.equal(mod.contextMeter.getView().uncalibrated, true);
+
+        globalThis.__AG_TEST_HOST_GENERATING__ = false;
+        document.body.dataset = { generating: 'true' };
+        mod.contextMeter.reset();
+        await mod.contextMeter.refreshLocalNow({ calibrate: false });
+        await mod.contextMeter.refreshLocalNow({ calibrate: true });
+        await mod.contextMeter.waitForCalibration();
+        await settle();
+        assert.equal(generateCalls, 0, 'module false plus body data-generating still blocks calibration');
+
+        delete document.body.dataset;
+        mod.contextMeter.reset();
+        await mod.contextMeter.refreshLocalNow({ calibrate: false });
+        await mod.contextMeter.refreshLocalNow({ calibrate: true });
+        await mod.contextMeter.waitForCalibration();
+        await settle();
+        assert.equal(generateCalls, 1, 'calibration runs when no generation marker is present');
+    } finally {
+        delete globalThis.__AG_TEST_HOST_GENERATING__;
+        delete globalThis.__AG_TEST_SCRIPT_MODULE__;
+        delete globalThis.__AG_TEST_IMPORT_SCRIPT__;
+        delete document.body.dataset;
+        mod.contextMeter.reset();
+    }
+});
+
+test('chat switch resets observer and context meter state', async () => {
+    await prepareMemoryContext();
+    try {
+        await fireWith('generation_started', 'normal', {}, false);
+        await fireWith('chat_completion_settings_ready', {
+            type: 'normal',
+            chat_completion_source: 'custom',
+            custom_url: 'https://api.apercus.ai/v1',
+            model: 'gpt-4o',
+            messages: [],
+        });
+        assert.ok(mod.contextObserver.getState().permit);
+        assert.equal(mod.contextMeter.getView().ok, true);
+        ctx.chatId = 'chat-2';
+        await fireWith('chat_changed', 'chat-2');
+        const observerState = mod.contextObserver.getState();
+        assert.equal(observerState.armed, null);
+        assert.equal(observerState.permit, null);
+        assert.equal(mod.contextMeter.getSnapshot(), null);
+        assert.equal(mod.contextMeter.getView().local, null);
+    } finally {
+        mod.contextMeter.reset();
+        mod.contextObserver.reset();
+    }
+});
+
+test('unpaired slash/tool generation starts no longer leave a calibration-blocking counter', async () => {
+    await prepareMemoryContext();
+    try {
+        globalThis.__AG_TEST_HOST_GENERATING__ = false;
+        globalThis.__AG_TEST_SCRIPT_MODULE__ = {
+            isGenerating: () => globalThis.__AG_TEST_HOST_GENERATING__,
+            setCharacterId(value) { ctx.characterId = value; },
+        };
+        globalThis.__AG_TEST_IMPORT_SCRIPT__ = async () => globalThis.__AG_TEST_SCRIPT_MODULE__;
+        let generateCalls = 0;
+        ctx.generate = async () => { generateCalls += 1; };
+        // Slash commands and recursive tool calls emit GENERATION_STARTED
+        // without a matching end event; the old counter leaked permanently.
+        await fireWith('generation_started', 'normal', {}, false);
+        await fireWith('generation_started', 'normal', {}, false);
+        await mod.contextMeter.refreshLocalNow({ calibrate: true });
+        await mod.contextMeter.waitForCalibration();
+        await settle();
+        assert.equal(generateCalls, 1, 'calibration is not blocked by event-count drift');
+        await fireWith('chat_changed', 'chat-2');
+    } finally {
+        delete globalThis.__AG_TEST_HOST_GENERATING__;
+        delete globalThis.__AG_TEST_SCRIPT_MODULE__;
+        delete globalThis.__AG_TEST_IMPORT_SCRIPT__;
+        mod.contextMeter.reset();
+        mod.contextObserver.reset();
+    }
 });
 
 test('B2 plan model only comes from custom_model; missing model disables generation (U7)', async () => {
@@ -2564,17 +3196,11 @@ test('B2 plan model only comes from custom_model; missing model disables generat
     assert.ok(lastToast('warning').message.includes('尚未选择模型'));
 });
 
-test('context meter uses openai_max_context - openai_max_tokens as the budget (U2)', async () => {
+test('antitrunc suggestion reads openai_max_context - openai_max_tokens as the budget (U2)', async () => {
     resetAll();
     ctx.chatCompletionSettings.openai_max_context = 131072;
     ctx.chatCompletionSettings.openai_max_tokens = 4096;
     assert.equal(mod.readContextLimit(), 126976);
-
-    await mod.onGenerateAfterData({ messages: [{ content: 'x'.repeat(1000) }] }, false);
-    await settle();
-    assert.ok(mod.els.meterLine.textContent.includes('已用 1000'));
-    assert.ok(mod.els.meterLine.textContent.includes('预算 126976'));
-    assert.ok(mod.els.meterLine.textContent.includes('上限') === false);
 
     // 文本源/无 chat 设置：回退 maxContext。
     delete ctx.chatCompletionSettings.openai_max_context;
@@ -2597,10 +3223,6 @@ test('context meter uses openai_max_context - openai_max_tokens as the budget (U
     delete ctx.chatCompletionSettings.openai_max_tokens;
     ctx.maxContext = 4096;
     assert.equal(mod.readContextLimit(), 4096);
-
-    await mod.onGenerateAfterData({ messages: [{ content: 'y'.repeat(500) }] }, false);
-    await settle();
-    assert.ok(mod.els.meterLine.textContent.includes('预算 4096'));
 });
 
 test('status line reads ctx.onlineStatus without ever inventing connected (S11)', () => {
@@ -2687,7 +3309,7 @@ test('unauthorized state disables query buttons and hides query sections behind 
     assert.equal(mod.els.keysNote.textContent, '登录后可用。');
     assert.equal(mod.els.modelsNote.textContent, '登录后可用。');
     assert.equal(mod.els.balanceNote.textContent, '登录后可用。');
-    assert.equal(mod.els.meterLine.textContent, '登录后可用。');
+    assert.equal(mod.els.meterLine.textContent, '上下文：计数不可用。');
 });
 
 // ===== F7：onlineStatus 事件与预算口径 =====
@@ -6040,12 +6662,135 @@ async function fire(event) {
     await settle();
 }
 
+async function fireWith(event, ...args) {
+    for (const handler of ctx._listeners[event] || []) await handler(...args);
+    await settle();
+}
+
+function defaultMemoryMetadata() {
+    return {
+        apercus_memory: {
+            epoch: 1,
+            config: {
+                schema: 1,
+                rev: 1,
+                enabled: true,
+                prompt: '请把剧情压成事件摘要。',
+                contextTokenBudget: 63000,
+                requestTokenBudget: 70000,
+                compressionTriggerRatio: 0.95,
+                compressionTargetTokens: 40000,
+                maxInjectMessages: 16,
+                maxInjectTokens: 24000,
+            },
+        },
+    };
+}
+
+async function prepareMemoryContext(options = {}) {
+    resetAll();
+    ctx.chatId = options.chatId || 'chat-1';
+    ctx.groupId = options.groupId ?? null;
+    if (Object.prototype.hasOwnProperty.call(options, 'characterId')) {
+        ctx.characterId = options.characterId;
+    } else {
+        ctx.characterId = 0;
+    }
+    const avatarBase = typeof ctx.characterId === 'string' && ctx.characterId.length > 0
+        ? ctx.characterId
+        : 'char-a';
+    ctx.characters = [{ avatar: `${avatarBase}.png`, name: avatarBase }];
+    ctx.chat = Array.isArray(options.chat) ? options.chat : [];
+    ctx.chatCompletionSettings.custom_model = options.model || 'gpt-4o';
+    ctx.chatCompletionSettings.custom_url = 'https://api.apercus.ai/v1';
+    ctx.chatCompletionSettings.chat_completion_source = 'custom';
+    ctx.chatMetadata = options.chatMetadata !== undefined ? options.chatMetadata : defaultMemoryMetadata();
+    mod.handleContextChatChanged();
+    await mod.contextMeter.refreshLocalNow({ calibrate: false });
+    await settle();
+}
+
+test('memory backfill pauseReason warns about unresolved false Entry visibility repair', async () => {
+    await prepareMemoryContext();
+    const original = mod.memoryFeature.runBackfill;
+    mod.memoryFeature.runBackfill = async () => ({
+        ok: false,
+        kind: 'metadata_write_failed',
+        pauseReason: 'unresolved_false_entry_visibility_repair',
+        unresolvedEntries: 1,
+    });
+    try {
+        const button = findButton(mod.els.root, '存量回填');
+        assert.ok(button, 'backfill button exists');
+        button.click();
+        await settle();
+        assert.ok(toastr.messages.some((entry) => (
+            entry.kind === 'warning'
+            && entry.message.includes('false Entry')
+            && entry.message.includes('校验')
+            && entry.message.includes('不会修复仍可见的 false 来源')
+        )), 'UI surfaces the unresolved false Entry/visibility repair pause without promising scan repair for visible sources');
+    } finally {
+        mod.memoryFeature.runBackfill = original;
+    }
+});
+
+test('memory backfill pauseReason prompts return/re-extract and distinguishes stale-marked entries', async () => {
+    await prepareMemoryContext();
+    const original = mod.memoryFeature.runBackfill;
+    const cases = [
+        {
+            pauseReason: 'unresolved_false_entry_retry_hide',
+            expected: ['false Entry', '重试隐藏', '不会解除已隐藏楼层', '不会自动重新调用模型'],
+        },
+        {
+            pauseReason: 'unresolved_entries_marked_stale',
+            expected: ['待重摘', '自动压缩'],
+        },
+        {
+            pauseReason: 'unresolved_false_entry_unhide_failed',
+            expected: ['false Entry', '手动取消隐藏', '可见性扫描', '不会修复仍可见的 false 来源'],
+        },
+        {
+            pauseReason: 'unresolved_false_entry_context_changed',
+            expected: ['返回原聊天', 'false Entry', '手动取消隐藏', '可见性扫描', '不会修复仍可见的 false 来源'],
+        },
+        {
+            pauseReason: 'unresolved_false_entry_write_failed',
+            expected: ['重摘', 'false Entry', '手动取消隐藏', '可见性扫描', '不会修复仍可见的 false 来源'],
+        },
+        {
+            pauseReason: 'compression_write_context_changed',
+            expected: ['返回原聊天', '手动取消隐藏', '可见性扫描', '不会修复仍可见的 false 来源'],
+        },
+    ];
+    try {
+        const button = findButton(mod.els.root, '存量回填');
+        assert.ok(button, 'backfill button exists');
+        for (const item of cases) {
+            toastr.messages.length = 0;
+            mod.memoryFeature.runBackfill = async () => ({
+                ok: false,
+                kind: 'metadata_write_failed',
+                pauseReason: item.pauseReason,
+                unresolvedEntries: 1,
+            });
+            button.click();
+            await settle();
+            assert.ok(toastr.messages.some((entry) => (
+                entry.kind === 'warning'
+                && item.expected.every((part) => entry.message.includes(part))
+            )), `UI surfaces ${item.pauseReason}`);
+        }
+    } finally {
+        mod.memoryFeature.runBackfill = original;
+    }
+});
+
 test('memory: saving the summary settings from the panel writes the chat, and the analysis budget follows', async () => {
     resetAll();
     ctx.chatMetadata = {};
     ctx.chatId = 'chat-1';
-    let saves = 0;
-    ctx.saveMetadata = async () => { saves += 1; };
     // A message arrives: the memory panel shows the current chat.
     await fire('message_received');
 
@@ -6072,7 +6817,8 @@ test('memory: saving the summary settings from the panel writes the chat, and th
     assert.equal(stored.rev, 1);
     assert.equal(stored.requestTokenBudget, 65000);
     assert.equal(stored.prompt, promptInput.value);
-    assert.equal(saves, 1);
+    assert.equal(metadataCalls.length, 1);
+    assert.equal(metadataCalls[0].body.patch.apercus_memory.config.requestTokenBudget, 65000);
     // 这一步才是重点：状态分析从此拿得到预算。
     assert.equal(mod.currentRequestTokenBudget(), 65000);
 
@@ -6085,11 +6831,10 @@ test('memory: saving the summary settings from the panel writes the chat, and th
     assert.equal(budgetInput.value, '50000');
     assert.equal(mod.currentRequestTokenBudget(), 50000);
     // 切聊天时记忆 runtime 递增新聊天的 memory epoch 并保存；测试里多次加载
-    // 模块实例会多注册几个同源监听，因此只断言至少保存过一次且 epoch 前进。
-    assert.ok(saves >= 2);
+    // 模块实例会多注册几个同源监听，因此只断言至少写过一次且 epoch 前进。
+    assert.ok(metadataCalls.length >= 2);
     assert.ok(ctx.chatMetadata.apercus_memory.epoch >= 1);
     delete ctx.chatMetadata;
-    delete ctx.saveMetadata;
 });
 
 test('memory: a failed state analysis stops automatic triggers until the panel button retries', async () => {
@@ -6126,8 +6871,6 @@ test('memory: a failed state analysis stops automatic triggers until the panel b
             },
         },
     };
-    let saves = 0;
-    ctx.saveMetadata = async () => { saves += 1; };
     // 状态面板显示当前聊天。直接驱动本模块实例的面板：前面的用例留下的模块
     // 实例也在同一个 ctx 上登记了事件监听，不能靠事件广播。
     mod.statePanel.refresh();
@@ -6159,7 +6902,7 @@ test('memory: a failed state analysis stops automatic triggers until the panel b
     // 一窗一次请求：失败的请求不自动重发，进度不推进，不写回。
     assert.deepEqual(memoryCalls.map((call) => call.path), ['/memory/count', '/memory/chat']);
     assert.equal(ctx.chatMetadata.apercus_state.progress, null);
-    assert.equal(saves, 0);
+    assert.equal(metadataCalls.length, 0);
 
     // 下一次生成结束不再发请求：自动触发已暂停。
     await mod.statePanel.afterGeneration();
@@ -6181,9 +6924,672 @@ test('memory: a failed state analysis stops automatic triggers until the panel b
         '/memory/count', '/memory/chat', '/memory/count', '/memory/chat',
     ]);
     assert.equal(ctx.chatMetadata.apercus_state.progress.messageid, 19);
-    assert.equal(saves, 1);
+    assert.equal(metadataCalls.length, 1);
     assert.equal(button.disabled, false);
 
     delete ctx.chatMetadata;
-    delete ctx.saveMetadata;
+});
+
+function uiMemoryConfig() {
+    return {
+        schema: 1,
+        rev: 1,
+        enabled: false,
+        prompt: '请把剧情压成事件摘要。',
+        contextTokenBudget: 63000,
+        requestTokenBudget: 70000,
+        compressionTriggerRatio: 0.95,
+        compressionTargetTokens: 40000,
+        maxInjectMessages: 16,
+        maxInjectTokens: 24000,
+    };
+}
+
+function uiEntry(id, batchId, messageid, hiddenByMemory = true, overrides = {}) {
+    return {
+        id,
+        batchId,
+        sources: [{
+            messageid,
+            hash: '0123456789abcdef',
+            role: 'assistant',
+            hiddenByMemory,
+        }],
+        rev: 1,
+        s: `摘要 ${id}`,
+        entities: [],
+        status: 'ok',
+        ...overrides,
+    };
+}
+
+test('memory panel paginates entries, shows failures, and opens read-only source text', async () => {
+    const entries = Array.from({ length: 12 }, (_, index) => (
+        uiEntry(`${index + 1}-1`, index + 1, index, true)
+    ));
+    const metadata = {
+        apercus_memory: {
+            schema: 1,
+            epoch: 1,
+            entries,
+            failures: [{
+                id: 'auto-1-9',
+                kind: 'request_failed',
+                messageids: [0],
+                hashes: ['0123456789abcdef'],
+                at: 9,
+            }],
+            config: uiMemoryConfig(),
+        },
+    };
+    await prepareMemoryContext({ chatMetadata: metadata });
+    mod.refreshMemory();
+    assert.equal(textOf(mod.els.root).includes('共 12 条'), true);
+    assert.equal(textOf(mod.els.root).includes('第 1 / 2 页'), true);
+    const next = findById(mod.els.root, 'apercus_memory_entries_next');
+    assert.ok(next, 'next page button exists');
+    const firstPageText = textOf(mod.els.root);
+    assert.equal(firstPageText.includes('摘要 11-1'), false, 'page one stops at 10 rows');
+    next.click();
+    assert.equal(textOf(mod.els.root).includes('第 2 / 2 页'), true);
+    assert.equal(textOf(mod.els.root).includes('摘要 11-1'), true);
+    assert.equal(textOf(mod.els.root).includes('摘要 1-1'), false);
+    const prev = findById(mod.els.root, 'apercus_memory_entries_prev');
+    prev.click();
+    assert.equal(textOf(mod.els.root).includes('第 1 / 2 页'), true);
+
+    assert.equal(textOf(mod.els.root).includes('摘要失败'), true);
+    assert.equal(textOf(mod.els.root).includes('请求失败 · 0'), true);
+    const originalFailures = mod.memoryFeature.retryFailure;
+    mod.memoryFeature.retryFailure = async () => ({
+        ok: false,
+        kind: 'request_failed',
+        recorded: true,
+        autoResend: false,
+    });
+    try {
+        const retry = findById(mod.els.root, 'apercus_memory_failure_retry_auto-1-9');
+        assert.ok(retry, 'failure retry button exists');
+        retry.click();
+        await settle();
+        assert.ok(toastr.messages.some((message) => (
+            message.kind === 'warning' && message.message.includes('未自动重新发送')
+        )));
+    } finally {
+        mod.memoryFeature.retryFailure = originalFailures;
+    }
+
+    const originalSources = mod.memoryFeature.getEntrySources;
+    const received = [];
+    mod.memoryFeature.getEntrySources = async (entryId) => {
+        received.push(entryId);
+        return {
+            ok: true,
+            sources: [{
+                messageid: 0,
+                role: 'assistant',
+                exists: true,
+                hiddenByMemory: false,
+                isSystem: true,
+                manuallyHidden: true,
+                visible: false,
+                text: '用户手动隐藏的来源原文',
+            }],
+        };
+    };
+    try {
+        const viewButton = findById(mod.els.root, 'apercus_memory_entry_view_1-1');
+        assert.ok(viewButton, 'view source button exists');
+        viewButton.click();
+        await settle();
+        assert.deepEqual(received, ['1-1']);
+        assert.equal(textOf(mod.els.root).includes('用户手动隐藏的来源原文'), true);
+        assert.equal(textOf(mod.els.root).includes('手动隐藏'), true);
+        assert.equal(metadataCalls.length, 0, 'viewing source text writes nothing');
+    } finally {
+        mod.memoryFeature.getEntrySources = originalSources;
+    }
+    delete ctx.chatMetadata;
+});
+
+test('memory panel edit validates s/entities before calling patchEntry and keeps the draft on error', async () => {
+    const metadata = {
+        apercus_memory: {
+            schema: 1,
+            epoch: 1,
+            entries: [uiEntry('1-1', 1, 0, true, {
+                entities: [{ name: 'Alice', type: 'character' }],
+            })],
+            config: uiMemoryConfig(),
+        },
+    };
+    await prepareMemoryContext({ chatMetadata: metadata });
+    mod.refreshMemory();
+    const originalPatch = mod.memoryFeature.patchEntry;
+    const patches = [];
+    mod.memoryFeature.patchEntry = async (input) => {
+        patches.push(input);
+        return { ok: true, applied: true };
+    };
+    try {
+        const editButton = findById(mod.els.root, 'apercus_memory_entry_edit_1-1');
+        assert.ok(editButton, 'edit button exists');
+        editButton.click();
+        const sInput = findById(mod.els.root, 'apercus_memory_entry_s_1-1');
+        const entitiesInput = findById(mod.els.root, 'apercus_memory_entry_entities_1-1');
+        assert.ok(sInput && entitiesInput, 'edit form rendered');
+        assert.equal(sInput.value, '摘要 1-1');
+        assert.equal(JSON.parse(entitiesInput.value)[0].name, 'Alice');
+
+        entitiesInput.value = '[{bad';
+        emit(entitiesInput, 'input');
+        const saveButton = findById(mod.els.root, 'apercus_memory_entry_save_1-1');
+        saveButton.click();
+        await settle();
+        assert.equal(patches.length, 0, 'invalid JSON must not call the writer');
+        assert.equal(textOf(mod.els.root).includes('实体不是有效的 JSON 数组'), true);
+
+        const sInputAgain = findById(mod.els.root, 'apercus_memory_entry_s_1-1');
+        const entitiesAgain = findById(mod.els.root, 'apercus_memory_entry_entities_1-1');
+        assert.ok(sInputAgain && entitiesAgain, 'draft stays open after validation failure');
+        assert.equal(sInputAgain.value, '摘要 1-1');
+        assert.equal(entitiesAgain.value, '[{bad');
+        sInputAgain.value = '编辑后的摘要';
+        emit(sInputAgain, 'input');
+        entitiesAgain.value = '[{"name":"Bob","type":"character"}]';
+        emit(entitiesAgain, 'input');
+        findById(mod.els.root, 'apercus_memory_entry_save_1-1').click();
+        await settle();
+        assert.equal(patches.length, 1);
+        assert.equal(patches[0].id, '1-1');
+        assert.equal(patches[0].expectedRev, 1);
+        assert.equal(patches[0].s, '编辑后的摘要');
+        assert.equal(patches[0].entitiesText, '[{"name":"Bob","type":"character"}]');
+        assert.ok(toastr.messages.some((message) => (
+            message.kind === 'success' && message.message.includes('摘要已保存')
+        )));
+        assert.equal(findById(mod.els.root, 'apercus_memory_entry_save_1-1'), null);
+    } finally {
+        mod.memoryFeature.patchEntry = originalPatch;
+    }
+    delete ctx.chatMetadata;
+});
+
+test('memory panel requires unhide confirmation, offers retry hide only for eligible false entries, and wires resummarize', async () => {
+    const metadata = {
+        apercus_memory: {
+            schema: 1,
+            epoch: 1,
+            entries: [
+                uiEntry('1-1', 1, 0, true),
+                uiEntry('2-1', 2, 1, false),
+                uiEntry('3-1', 3, 1, false, {
+                    sources: [
+                        { messageid: 0, hash: 'aaaaaaaaaaaaaaaa', role: 'assistant', hiddenByMemory: true },
+                        { messageid: 1, hash: 'bbbbbbbbbbbbbbbb', role: 'assistant', hiddenByMemory: false },
+                    ],
+                }),
+                uiEntry('4-1', 4, 2, false, {
+                    sources: [
+                        { messageid: 0, hash: 'cccccccccccccccc', role: 'assistant', hiddenByMemory: true },
+                        { messageid: 2, hash: 'dddddddddddddddd', role: 'assistant', hiddenByMemory: false },
+                    ],
+                }),
+                uiEntry('5-1', 5, 3, false, {
+                    sources: [
+                        { messageid: 1, hash: 'eeeeeeeeeeeeeeee', role: 'assistant', hiddenByMemory: true },
+                        { messageid: 3, hash: 'ffffffffffffffff', role: 'assistant', hiddenByMemory: false },
+                    ],
+                }),
+            ],
+            config: uiMemoryConfig(),
+        },
+    };
+    await prepareMemoryContext({
+        chatMetadata: metadata,
+        chat: [
+            { name: 'Assistant', is_user: false, is_system: true, mes: '已隐藏楼层', extra: {} },
+            { name: 'Assistant', is_user: false, is_system: false, mes: '仍可见楼层', extra: {} },
+            { name: 'Assistant', is_user: false, is_system: true, mes: '手动隐藏楼层', extra: {} },
+            { name: 'Assistant', is_user: false, is_system: false, mes: '另一个可见楼层', extra: {} },
+        ],
+    });
+    mod.refreshMemory();
+    assert.equal(findById(mod.els.root, 'apercus_memory_entry_retry_hide_1-1'), null);
+    assert.ok(findById(mod.els.root, 'apercus_memory_entry_retry_hide_2-1'));
+    assert.ok(
+        findById(mod.els.root, 'apercus_memory_entry_retry_hide_3-1'),
+        'mixed true/false entry with a false visible source offers retry hide',
+    );
+    assert.equal(
+        findById(mod.els.root, 'apercus_memory_entry_retry_hide_4-1'),
+        null,
+        'mixed entry without a false visible source does not offer retry hide',
+    );
+    assert.equal(
+        findById(mod.els.root, 'apercus_memory_entry_retry_hide_5-1'),
+        null,
+        'mixed entry with a visible hiddenByMemory:true source does not offer retry hide',
+    );
+    assert.equal(findById(mod.els.root, 'apercus_memory_entry_unhide_2-1'), null);
+    const originalUnhide = mod.memoryFeature.unhideEntry;
+    const originalRetryHide = mod.memoryFeature.retryHideEntry;
+    const originalResummarize = mod.memoryFeature.resummarizeBatch;
+    const unhideCalls = [];
+    const retryHideCalls = [];
+    const resummarizeCalls = [];
+    mod.memoryFeature.unhideEntry = async (entryId) => {
+        unhideCalls.push(entryId);
+        return { ok: true, entryId, excludedAdded: 1, unhiddenIds: [0] };
+    };
+    mod.memoryFeature.retryHideEntry = async (entryId) => {
+        retryHideCalls.push(entryId);
+        return {
+            ok: false,
+            kind: 'hide_failed',
+            entryId,
+            persisted: true,
+            unresolvedSources: [1],
+        };
+    };
+    mod.memoryFeature.resummarizeBatch = async (batchId) => {
+        resummarizeCalls.push(batchId);
+        return { ok: true, batchId: batchId + 1, floors: 2, entryIds: ['3-1'] };
+    };
+    try {
+        const unhideButton = findById(mod.els.root, 'apercus_memory_entry_unhide_1-1');
+        assert.ok(unhideButton, 'unhide button exists');
+        unhideButton.click();
+        assert.equal(unhideCalls.length, 0, 'first click only opens the confirm dialog');
+        const confirm = findButton(globalThis.document.body, '确认取消隐藏');
+        assert.ok(confirm, 'confirm dialog appended to body');
+        confirm.click();
+        await settle();
+        assert.deepEqual(unhideCalls, ['1-1']);
+        assert.ok(toastr.messages.some((message) => (
+            message.kind === 'success' && message.message.includes('excluded')
+        )));
+        assert.equal(findButton(globalThis.document.body, '确认取消隐藏'), null);
+
+        findById(mod.els.root, 'apercus_memory_entry_retry_hide_2-1').click();
+        await settle();
+        assert.deepEqual(retryHideCalls, ['2-1']);
+        assert.ok(toastr.messages.some((message) => (
+            message.kind === 'warning'
+            && message.message.includes('false Entry')
+            && message.message.includes('未调用摘要模型')
+        )));
+
+        findById(mod.els.root, 'apercus_memory_entry_resummarize_1-1').click();
+        await settle();
+        assert.deepEqual(resummarizeCalls, [1]);
+        assert.ok(toastr.messages.some((message) => (
+            message.kind === 'success' && message.message.includes('已按批次重摘')
+        )));
+    } finally {
+        mod.memoryFeature.unhideEntry = originalUnhide;
+        mod.memoryFeature.retryHideEntry = originalRetryHide;
+        mod.memoryFeature.resummarizeBatch = originalResummarize;
+    }
+    delete ctx.chatMetadata;
+});
+
+test('memory panel unhide failure toasts cover rollback, flag reset, and committed context change', async () => {
+    const metadata = {
+        apercus_memory: {
+            schema: 1,
+            epoch: 1,
+            entries: [uiEntry('1-1', 1, 0, true)],
+            config: uiMemoryConfig(),
+        },
+    };
+    await prepareMemoryContext({
+        chatMetadata: metadata,
+        chat: [{ name: 'Assistant', is_user: false, is_system: true, mes: '已隐藏楼层', extra: {} }],
+    });
+    mod.refreshMemory();
+    const originalUnhide = mod.memoryFeature.unhideEntry;
+    const cases = [
+        {
+            result: { ok: false, kind: 'unhide_failed', restored: true, entryId: '1-1' },
+            expected: ['取消隐藏失败', '摘要保持原状'],
+        },
+        {
+            result: { ok: false, kind: 'unhide_failed', unresolved: true, committed: true, entryId: '1-1' },
+            expected: ['取消隐藏失败', '部分楼层回滚未确认', 'excluded'],
+        },
+        {
+            result: {
+                ok: false,
+                kind: 'unhide_failed',
+                unresolved: true,
+                restoreFailed: true,
+                committed: true,
+                entryId: '1-1',
+            },
+            expected: ['楼层已回滚', '摘要恢复失败', '校验'],
+        },
+        {
+            result: {
+                ok: false,
+                kind: 'metadata_write_failed',
+                committed: true,
+                flagResetFailed: true,
+                unresolved: true,
+                entryId: '1-1',
+            },
+            expected: ['未清理', '隐藏标记', '校验'],
+        },
+        {
+            result: {
+                ok: false,
+                kind: 'context_changed',
+                committed: true,
+                unresolved: true,
+                entryId: '1-1',
+            },
+            expected: ['聊天已切换', 'excluded', '校验'],
+        },
+    ];
+    try {
+        for (const item of cases) {
+            toastr.messages.length = 0;
+            mod.memoryFeature.unhideEntry = async () => item.result;
+            const unhideButton = findById(mod.els.root, 'apercus_memory_entry_unhide_1-1');
+            assert.ok(unhideButton, 'unhide button exists');
+            unhideButton.click();
+            const confirm = findButton(globalThis.document.body, '确认取消隐藏');
+            assert.ok(confirm, 'confirm dialog appended to body');
+            confirm.click();
+            await settle();
+            assert.ok(toastr.messages.some((message) => (
+                message.kind === 'warning'
+                && item.expected.every((text) => message.message.includes(text))
+            )), `expected toast for ${item.result.kind}: ${JSON.stringify(toastr.messages)}`);
+        }
+    } finally {
+        mod.memoryFeature.unhideEntry = originalUnhide;
+    }
+    delete ctx.chatMetadata;
+});
+
+test('memory panel open and CHAT_LOADED call reconcileReload for the ±5 rebind pass', async () => {
+    const { buildSourceIdentity } = await import(
+        pathToFileURL(path.join(__dirname, '..', 'ui', 'memory', 'source-identity.mjs')).href
+    );
+    const identity = await buildSourceIdentity({
+        messageid: 0,
+        text: '位移后的摘要来源',
+        isUser: false,
+    });
+    const metadata = {
+        apercus_memory: {
+            schema: 1,
+            epoch: 1,
+            entries: [uiEntry('1-1', 1, 0, true, {
+                sources: [{
+                    messageid: 0,
+                    hash: identity.source.hash,
+                    role: 'assistant',
+                    hiddenByMemory: true,
+                }],
+            })],
+            config: uiMemoryConfig(),
+        },
+    };
+    await prepareMemoryContext({
+        chatMetadata: metadata,
+        chat: [
+            { name: 'Assistant', is_user: false, is_system: false, mes: '别的楼层一', extra: {} },
+            { name: 'Assistant', is_user: false, is_system: false, mes: '别的楼层二', extra: {} },
+            { name: 'Assistant', is_user: false, is_system: true, mes: '位移后的摘要来源', extra: {} },
+        ],
+    });
+    const originalReload = mod.memoryFeature.reconcileReload;
+    let calls = 0;
+    mod.memoryFeature.reconcileReload = async () => {
+        calls += 1;
+        return { ok: true, changed: false, staleEntryIds: [], orphanEntryIds: [] };
+    };
+    try {
+        mod.openPanel();
+        await settle();
+        assert.ok(calls >= 1, 'opening the panel triggers the reload pass');
+    } finally {
+        mod.memoryFeature.reconcileReload = originalReload;
+    }
+    await fire('chat_loaded');
+    assert.ok(
+        await waitFor(() => metadata.apercus_memory.entries[0].status === 'stale'),
+        'CHAT_LOADED triggers the ±5 reload pass',
+    );
+    assert.equal(metadata.apercus_memory.entries[0].rev, 2);
+    assert.equal(
+        metadata.apercus_memory.entries[0].sources[0].messageid,
+        0,
+        'reload pass does not auto-rewrite proposed coordinates',
+    );
+    delete ctx.chatMetadata;
+});
+
+test('normal summary drawer expansion calls reconcileReload for the ±5 rebind pass', async () => {
+    await prepareMemoryContext();
+    const originalReload = mod.memoryFeature.reconcileReload;
+    let calls = 0;
+    mod.memoryFeature.reconcileReload = async () => {
+        calls += 1;
+        return { ok: true, changed: false, staleEntryIds: [], orphanEntryIds: [] };
+    };
+    try {
+        mod.els.drawerIcon.classList.remove('up');
+        emit(mod.els.drawer, 'inline-drawer-toggle');
+        await new Promise((resolve) => setTimeout(resolve, 10));
+        await settle();
+        mod.els.drawerIcon.classList.add('up');
+        emit(mod.els.drawer, 'inline-drawer-toggle');
+        await new Promise((resolve) => setTimeout(resolve, 10));
+        await settle();
+        assert.equal(calls, 1, 'normal drawer expansion triggers the reload pass without openPanel');
+    } finally {
+        mod.memoryFeature.reconcileReload = originalReload;
+        mod.els.drawerIcon.classList.remove('up');
+        mod.stopStatusRefresh();
+    }
+    delete ctx.chatMetadata;
+});
+
+test('reopening the outer extensions drawer runs reconcileReload again', async () => {
+    await prepareMemoryContext();
+    const outer = globalThis.document.getElementById('rm_extensions_block');
+    assert.ok(outer);
+    const observer = globalThis.document.mutationObservers.find((item) => item.target === outer);
+    assert.ok(observer, 'outer drawer class observer is installed');
+    const originalReload = mod.memoryFeature.reconcileReload;
+    let calls = 0;
+    mod.memoryFeature.reconcileReload = async () => {
+        calls += 1;
+        return { ok: true, changed: false, staleEntryIds: [], orphanEntryIds: [] };
+    };
+    mod.els.drawerIcon.classList.add('up');
+    try {
+        outer.classList.add('closedDrawer');
+        observer.callback();
+        await settle();
+        assert.equal(calls, 0, 'a hidden outer drawer does not run the reload pass');
+        outer.classList.remove('closedDrawer');
+        observer.callback();
+        await settle();
+        assert.equal(calls, 1, 'reopening the outer drawer triggers the reload pass');
+        observer.callback();
+        await settle();
+        assert.equal(calls, 1, 'visible-only class mutations do not repeat the reload pass');
+    } finally {
+        mod.memoryFeature.reconcileReload = originalReload;
+        outer.classList.remove('closedDrawer');
+        mod.els.drawerIcon.classList.remove('up');
+        mod.stopStatusRefresh();
+    }
+    delete ctx.chatMetadata;
+});
+
+test('plugin initialization runs a single idempotent reconcileReload when the current chat is already loaded', async () => {
+    const { buildSourceIdentity } = await import(
+        pathToFileURL(path.join(__dirname, '..', 'ui', 'memory', 'source-identity.mjs')).href
+    );
+    const identity = await buildSourceIdentity({
+        messageid: 0,
+        text: '位移后的摘要来源',
+        isUser: false,
+    });
+    const metadata = {
+        apercus_memory: {
+            schema: 1,
+            epoch: 1,
+            entries: [uiEntry('1-1', 1, 0, true, {
+                sources: [{
+                    messageid: 0,
+                    hash: identity.source.hash,
+                    role: 'assistant',
+                    hiddenByMemory: true,
+                }],
+            })],
+            config: uiMemoryConfig(),
+        },
+    };
+    const chat = [
+        { name: 'Assistant', is_user: false, is_system: false, mes: '别的楼层一', extra: {} },
+        { name: 'Assistant', is_user: false, is_system: false, mes: '别的楼层二', extra: {} },
+        { name: 'Assistant', is_user: false, is_system: true, mes: '位移后的摘要来源', extra: {} },
+    ];
+    const previousCtx = ctx;
+    const freshCtx = makeCtx();
+    freshCtx.chatId = 'chat-init-loaded';
+    freshCtx.chat = chat;
+    freshCtx.chatMetadata = metadata;
+    freshCtx.characterId = 0;
+    freshCtx.characters = [{ avatar: 'char-a.png', name: 'char-a' }];
+    ctx = freshCtx;
+    const beforeCalls = metadataCalls.length;
+    const fresh = await loadUiModule();
+    try {
+        fresh.init();
+        assert.ok(
+            await waitFor(() => metadata.apercus_memory.entries[0].status === 'stale', 300),
+            'loaded chat initialization runs reconcileReload without CHAT_LOADED',
+        );
+        assert.equal(metadata.apercus_memory.entries[0].rev, 2);
+        assert.equal(metadataCalls.length, beforeCalls + 1);
+        const second = await fresh.memoryFeature.reconcileReload();
+        assert.equal(second.ok, true);
+        assert.equal(second.changed, false, 'initialization reconcile is idempotent');
+        assert.equal(metadata.apercus_memory.entries[0].rev, 2);
+        assert.equal(metadataCalls.length, beforeCalls + 1);
+    } finally {
+        fresh.cleanupTimers();
+        ctx = previousCtx;
+    }
+});
+
+test('plugin initialization waits for CHAT_LOADED when no chat is loaded yet', async () => {
+    const { buildSourceIdentity } = await import(
+        pathToFileURL(path.join(__dirname, '..', 'ui', 'memory', 'source-identity.mjs')).href
+    );
+    const identity = await buildSourceIdentity({
+        messageid: 0,
+        text: '位移后的摘要来源',
+        isUser: false,
+    });
+    const metadata = {
+        apercus_memory: {
+            schema: 1,
+            epoch: 1,
+            entries: [uiEntry('1-1', 1, 0, true, {
+                sources: [{
+                    messageid: 0,
+                    hash: identity.source.hash,
+                    role: 'assistant',
+                    hiddenByMemory: true,
+                }],
+            })],
+            config: uiMemoryConfig(),
+        },
+    };
+    const chat = [
+        { name: 'Assistant', is_user: false, is_system: false, mes: '别的楼层一', extra: {} },
+        { name: 'Assistant', is_user: false, is_system: false, mes: '别的楼层二', extra: {} },
+        { name: 'Assistant', is_user: false, is_system: true, mes: '位移后的摘要来源', extra: {} },
+    ];
+    const previousCtx = ctx;
+    const freshCtx = makeCtx();
+    freshCtx.chatId = '';
+    freshCtx.chat = [];
+    freshCtx.chatMetadata = metadata;
+    freshCtx.characterId = 0;
+    freshCtx.characters = [{ avatar: 'char-a.png', name: 'char-a' }];
+    ctx = freshCtx;
+    const beforeCalls = metadataCalls.length;
+    const fresh = await loadUiModule();
+    try {
+        fresh.init();
+        await settle();
+        await new Promise((resolve) => setTimeout(resolve, 10));
+        await settle();
+        assert.equal(metadata.apercus_memory.entries[0].status, 'ok');
+        assert.equal(metadata.apercus_memory.entries[0].rev, 1);
+        assert.equal(metadataCalls.length, beforeCalls, 'unloaded initialization does not reconcile');
+        freshCtx.chatId = 'chat-init-unloaded';
+        freshCtx.chat = chat;
+        await fire('chat_loaded');
+        assert.ok(
+            await waitFor(() => metadata.apercus_memory.entries[0].status === 'stale', 300),
+            'CHAT_LOADED performs the initial reconcile after a later load',
+        );
+        assert.equal(metadata.apercus_memory.entries[0].rev, 2);
+    } finally {
+        fresh.cleanupTimers();
+        ctx = previousCtx;
+    }
+});
+
+test('plugin initialization after refresh clears a persisted searching recall via the metadata writer', async () => {
+    const metadata = {
+        apercus_memory: {
+            schema: 1,
+            epoch: 2,
+            entries: [],
+            recall: {
+                status: 'searching',
+                requestId: 'r-refresh',
+                epoch: 2,
+                matches: [],
+                consumed: false,
+            },
+            config: uiMemoryConfig(),
+        },
+    };
+    const previousCtx = ctx;
+    const freshCtx = makeCtx();
+    freshCtx.chatId = 'chat-init-recall';
+    freshCtx.chat = [{ name: 'Assistant', is_user: false, is_system: false, mes: '已加载楼层', extra: {} }];
+    freshCtx.chatMetadata = metadata;
+    freshCtx.characterId = 0;
+    freshCtx.characters = [{ avatar: 'char-a.png', name: 'char-a' }];
+    ctx = freshCtx;
+    const beforeCalls = metadataCalls.length;
+    const fresh = await loadUiModule();
+    try {
+        fresh.init();
+        assert.ok(
+            await waitFor(() => metadata.apercus_memory.recall
+                && metadata.apercus_memory.recall.status === 'empty', 300),
+            'loaded initialization invalidates a persisted searching recall',
+        );
+        assert.equal(metadata.apercus_memory.recall.consumed, true);
+        assert.deepEqual(metadata.apercus_memory.recall.matches, []);
+        assert.equal(metadata.apercus_memory.epoch, 2, 'refresh recovery keeps the stored epoch');
+        assert.equal(metadataCalls.length, beforeCalls + 1, 'recall invalidation is persisted through the writer');
+    } finally {
+        fresh.cleanupTimers();
+        ctx = previousCtx;
+    }
 });

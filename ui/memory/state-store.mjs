@@ -19,6 +19,64 @@ import { guardStateWriteback } from './state-analysis.mjs';
 
 export const MEMORY_KEY = 'apercus_memory';
 export const STATE_KEY = 'apercus_state';
+
+/**
+ * Snapshot the two implemented namespaces exactly as they are now so a caller
+ * can pass them back as the metadata writer's `expectedBase` after awaiting.
+ * Absent namespaces stay absent; cloning failures return null.
+ */
+export function snapshotExpectedBase(metadata) {
+    if (!isPlainObject(metadata)) return null;
+    const expected = {};
+    for (const key of [MEMORY_KEY, STATE_KEY]) {
+        if (!Object.prototype.hasOwnProperty.call(metadata, key) || metadata[key] === undefined) continue;
+        try {
+            expected[key] = structuredClone(metadata[key]);
+        } catch {
+            return null;
+        }
+    }
+    return expected;
+}
+
+function sameExpectedValue(left, right) {
+    if (left === right) return true;
+    if (typeof left === 'number' && typeof right === 'number'
+        && Number.isNaN(left) && Number.isNaN(right)) return true;
+    if (Array.isArray(left) || Array.isArray(right)) {
+        if (!Array.isArray(left) || !Array.isArray(right) || left.length !== right.length) return false;
+        for (let index = 0; index < left.length; index += 1) {
+            if (!sameExpectedValue(left[index], right[index])) return false;
+        }
+        return true;
+    }
+    if (!isPlainObject(left) || !isPlainObject(right)) return false;
+    const leftKeys = Object.keys(left);
+    const rightKeys = Object.keys(right);
+    if (leftKeys.length !== rightKeys.length) return false;
+    for (const key of leftKeys) {
+        if (!Object.prototype.hasOwnProperty.call(right, key)) return false;
+        if (!sameExpectedValue(left[key], right[key])) return false;
+    }
+    return true;
+}
+
+/**
+ * Whether the live metadata namespaces still equal an expectedBase snapshot.
+ * Used by callers that must avoid side effects before the writer's own guard.
+ */
+export function expectedBaseMatches(metadata, expectedBase) {
+    if (!isPlainObject(metadata) || !isPlainObject(expectedBase)) return false;
+    for (const key of [MEMORY_KEY, STATE_KEY]) {
+        const had = Object.prototype.hasOwnProperty.call(metadata, key) && metadata[key] !== undefined;
+        const expectedHad = Object.prototype.hasOwnProperty.call(expectedBase, key)
+            && expectedBase[key] !== undefined;
+        if (had !== expectedHad) return false;
+        if (had && !sameExpectedValue(metadata[key], expectedBase[key])) return false;
+    }
+    return true;
+}
+
 // `history` keeps only its last entries.
 export const STATE_HISTORY_MAX = 20;
 

@@ -215,3 +215,74 @@ test('invalid input fails closed instead of producing a plan', () => {
         { ok: false, reason: 'message_0_invalid' },
     );
 });
+
+test('effectiveRecallTokens follows the §4.5 formula and fixed 512 margin', () => {
+    const base = {
+        contextTokenBudget: 1524,
+        fixedTokens: 400,
+        historyTokens: 100,
+        draftTokens: 512,
+        maxInjectTokens: 1000,
+    };
+    // 1524 - 400 - 100 - 512 - 512 = 0: zero headroom injects nothing.
+    assert.deepEqual(B.effectiveRecallTokens(base), {
+        ok: true,
+        tokens: 0,
+        remainingTokens: 0,
+        cappedByMaxInjectTokens: false,
+    });
+    // Over-budget clamps the remaining tokens to zero, never negative.
+    assert.equal(B.effectiveRecallTokens({ ...base, contextTokenBudget: 1000 }).tokens, 0);
+    // Insufficient headroom keeps the exact remaining value for planning.
+    assert.deepEqual(B.effectiveRecallTokens({ ...base, contextTokenBudget: 1574 }), {
+        ok: true,
+        tokens: 50,
+        remainingTokens: 50,
+        cappedByMaxInjectTokens: false,
+    });
+    // Exactly maxInjectTokens is not capped.
+    const exactCap = B.effectiveRecallTokens({
+        ...base,
+        contextTokenBudget: 1524 + 1000,
+    });
+    assert.deepEqual(exactCap, {
+        ok: true,
+        tokens: 1000,
+        remainingTokens: 1000,
+        cappedByMaxInjectTokens: false,
+    });
+    // Headroom above maxInjectTokens is capped and flagged.
+    const overCap = B.effectiveRecallTokens({
+        ...base,
+        contextTokenBudget: 1524 + 1200,
+    });
+    assert.deepEqual(overCap, {
+        ok: true,
+        tokens: 1000,
+        remainingTokens: 1200,
+        cappedByMaxInjectTokens: true,
+    });
+    // A larger draft reduces the ceiling one-for-one after the 512 margin.
+    const withDraft = B.effectiveRecallTokens({
+        ...base,
+        contextTokenBudget: 2024,
+        draftTokens: 800,
+    });
+    assert.equal(withDraft.tokens, 2024 - 400 - 100 - 800 - 512);
+});
+
+test('effectiveRecallTokens rejects missing or invalid components', () => {
+    const base = {
+        contextTokenBudget: 63000,
+        fixedTokens: 1000,
+        historyTokens: 2000,
+        draftTokens: 512,
+        maxInjectTokens: 24000,
+    };
+    assert.deepEqual(B.effectiveRecallTokens(null), { ok: false, reason: 'input_invalid' });
+    assert.equal(B.effectiveRecallTokens({ ...base, contextTokenBudget: 0 }).reason, 'contextTokenBudget_invalid');
+    assert.equal(B.effectiveRecallTokens({ ...base, maxInjectTokens: 0 }).reason, 'maxInjectTokens_invalid');
+    assert.equal(B.effectiveRecallTokens({ ...base, fixedTokens: -1 }).reason, 'fixedTokens_invalid');
+    assert.equal(B.effectiveRecallTokens({ ...base, historyTokens: undefined }).reason, 'historyTokens_invalid');
+    assert.equal(B.effectiveRecallTokens({ ...base, draftTokens: 1.5 }).reason, 'draftTokens_invalid');
+});

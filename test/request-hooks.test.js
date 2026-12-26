@@ -23,6 +23,7 @@ const OK_COUNT = {
     json: {
         status: 'ok',
         model: 'model-a',
+        source: 'gateway',
         total: 18342,
         accuracy: 'exact',
         scope: 'request',
@@ -71,6 +72,7 @@ test('count: posts {model, messages} to /memory/count and projects the ok answer
     assert.deepEqual(count, {
         status: 'ok',
         model: 'model-a',
+        source: 'gateway',
         total: 18342,
         accuracy: 'exact',
         scope: 'request',
@@ -166,60 +168,73 @@ test('count: keeps bound and converted only when the server gives them', async (
     assert.deepEqual(count.tokenizer, { id: '', family: '', encoding: '', version: '' });
 });
 
-test('count: values the server should not send fall to the conservative side', async () => {
-    const request = transport({
-        '/memory/count': {
-            ok: true,
-            status: 200,
-            json: {
-                status: 'ok', total: 7, accuracy: 'perfect', scope: 'request',
-                countedBy: 7, bound: 'sideways', converted: 'yes',
-            },
-        },
-    });
-    const count = await hooks(request).countRequestTokens(REQUEST);
-    assert.deepEqual(count, {
-        status: 'ok',
-        model: 'model-a',
-        total: 7,
-        accuracy: 'rough',
-        tokenizer: { id: '', family: '', encoding: '', version: '' },
-        countedBy: 'unknown',
-        scope: 'request',
-    });
+test('count: unknown or missing accuracy and non-request scope fail as count_invalid_response', async () => {
+    const invalidPayloads = [
+        { status: 'ok', total: 7, accuracy: 'perfect', scope: 'request' },
+        { status: 'ok', total: 7, scope: 'request' },
+        { status: 'ok', total: 7, accuracy: 'exact', scope: 'text' },
+        { status: 'ok', total: 7, accuracy: 'exact' },
+        { status: 'ok', total: 7, accuracy: 'wild', scope: 'whole', countedBy: 7, bound: 'sideways', converted: 'yes' },
+    ];
+    for (const json of invalidPayloads) {
+        const result = await hooks(transport({
+            '/memory/count': { ok: true, status: 200, json },
+        })).countRequestTokens(REQUEST);
+        assert.deepEqual(result, { status: 'unavailable', reason: 'count_invalid_response' }, JSON.stringify(json));
+    }
 });
 
-test('count: a text-only count is not a request count; auto falls back to bytes, gateway stays unavailable', async () => {
+test('count: countedBy is omitted when missing or invalid instead of forging unknown', async () => {
+    for (const extra of [{}, { countedBy: 7 }, { countedBy: '' }]) {
+        const request = transport({
+            '/memory/count': {
+                ok: true,
+                status: 200,
+                json: {
+                    status: 'ok',
+                    total: 7,
+                    accuracy: 'exact',
+                    scope: 'request',
+                    tokenizer: {},
+                    ...extra,
+                },
+            },
+        });
+        const count = await hooks(request).countRequestTokens(REQUEST);
+        assert.equal(count.status, 'ok', JSON.stringify(extra));
+        assert.equal(count.source, 'gateway');
+        assert.equal(Object.hasOwn(count, 'countedBy'), false, JSON.stringify(extra));
+    }
+});
+
+test('count: a text-only count is not a request count; explicit bytes stays diagnostic and never calls the gateway', async () => {
     const textOnly = {
         ok: true,
         status: 200,
         json: { status: 'ok', total: 7, accuracy: 'exact', scope: 'text', countedBy: 'official_count' },
     };
-    const auto = await hooks(transport({ '/memory/count': textOnly })).countRequestTokens(REQUEST);
-    assert.equal(auto.status, 'ok');
-    assert.equal(auto.accuracy, 'rough');
-    assert.equal(auto.countedBy, 'bytes');
-    assert.equal(auto.scope, 'request');
-    assert.equal(auto.tokenizer, E.BYTES_TOKENIZER);
+    const gateway = await hooks(transport({ '/memory/count': textOnly })).countRequestTokens(REQUEST);
+    assert.deepEqual(gateway, { status: 'unavailable', reason: 'count_invalid_response' });
 
-    const forced = await hooks(transport({ '/memory/count': textOnly }))
-        .countRequestTokens(REQUEST, { source: 'gateway' });
-    assert.deepEqual(forced, { status: 'unavailable', reason: 'scope_unavailable' });
+    const bytesTransport = transport({ '/memory/count': textOnly });
+    const bytes = await hooks(bytesTransport).countRequestTokens(REQUEST, { source: 'bytes' });
+    assert.equal(bytes.status, 'ok');
+    assert.equal(bytes.source, 'bytes');
+    assert.equal(bytes.accuracy, 'rough');
+    assert.equal(bytes.scope, 'request');
+    assert.equal(bytes.tokenizer, E.BYTES_TOKENIZER);
+    assert.equal(Object.hasOwn(bytes, 'countedBy'), false);
+    assert.equal(bytesTransport.calls.length, 0);
 });
 
-test('count: under auto a failed gateway falls back to a rough bytes result; source gateway stays unavailable', async () => {
+test('count: a failed gateway stays unavailable; explicit bytes is diagnostic and never calls the gateway', async () => {
     const failure = {
         ok: true,
         status: 200,
         json: { status: 'unavailable', model: 'model-a', reason: 'count_unsupported' },
     };
-    const auto = await hooks(transport({ '/memory/count': failure })).countRequestTokens(REQUEST);
-    assert.equal(auto.status, 'ok');
-    assert.equal(auto.accuracy, 'rough');
-    assert.equal(auto.countedBy, 'bytes');
-    assert.equal(auto.scope, 'request');
-    assert.equal(auto.model, 'model-a');
-    assert.equal(auto.tokenizer, E.BYTES_TOKENIZER);
+    const defaultSource = await hooks(transport({ '/memory/count': failure })).countRequestTokens(REQUEST);
+    assert.deepEqual(defaultSource, { status: 'unavailable', reason: 'count_unsupported' });
 
     const forced = await hooks(transport({ '/memory/count': failure }))
         .countRequestTokens(REQUEST, { source: 'gateway' });
@@ -228,7 +243,10 @@ test('count: under auto a failed gateway falls back to a rough bytes result; sou
     const bytesOnly = transport({ '/memory/count': OK_COUNT });
     const result = await hooks(bytesOnly).countRequestTokens(REQUEST, { source: 'bytes' });
     assert.equal(result.status, 'ok');
+    assert.equal(result.source, 'bytes');
     assert.equal(result.accuracy, 'rough');
+    assert.equal(result.tokenizer, E.BYTES_TOKENIZER);
+    assert.equal(Object.hasOwn(result, 'countedBy'), false);
     assert.equal(bytesOnly.calls.length, 0);
 });
 
@@ -436,10 +454,9 @@ test('count: the login-invalid handler runs only for failed requests, and its ow
     assert.equal(seen.length, 1);
     assert.equal(seen[0], conflict);
 
-    // Under auto the failure is still reported before the bytes fallback.
-    const fallback = await hooks(transport({ '/memory/count': conflict }), { onLoginInvalid }).countRequestTokens(REQUEST);
-    assert.equal(fallback.status, 'ok');
-    assert.equal(fallback.accuracy, 'rough');
+    // The default background source is still gateway, so the failure is reported.
+    const defaultFailure = await hooks(transport({ '/memory/count': conflict }), { onLoginInvalid }).countRequestTokens(REQUEST);
+    assert.deepEqual(defaultFailure, { status: 'unavailable', reason: 'not_connected' });
     assert.equal(seen.length, 2);
 
     const exploding = await hooks(transport({ '/memory/count': conflict }), {

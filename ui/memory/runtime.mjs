@@ -26,6 +26,9 @@ import { stripRecallTags } from './tag-codec.mjs';
 import { stripRecallTagsFromMessage } from './tags.mjs';
 import { renderRecallSearchingBlock } from './recall-prompt.mjs';
 
+// Cleanup and lifecycle events stay required. Only pure observation events
+// (CHAT_COMPLETION_PROMPT_READY, GENERATE_AFTER_DATA,
+// CHAT_COMPLETION_SETTINGS_READY) may be absent on an unmatched host schema.
 const REQUIRED_EVENT_KEYS = [
     'STREAM_TOKEN_RECEIVED',
     'MESSAGE_SENT',
@@ -42,6 +45,29 @@ const REQUIRED_EVENT_KEYS = [
 
 function hasRecallTagLike(text) {
     return typeof text === 'string' && stripRecallTags(text) !== text;
+}
+
+function sameRecallValue(left, right) {
+    if (left === right) return true;
+    if (typeof left === 'number' && typeof right === 'number'
+        && Number.isNaN(left) && Number.isNaN(right)) return true;
+    if (Array.isArray(left) || Array.isArray(right)) {
+        if (!Array.isArray(left) || !Array.isArray(right) || left.length !== right.length) return false;
+        for (let index = 0; index < left.length; index += 1) {
+            if (!sameRecallValue(left[index], right[index])) return false;
+        }
+        return true;
+    }
+    if (!left || typeof left !== 'object' || Array.isArray(left)
+        || !right || typeof right !== 'object' || Array.isArray(right)) return false;
+    const leftKeys = Object.keys(left);
+    const rightKeys = Object.keys(right);
+    if (leftKeys.length !== rightKeys.length) return false;
+    for (const key of leftKeys) {
+        if (!Object.prototype.hasOwnProperty.call(right, key)) return false;
+        if (!sameRecallValue(left[key], right[key])) return false;
+    }
+    return true;
 }
 
 function messageNeedsTagStrip(message) {
@@ -102,12 +128,13 @@ export function createMemoryRuntime({ st, providers }) {
     let lastPopFinished = false;
     let lastFinishKind = null;
     let handledFinalMessageId = null;
+    let calibrationDryRun = false;
     // Recall change injected at MESSAGE_SENT but not yet persisted: it is only
     // committed once the request is actually assembled, and restored if the
     // generation is abandoned (/send, interrupted command, zero-member group).
     let pendingRecall = null;
     const requestReadyEvents = ['CHAT_COMPLETION_PROMPT_READY', 'GENERATE_AFTER_COMBINE_PROMPTS']
-        .filter((name) => st.eventTypes[name]);
+        .filter((name) => typeof st.eventTypes[name] === 'string' && st.eventTypes[name].length > 0);
 
     function currentGeneration() {
         return generationStack[generationStack.length - 1] ?? null;
@@ -139,6 +166,18 @@ export function createMemoryRuntime({ st, providers }) {
     async function getRecall() {
         const recall = await providers.getRecall({ chatId: st.getChatId() });
         return recall ?? null;
+    }
+
+    async function messageContextMatches(identity) {
+        try {
+            if (st.getChatId() !== identity.chatId) return false;
+            if (st.getChat() !== identity.chat) return false;
+            if (await getEpoch() !== identity.epoch) return false;
+            const recall = await getRecall();
+            return sameRecallValue(recall, identity.recall);
+        } catch {
+            return false;
+        }
     }
 
     // Provider storage failures must never break the ST generation pipeline:
@@ -252,7 +291,23 @@ export function createMemoryRuntime({ st, providers }) {
         await stripAndSyncMessage(chat.length - 1);
     }
 
+    function notifyProvider(name, ...args) {
+        if (typeof providers[name] !== 'function') return;
+        try {
+            providers[name](...args);
+        } catch {
+            // Late observers (counting/calibration) never break ST events.
+        }
+    }
+
     async function onGenerationStarted(type, options = {}, dryRun = false) {
+        // Calibration dry-run is plugin-owned: do not notify the observer
+        // (it must not clear a real-generation permit) and leave mounted
+        // state/recall prompts and the active round untouched.
+        if (dryRun === true && calibrationDryRun) return;
+        // Synchronous and raw: fetch observation must arm or disarm before any
+        // async recall work yields to another event.
+        notifyProvider('onGenerationStarted', type, options, dryRun);
         const mode = type === undefined ? 'normal' : type;
         const automaticTrigger = Boolean(options && options.automatic_trigger === true);
         const dry = dryRun === true;
@@ -316,6 +371,7 @@ export function createMemoryRuntime({ st, providers }) {
 
     async function onMessageSent(messageId) {
         const chat = st.getChat();
+        const chatId = st.getChatId();
         const message = Array.isArray(chat) && Number.isInteger(messageId) ? chat[messageId] : null;
         const isUser = Boolean(message && message.is_user === true);
         if (!isUser) return;
@@ -328,13 +384,20 @@ export function createMemoryRuntime({ st, providers }) {
         } catch {
             return;
         }
-        const chatId = st.getChatId();
+        if (st.getChat() !== chat || st.getChatId() !== chatId) return;
+        const identity = { chatId, chat, epoch, recall };
         let recallBlock = null;
         let recallUnavailable = false;
         if (canInjectRecall(recall, epoch)) {
             try {
                 const built = await providers.buildRecallBlock({ chat, chatId, recall, epoch });
-                if (typeof built === 'string') {
+                // The block was built against this chat/epoch/recall. If any
+                // of them moved while pending, leave the stored recall alone.
+                if (!(await messageContextMatches(identity))) return;
+                if (built && typeof built === 'object'
+                    && (built.stale === true || built.reason === 'context_changed')) {
+                    recallUnavailable = true;
+                } else if (typeof built === 'string') {
                     recallBlock = built;
                 } else if (built && typeof built === 'object' && 'block' in built) {
                     if (typeof built.block === 'string') recallBlock = built.block;
@@ -349,7 +412,9 @@ export function createMemoryRuntime({ st, providers }) {
                 recallUnavailable = true;
             }
         }
+        if (!(await messageContextMatches(identity))) return;
         const stateBlocks = await getStateBlocks();
+        if (!(await messageContextMatches(identity))) return;
         const result = handleUserMessage(injectionState, {
             isUser,
             epoch,
@@ -392,6 +457,18 @@ export function createMemoryRuntime({ st, providers }) {
         // generations and dry runs must not consume it.
         if (!pendingRecall || currentGeneration() !== pendingRecall.generation) return;
         await persistPendingRecall();
+    }
+
+    function onCompletionPromptReady(...args) {
+        notifyProvider('onCompletionPromptReady', ...args);
+    }
+
+    function onGenerateAfterData(...args) {
+        notifyProvider('onGenerateAfterData', ...args);
+    }
+
+    function onCompletionSettingsReady(generateData) {
+        notifyProvider('onCompletionSettingsReady', generateData);
     }
 
     async function maybeDispatchRecall(text) {
@@ -487,6 +564,7 @@ export function createMemoryRuntime({ st, providers }) {
     async function finishGeneration(kind) {
         if (kind === 'stopped' && lastPopFinished && lastFinishKind === 'ended') return;
         const finishing = generationStack.pop() ?? null;
+        notifyProvider('onGenerationFinished', kind, { dryRun: finishing ? finishing.dryRun === true : false });
         if (!finishing && lastPopFinished) return;
         if (finishing) {
             lastPopFinished = true;
@@ -518,6 +596,7 @@ export function createMemoryRuntime({ st, providers }) {
     }
 
     async function onGenerationEnded() {
+        if (calibrationDryRun) return;
         // A stopped generation can end before MESSAGE_RECEIVED: capture its
         // tag before stripping, or the marker would vanish undispatched.
         await captureLatestTag();
@@ -526,12 +605,15 @@ export function createMemoryRuntime({ st, providers }) {
     }
 
     async function onGenerationStopped() {
+        if (calibrationDryRun) return;
         await captureLatestTag();
         await stripLatestMessage();
         await finishGeneration('stopped');
     }
 
     async function onGroupWrapperFinished() {
+        if (calibrationDryRun) return;
+        notifyProvider('onGenerationFinished', 'group_finished');
         const top = generationStack[generationStack.length - 1] ?? null;
         // The whole wrapper round is over: restore any pending recall
         // regardless of which member generation owns it.
@@ -569,7 +651,9 @@ export function createMemoryRuntime({ st, providers }) {
     }
 
     function on(name, handler) {
-        st.eventSource.on(st.eventTypes[name], handler);
+        const eventType = st.eventTypes[name];
+        if (typeof eventType !== 'string' || eventType.length === 0) return;
+        st.eventSource.on(eventType, handler);
     }
 
     return {
@@ -588,10 +672,16 @@ export function createMemoryRuntime({ st, providers }) {
             on('CHAT_CHANGED', onChatReset);
             on('CHAT_LOADED', onChatReset);
             for (const name of requestReadyEvents) on(name, onRequestReady);
+            on('CHAT_COMPLETION_PROMPT_READY', onCompletionPromptReady);
+            on('GENERATE_AFTER_DATA', onGenerateAfterData);
+            on('CHAT_COMPLETION_SETTINGS_READY', onCompletionSettingsReady);
             await scanAllMessagesForTags();
         },
         getInjectionState() {
             return injectionState;
+        },
+        setCalibrationDryRun(active) {
+            calibrationDryRun = active === true;
         },
     };
 }
