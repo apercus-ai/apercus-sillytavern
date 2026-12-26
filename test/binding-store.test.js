@@ -82,6 +82,9 @@ test('parse round-trips a valid envelope and freezes the result', () => {
         customKeys: [],
         // RECORD 未带代际（老信封形态）：解析给空串，表示「还没铸过」。
         authGeneration: '',
+        attemptId: '',
+        releasedAttempts: [],
+        relayOwnership: null,
     });
     assert.equal(Object.isFrozen(parsed), true);
 });
@@ -106,7 +109,7 @@ test('parse is strict about version and every field', () => {
     assert.notEqual(parseBindingRecord(valid), null);
 });
 
-test('unknown extra fields never leak through the parsed record', () => {
+test('unknown extra fields fail closed under the closed envelope schema', () => {
     const parsed = parseBindingRecord(JSON.stringify({
         version: 1,
         login_credential: 'cred',
@@ -114,12 +117,7 @@ test('unknown extra fields never leak through the parsed record', () => {
         username: 'alice',
         secret_note: 'must-not-survive',
     }));
-    // 投影只含已知字段（authGeneration 是新增的已知字段，同样必须在列）。
-    assert.deepEqual(
-        Object.keys(parsed),
-        ['loginCredential', 'key', 'username', 'customKeys', 'authGeneration'],
-    );
-    assert.equal(parsed.secret_note, undefined);
+    assert.equal(parsed, null);
 });
 
 test('custom_keys is optional, strictly validated, deduplicated on write, capped at 8 (F2)', () => {
@@ -175,4 +173,94 @@ test('normalizeCustomKeys is the lenient core-side normalizer', () => {
     assert.deepEqual(normalizeCustomKeys(['a', 'a', 'b']), ['a', 'b']);
     assert.equal(normalizeCustomKeys(['a\nb']), null);
     assert.equal(normalizeCustomKeys(Array.from({ length: 9 }, (_, index) => `k${index}`)), null);
+});
+
+test('released_attempts is optional, strictly validated, bounded, and round-trips', () => {
+    const legacy = parseBindingRecord(JSON.stringify({
+        version: 1,
+        login_credential: 'cred',
+        key: 'key',
+        username: 'alice',
+    }));
+    assert.deepEqual(legacy.releasedAttempts, []);
+
+    const serialized = serializeBindingRecord({
+        ...RECORD,
+        releasedAttempts: ['attempt_A-1', 'attempt_B-2', 'attempt_A-1'],
+    });
+    assert.deepEqual(JSON.parse(serialized).released_attempts, ['attempt_A-1', 'attempt_B-2']);
+    assert.deepEqual(parseBindingRecord(serialized).releasedAttempts, ['attempt_A-1', 'attempt_B-2']);
+
+    const many = Array.from({ length: 40 }, (_, index) => `attempt_${index}`);
+    const trimmed = JSON.parse(serializeBindingRecord({ ...RECORD, releasedAttempts: many }))
+        .released_attempts;
+    assert.equal(trimmed.length, 32);
+    assert.equal(trimmed[0], 'attempt_8');
+    assert.equal(trimmed[31], 'attempt_39');
+
+    for (const releasedAttempts of [
+        'nope',
+        [42],
+        ['bad token'],
+        ['a'.repeat(129)],
+    ]) {
+        assert.equal(serializeBindingRecord({ ...RECORD, releasedAttempts }), null,
+            JSON.stringify(releasedAttempts));
+    }
+    for (const releasedAttempts of [
+        'nope',
+        [42],
+        ['bad token'],
+        ['attempt_A', 'attempt_A'],
+        Array.from({ length: 33 }, (_, index) => `attempt_${index}`),
+    ]) {
+        assert.equal(parseBindingRecord(JSON.stringify({
+            version: 1,
+            login_credential: 'cred',
+            key: 'key',
+            username: 'alice',
+            released_attempts: releasedAttempts,
+        })), null, JSON.stringify(releasedAttempts));
+    }
+    // 空数组与缺省序列化等价。
+    assert.equal(serializeBindingRecord({ ...RECORD, releasedAttempts: [] }),
+        serializeBindingRecord(RECORD));
+});
+
+test('released_attempts truncation never evicts the current attempt_id tombstone', () => {
+    const others = Array.from({ length: 40 }, (_, index) => `attempt_other_${index}`);
+    const serialized = serializeBindingRecord({
+        ...RECORD,
+        attemptId: 'attempt_current',
+        releasedAttempts: ['attempt_current', ...others],
+    });
+    const parsed = JSON.parse(serialized);
+    assert.equal(parsed.released_attempts.length, 32);
+    assert.equal(parsed.released_attempts.includes('attempt_current'), true);
+    assert.equal(parsed.released_attempts.includes('attempt_other_39'), true);
+    assert.equal(parsed.released_attempts.includes('attempt_other_0'), false);
+    assert.deepEqual(parseBindingRecord(serialized).releasedAttempts, parsed.released_attempts);
+});
+
+test('attempt_id is optional, strictly validated, and round-trips through the envelope', () => {
+    const serialized = serializeBindingRecord({ ...RECORD, attemptId: 'attempt_A-1' });
+    assert.equal(JSON.parse(serialized).attempt_id, 'attempt_A-1');
+    const parsed = parseBindingRecord(serialized);
+    assert.equal(parsed.attemptId, 'attempt_A-1');
+    assert.equal(parseBindingRecord(JSON.stringify({
+        version: 1,
+        login_credential: 'cred',
+        key: 'key',
+        username: 'alice',
+    })).attemptId, '');
+    for (const attemptId of ['bad token', 'a'.repeat(129), 7, 'x\ny']) {
+        assert.equal(serializeBindingRecord({ ...RECORD, attemptId }), null, String(attemptId));
+        assert.equal(parseBindingRecord(JSON.stringify({
+            version: 1,
+            login_credential: 'cred',
+            key: 'key',
+            username: 'alice',
+            attempt_id: attemptId,
+        })), null, String(attemptId));
+    }
 });

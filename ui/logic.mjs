@@ -19,6 +19,13 @@
 export const PROTOCOLS = Object.freeze(['chat', 'responses', 'anthropic', 'image', 'tts', 'embedding', 'video']);
 export const MODALITIES = Object.freeze(['text', 'image', 'embedding', 'tts', 'video']);
 export const STATUS_PROTOCOLS = Object.freeze(['chat', 'anthropic', 'responses']);
+export const RELAY_FACES = Object.freeze(['responses', 'anthropic']);
+export const RELAY_ORIGIN = 'http://127.0.0.1:17861';
+export const RELAY_BASE_BY_FACE = Object.freeze({
+    anthropic: `${RELAY_ORIGIN}/anthropic/v1`,
+    responses: `${RELAY_ORIGIN}/responses/v1`,
+});
+export const RELAY_BASE_URLS = Object.freeze(RELAY_FACES.map((face) => RELAY_BASE_BY_FACE[face]));
 
 export const MAX_CATALOG_ITEMS = 500;
 // 与服务端上游读取上限（512 KiB）对齐；模型表现等查询响应投影后再到浏览器。
@@ -208,6 +215,36 @@ export function parseStatus(payload) {
         for (const face of STATUS_PROTOCOLS) protocols[face] = false;
     }
 
+    // relay 为可选能力发现字段：缺省视为中继不可用；存在但形状/取值不符
+    // 时整包判坏（fail-closed），不能把半坏的 face 列表当成可用面。
+    let relay = Object.freeze({
+        base_url: RELAY_ORIGIN,
+        faces: Object.freeze([]),
+        listening: null,
+    });
+    if (payload.relay !== undefined) {
+        if (!isPlainObject(payload.relay)) return { ok: false, reason: 'status_relay_invalid' };
+        if (payload.relay.base_url !== RELAY_ORIGIN) {
+            return { ok: false, reason: 'status_relay_invalid' };
+        }
+        if (!Array.isArray(payload.relay.faces)) return { ok: false, reason: 'status_relay_invalid' };
+        if (typeof payload.relay.listening !== 'boolean') {
+            return { ok: false, reason: 'status_relay_invalid' };
+        }
+        const faces = [];
+        for (const face of payload.relay.faces) {
+            if (typeof face !== 'string' || !RELAY_FACES.includes(face) || faces.includes(face)) {
+                return { ok: false, reason: 'status_relay_invalid' };
+            }
+            faces.push(face);
+        }
+        relay = Object.freeze({
+            base_url: RELAY_ORIGIN,
+            faces: Object.freeze(faces),
+            listening: payload.relay.listening,
+        });
+    }
+
     return {
         ok: true,
         value: Object.freeze({
@@ -225,6 +262,7 @@ export function parseStatus(payload) {
             // 空串＝「这次 /status 没给出代际」（老网关或尚未回填），不是错误。
             auth_generation: authGeneration,
             protocols: Object.freeze(protocols),
+            relay,
         }),
     };
 }
@@ -545,6 +583,112 @@ export function isModelSelectable(rawItem, bound) {
     return item.protocol_faces.includes('chat');
 }
 
+/**
+ * 协议面选择公式（docs/three-protocol-send.md §4.1/§4.10）：
+ * protocol_faces 含 chat → chat（不依赖中继）；否则取 protocol_faces 与
+ * status.relay.faces 的交集，优先级 chat > responses > anthropic。
+ * 模型声明了非 chat 面但中继不可用/未验证时保持禁用。
+ * @param {unknown} rawItem
+ * @param {ReturnType<typeof parseStatus>} status
+ */
+export function faceForModelChoice(rawItem, status) {
+    const item = normalizeModelChoice(rawItem);
+    if (item === null) return { face: null, disabled: true, reason: 'invalid_entry' };
+    if (item.protocol_faces.includes('chat')) {
+        return { face: 'chat', disabled: false, reason: null };
+    }
+    const relayFaces = status && status.ok === true && status.value && status.value.relay
+        && Array.isArray(status.value.relay.faces)
+        ? status.value.relay.faces
+        : [];
+    for (const face of RELAY_FACES) {
+        if (item.protocol_faces.includes(face) && relayFaces.includes(face)) {
+            return { face, disabled: false, reason: null };
+        }
+    }
+    const declared = RELAY_FACES.find((face) => item.protocol_faces.includes(face));
+    if (declared) return { face: declared, disabled: true, reason: `${declared}_not_available` };
+    return { face: null, disabled: true, reason: 'face_not_enabled' };
+}
+
+/** @param {unknown} rawItem @param {unknown} bound @param {ReturnType<typeof parseStatus>} status */
+export function isModelSelectableWithRelay(rawItem, bound, status) {
+    if (bound !== true) return false;
+    return !faceForModelChoice(rawItem, status).disabled;
+}
+
+export function relayBaseUrlForFace(face) {
+    return typeof face === 'string' && Object.hasOwn(RELAY_BASE_BY_FACE, face)
+        ? RELAY_BASE_BY_FACE[face]
+        : null;
+}
+
+/** 精确匹配插件写入的固定 relay base URL（不含尾斜杠/其他路径/端口）。 */
+export function isPluginRelayCustomUrl(value) {
+    return typeof value === 'string' && RELAY_BASE_URLS.includes(value);
+}
+
+export function faceForRelayBaseUrl(value) {
+    for (const face of RELAY_FACES) {
+        if (RELAY_BASE_BY_FACE[face] === value) return face;
+    }
+    return null;
+}
+
+/** 校验 /apply-model 非 chat prepare 响应（服务端求值，浏览器只核对固定常量）。 */
+export function validateRelayPrepareResult(payload, expectedModel, status, expectedAttemptId) {
+    if (!isPlainObject(payload) || payload.status !== 'prepared') {
+        return { ok: false, reason: 'prepare_response_invalid' };
+    }
+    if (payload.model !== expectedModel || typeof expectedModel !== 'string' || expectedModel.length === 0) {
+        return { ok: false, reason: 'prepare_model_mismatch' };
+    }
+    if (typeof payload.face !== 'string' || !RELAY_FACES.includes(payload.face)) {
+        return { ok: false, reason: 'prepare_face_invalid' };
+    }
+    const baseUrl = relayBaseUrlForFace(payload.face);
+    if (payload.base_url !== baseUrl) return { ok: false, reason: 'prepare_base_url_invalid' };
+    if (typeof payload.attempt_id !== 'string'
+        || !/^[A-Za-z0-9_-]{1,128}$/.test(payload.attempt_id)) {
+        return { ok: false, reason: 'prepare_attempt_invalid' };
+    }
+    if (typeof expectedAttemptId === 'string' && expectedAttemptId.length > 0
+        && payload.attempt_id !== expectedAttemptId) {
+        return { ok: false, reason: 'prepare_attempt_mismatch' };
+    }
+    if (!isPlainObject(payload.settings_snapshot)
+        || typeof payload.settings_snapshot.custom_url !== 'string'
+        || typeof payload.settings_snapshot.custom_model !== 'string') {
+        return { ok: false, reason: 'prepare_settings_snapshot_invalid' };
+    }
+    if (!isModelSelectableWithRelay({ name: expectedModel, protocol_faces: [payload.face] }, true, status)) {
+        return { ok: false, reason: 'prepare_face_unavailable' };
+    }
+    return {
+        ok: true,
+        face: payload.face,
+        baseUrl,
+        attemptId: payload.attempt_id,
+        settingsSnapshot: {
+            customUrl: payload.settings_snapshot.custom_url,
+            customModel: payload.settings_snapshot.custom_model,
+        },
+    };
+}
+
+/** 校验 /relay-sync 成功响应。 */
+export function validateRelaySyncResult(payload, expectedFace) {
+    if (!isPlainObject(payload) || payload.status !== 'synced') {
+        return { ok: false, reason: 'sync_response_invalid' };
+    }
+    if (payload.face !== expectedFace || typeof expectedFace !== 'string' || !RELAY_FACES.includes(expectedFace)) {
+        return { ok: false, reason: 'sync_face_mismatch' };
+    }
+    const baseUrl = relayBaseUrlForFace(expectedFace);
+    if (payload.base_url !== baseUrl) return { ok: false, reason: 'sync_base_url_invalid' };
+    return { ok: true, face: expectedFace, baseUrl };
+}
+
 // 模型表现（plugin /model-health 的六键投影）。与模型目录一样严格校验，但
 // 这里整包失败而不是跳过坏条目：成功率不能因单个坏字段变成推测数字。
 const HEALTH_SUCCESS_RATE = /^(0\.\d{2}|1\.00)$/;
@@ -744,6 +888,9 @@ export function stConnectionState(onlineStatus) {
 export function isNonGatewayCustomUrl(value) {
     if (value === undefined || value === null || value === '') return false;
     if (typeof value !== 'string') return true;
+    // 插件自有固定 relay 目标是合法目标：生成前/预设切换清理不得误删 relay
+    // credential；离开目标由 /release-custom-key 与预设钩子显式处理。
+    if (isPluginRelayCustomUrl(value)) return false;
     let url;
     try {
         url = new URL(value);

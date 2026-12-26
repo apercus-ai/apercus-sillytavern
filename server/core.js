@@ -17,8 +17,20 @@
 // 因此规划走数据面常量、连接/查询面走门户常量；全部为编译期常量，
 // 不接受请求方传入的 URL/Origin，也不读取请求头里的任何目标覆盖。
 
+const crypto = require('node:crypto');
 const { createGatewayClient } = require('./gateway-client');
-const { BINDING_NAMESPACE, normalizeCustomKeys, isValidBindingKey } = require('./binding-store');
+const {
+    BINDING_NAMESPACE, normalizeCustomKeys, isValidBindingKey, isValidAttemptId,
+} = require('./binding-store');
+const {
+    RELAY_ORIGIN,
+    VERIFIED_FACES,
+    RESPONSES_MOUNTED,
+    computeUsableFaces,
+    isKnownRelayBaseUrl,
+    relayTargetUrls,
+    settingsPreconditionsOk,
+} = require('./relay-config');
 
 const PORTAL_ORIGIN = 'https://gateway.apercus.ai';
 const DATA_ORIGIN = 'https://api.apercus.ai';
@@ -65,6 +77,12 @@ const DEFAULT_ALLOWED_HOSTS = Object.freeze(['localhost', '127.0.0.1', '::1']);
 // 硬闸下限会在网络抖动下偶发 429（连接期显示「暂不可用」后自恢复）。连接请求 TTL 15 分钟。
 const CONNECT_POLL_INTERVAL_MS = 5500;
 const CONNECT_TTL_MS = 15 * 60 * 1000;
+// prepare-only pending 的 stale 判定窗口：同进程内刚 prepare 的 pending 可能
+// 正在等浏览器保存 settings 后调用 /relay-sync，窗口内不得被另一标签的
+// /apply-model 当作 stale 清掉；进程重启后内存表为空，可直接恢复。
+const RELAY_STALE_PREPARE_MS = 60 * 1000;
+const RELEASE_CUSTOM_KEY_BODY_MAX = 1024;
+const RELAY_SYNC_BODY_MAX = 1024;
 
 const MESSAGE_STATUS = '网关 Pass 账户绑定尚未开放：网关授权与交付契约未完成，登录暂不可用。';
 const MESSAGE_PENDING = '等待网关网页授权完成。';
@@ -84,10 +102,16 @@ const MESSAGE_CUSTOM_WRITE_FAILED = '网关 key 未能写入酒馆 Custom 源，
 // 安全前置：ST 的 Custom provider 按请求体里的 custom_url 带 api_key_custom
 // 出站，写入前必须确认用户当前设置指向网关基址（详见 applyModelHandler）。
 const MESSAGE_CUSTOM_TARGET_NOT_GATEWAY = '酒馆 Custom URL 当前未指向网关基址（https://api.apercus.ai/v1），已拒绝写入网关 key；请先把 Custom URL 设回网关基址再试。';
+const MESSAGE_CUSTOM_SETTINGS_CHANGED = '酒馆 Custom 设置已被其他页面修改，本次模型接入未应用。';
+const MESSAGE_ATTEMPT_RELEASED = '本次模型接入已取消或已过期，请重新发起接入。';
 const MESSAGE_CUSTOM_WRITE_PARTIAL = '网关 key 的 Custom 源写入未完成，结果不确定；请重试，或退出登录清理后再试。';
 const MESSAGE_LOGOUT_LOCAL_CLEAR_FAILED = '退出登录时本地凭据清理失败；请重试，或到门户“退出所有酒馆插件”兜底。';
 const MESSAGE_HOST_NOT_ALLOWED = '请求 Host 不在允许列表。';
 const MESSAGE_BINDING_CONFLICT = '登录状态已变更，本次操作已取消，请重试。';
+const MESSAGE_RELAY_UNAVAILABLE = '本地中继不可用（固定端口未绑定或被占用），已拒绝非 chat 协议面操作。';
+const MESSAGE_RELAY_PRECONDITION = '当前 ST Custom 配置或模型状态不满足非 chat 中继接入前置条件。';
+const MESSAGE_RELAY_SYNC_FAILED = '中继凭据同步失败，结果不确定；请重试或退出登录清理。';
+const DEFAULT_RELAY_SYNC_RATE_LIMIT_PER_MINUTE = 30;
 // 账户摘要面的两条降级文案：403 是账号关系不可用（通行证没有该用户的绑定），
 // 503 是额度服务暂不可用。分开是给用户看的，不给调用方当账号状态预言机用。
 const MESSAGE_QUOTA_RELATION = '通行证账户关系不可用：请确认已在门户完成账户绑定，或联系管理员。';
@@ -195,11 +219,24 @@ function buildStatusBody(record, hasSession, invalid, invalidReason, loginLocalC
     return body;
 }
 
+function relayStatusRecordToken(record) {
+    if (!record) return '';
+    return JSON.stringify([
+        record.loginCredential,
+        record.key,
+        record.username,
+        record.authGeneration,
+        record.attemptId,
+        record.relayOwnership,
+    ]);
+}
+
 class GatewayError extends Error {
-    constructor(status, code, message) {
+    constructor(status, code, message, extra) {
         super(message);
         this.status = status;
         this.code = code;
+        this.extra = extra && typeof extra === 'object' ? { ...extra } : null;
     }
 }
 
@@ -207,7 +244,7 @@ function forbidden() { return new GatewayError(403, 'forbidden', MESSAGE_FORBIDD
 function unauthorized() { return new GatewayError(401, 'unauthorized', MESSAGE_FORBIDDEN); }
 function originForbidden() { return new GatewayError(403, 'origin_forbidden', MESSAGE_ORIGIN); }
 function hostNotAllowed() { return new GatewayError(403, 'host_not_allowed', MESSAGE_HOST_NOT_ALLOWED); }
-function bindingConflict() { return new GatewayError(409, 'not_connected', MESSAGE_BINDING_CONFLICT); }
+function bindingConflict(extra) { return new GatewayError(409, 'not_connected', MESSAGE_BINDING_CONFLICT, extra); }
 function invalidRequest() { return new GatewayError(422, 'invalid_request', MESSAGE_INVALID_REQUEST); }
 function invalidApplyModelRequest() { return new GatewayError(422, 'invalid_request', MESSAGE_APPLY_MODEL_INVALID); }
 function notConnected() { return new GatewayError(409, 'not_connected', MESSAGE_NOT_CONNECTED); }
@@ -216,9 +253,14 @@ function upstreamUnavailable() { return new GatewayError(502, 'upstream_unavaila
 function bindingInvalidated() { return new GatewayError(502, 'binding_invalidated', MESSAGE_BINDING_INVALIDATED); }
 function invalidResponse() { return new GatewayError(502, 'upstream_invalid_response', MESSAGE_INVALID); }
 function customSourceWriteFailed() { return new GatewayError(502, 'custom_source_write_failed', MESSAGE_CUSTOM_WRITE_FAILED); }
-function customTargetMismatch() { return new GatewayError(422, 'invalid_request', MESSAGE_CUSTOM_TARGET_NOT_GATEWAY); }
-function customSourceWritePartial() { return new GatewayError(502, 'custom_source_write_partial', MESSAGE_CUSTOM_WRITE_PARTIAL); }
+function customTargetMismatch(extra) { return new GatewayError(422, 'invalid_request', MESSAGE_CUSTOM_TARGET_NOT_GATEWAY, extra); }
+function customSettingsChanged(extra) { return new GatewayError(422, 'invalid_request', MESSAGE_CUSTOM_SETTINGS_CHANGED, extra); }
+function customSourceWritePartial(extra) { return new GatewayError(502, 'custom_source_write_partial', MESSAGE_CUSTOM_WRITE_PARTIAL, extra); }
+function attemptReleased() { return new GatewayError(409, 'not_connected', MESSAGE_ATTEMPT_RELEASED); }
 function logoutLocalClearFailed() { return new GatewayError(502, 'logout_local_clear_failed', MESSAGE_LOGOUT_LOCAL_CLEAR_FAILED); }
+function relayUnavailable() { return new GatewayError(503, 'relay_unavailable', MESSAGE_RELAY_UNAVAILABLE); }
+function relayPreconditionFailed(extra) { return new GatewayError(422, 'invalid_request', MESSAGE_RELAY_PRECONDITION, extra); }
+function relaySyncPartial(extra) { return new GatewayError(502, 'custom_source_write_partial', MESSAGE_RELAY_SYNC_FAILED, extra); }
 
 // cancel() 返回 Promise：流已 errored 时会以 stored error 拒绝，未处理的 rejection
 // 会击穿 ST 的 uncaughtException 处理器（exitProcess，整个 ST 退出）。统一走这里。
@@ -243,7 +285,10 @@ function sendJson(res, status, payload) {
 
 function sendError(res, error) {
     if (error instanceof GatewayError) {
-        sendJson(res, error.status, { error: { code: error.code, message: error.message } });
+        const payload = error.extra && typeof error.extra === 'object'
+            ? { ...error.extra, code: error.code, message: error.message }
+            : { code: error.code, message: error.message };
+        sendJson(res, error.status, { error: payload });
         return;
     }
     sendJson(res, 500, { error: { code: 'internal_error', message: MESSAGE_INTERNAL } });
@@ -330,12 +375,27 @@ function normalizeBinding(raw) {
 // secrets-binding 适配器）。key 一律过 normalizeBinding（长度上限、剔除控制
 // 字符）；custom_keys（插件写入过的 Custom key 历史）缺失 → []，非法 → null
 // （fail-closed：坏归属列表不当作清理依据）。任何不合格形态返回 null。
+// 已释放接入令牌列表：缺失/空数组等价；坏项或超上限按记录不可用处理
+// （与信封解析 fail-closed 口径一致），避免迟到请求绕过持久化墓碑。
+function normalizeReleasedAttempts(value) {
+    if (value === undefined || value === null) return [];
+    if (!Array.isArray(value) || value.length > 32) return null;
+    const seen = new Set();
+    const out = [];
+    for (const item of value) {
+        if (typeof item !== 'string' || !isValidAttemptId(item) || seen.has(item)) return null;
+        seen.add(item);
+        out.push(item);
+    }
+    return out;
+}
+
 function normalizeBindingRecord(raw) {
     if (raw === null || raw === undefined) return null;
     if (typeof raw === 'string') {
         const key = normalizeBinding(raw);
         return key
-            ? { key, loginCredential: null, username: null, customKeys: [], authGeneration: '' }
+            ? { key, loginCredential: null, username: null, customKeys: [], authGeneration: '', attemptId: '', releasedAttempts: [], relayOwnership: null }
             : null;
     }
     if (isPlainObject(raw)) {
@@ -355,9 +415,27 @@ function normalizeBindingRecord(raw) {
         const authGeneration = typeof raw.authGeneration === 'string'
             ? raw.authGeneration
             : '';
-        return { key, loginCredential, username, customKeys, authGeneration };
+        const attemptId = typeof raw.attemptId === 'string' && isValidAttemptId(raw.attemptId)
+            ? raw.attemptId
+            : '';
+        const releasedAttempts = normalizeReleasedAttempts(raw.releasedAttempts);
+        if (releasedAttempts === null) return null;
+        const relayOwnership = raw.relayOwnership && typeof raw.relayOwnership === 'object'
+            && !Array.isArray(raw.relayOwnership)
+            ? raw.relayOwnership
+            : null;
+        return {
+            key, loginCredential, username, customKeys, authGeneration, attemptId, releasedAttempts, relayOwnership,
+        };
     }
     return null;
+}
+
+// 当前持久化接入令牌已被释放（墓碑落盘）：恢复/核对路径不得再激活旧
+// relay 凭据，必须 fail-closed 清理插件产物。
+function currentAttemptReleased(record) {
+    if (!record || typeof record.attemptId !== 'string' || record.attemptId === '') return false;
+    return Array.isArray(record.releasedAttempts) && record.releasedAttempts.includes(record.attemptId);
 }
 
 function isPlainObject(value) {
@@ -595,6 +673,129 @@ function createQueryRateLimiter(limitPerMinute, now, windowMs) {
 // 长度都在解析/上游调用之前检查；任何解析失败都按 422 拒绝，不猜字段。
 // invalidFactory 允许不同路由使用各自的固定 422 文案（/apply-model 与 /plan
 // 的请求体形状不同）。
+// /release-custom-key 的可选请求体：空体或 `{attempt_id?:string}`，严格白名单。
+function readOptionalStrictBody(req, maxBytes, validate) {
+    const headers = (req && req.headers) || {};
+    const declaredLength = headers['content-length'];
+    if (declaredLength !== undefined && declaredLength !== null) {
+        const declared = Number(declaredLength);
+        if (!Number.isFinite(declared) || declared < 0 || declared > maxBytes) {
+            throw invalidRequest();
+        }
+    }
+    const parse = (raw) => {
+        if (raw === undefined || raw === null) return validate({});
+        if (typeof raw === 'string') {
+            if (Buffer.byteLength(raw, 'utf8') > maxBytes) throw invalidRequest();
+            if (raw.trim() === '') return validate({});
+            let parsed;
+            try { parsed = JSON.parse(raw); } catch { throw invalidRequest(); }
+            return validate(parsed);
+        }
+        if (typeof raw === 'object') {
+            let serialized;
+            try { serialized = JSON.stringify(raw); } catch { throw invalidRequest(); }
+            if (typeof serialized !== 'string'
+                || Buffer.byteLength(serialized, 'utf8') > maxBytes) {
+                throw invalidRequest();
+            }
+        }
+        return validate(raw);
+    };
+    if (req && req.body !== undefined) {
+        const rawBody = req.rawBody;
+        if (rawBody !== undefined && rawBody !== null) {
+            const rawSize = typeof rawBody === 'string'
+                ? Buffer.byteLength(rawBody, 'utf8')
+                : (Buffer.isBuffer(rawBody) || rawBody instanceof Uint8Array ? rawBody.byteLength : null);
+            if (rawSize === null || rawSize > maxBytes) throw invalidRequest();
+        } else if (typeof req.body !== 'string'
+            && (declaredLength === undefined || declaredLength === null)
+            && typeof headers['transfer-encoding'] === 'string'
+            && headers['transfer-encoding'].toLowerCase().split(',')
+                .some((part) => part.trim() === 'chunked')) {
+            // Express 已把 chunked 请求解析成对象后原始字节长度不可知；没有
+            // Content-Length/rawBody 就无法证明未超 1 KiB，按契约 fail-closed 拒绝。
+            throw invalidRequest();
+        }
+        return Promise.resolve(parse(req.body));
+    }
+    if (!req || typeof req.on !== 'function' || req.readableEnded) {
+        return Promise.resolve(validate({}));
+    }
+    return new Promise((resolve, reject) => {
+        const chunks = [];
+        let total = 0;
+        let settled = false;
+        const fail = () => {
+            if (settled) return;
+            settled = true;
+            reject(invalidRequest());
+        };
+        req.on('data', (chunk) => {
+            if (settled) return;
+            total += chunk ? chunk.length : 0;
+            if (total > maxBytes) {
+                fail();
+                return;
+            }
+            chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk)));
+        });
+        req.on('end', () => {
+            if (settled) return;
+            settled = true;
+            try {
+                resolve(parse(Buffer.concat(chunks).toString('utf8')));
+            } catch {
+                reject(invalidRequest());
+            }
+        });
+        req.on('error', fail);
+        req.on('aborted', fail);
+    });
+}
+
+function readOptionalReleaseBody(req) {
+    return readOptionalStrictBody(req, RELEASE_CUSTOM_KEY_BODY_MAX, (value) => {
+        if (!isPlainObject(value)) throw invalidRequest();
+        for (const key of Object.keys(value)) {
+            if (key !== 'attempt_id' && key !== 'auth_generation' && key !== 'pending_only') {
+                throw invalidRequest();
+            }
+        }
+        const attemptId = value.attempt_id;
+        if (attemptId !== undefined) {
+            if (!isValidAttemptId(attemptId)) throw invalidRequest();
+        }
+        const authGeneration = value.auth_generation;
+        if (authGeneration !== undefined) {
+            if (typeof authGeneration !== 'string' || authGeneration.length > 64
+                || /[\r\n\x00-\x1f\x7f]/.test(authGeneration)) {
+                throw invalidRequest();
+            }
+        }
+        const pendingOnly = value.pending_only;
+        if (pendingOnly !== undefined && typeof pendingOnly !== 'boolean') throw invalidRequest();
+        return {
+            attemptId: attemptId === undefined ? null : attemptId,
+            authGeneration: authGeneration === undefined ? null : authGeneration,
+            pendingOnly: pendingOnly === true,
+        };
+    });
+}
+
+function readOptionalRelaySyncBody(req) {
+    return readOptionalStrictBody(req, RELAY_SYNC_BODY_MAX, (value) => {
+        if (!isPlainObject(value)) throw invalidRequest();
+        for (const key of Object.keys(value)) {
+            if (key !== 'attempt_id') throw invalidRequest();
+        }
+        const attemptId = value.attempt_id;
+        if (attemptId !== undefined && !isValidAttemptId(attemptId)) throw invalidRequest();
+        return { attemptId: attemptId === undefined ? null : attemptId };
+    });
+}
+
 function readPlanBody(req, maxBytes, invalidFactory) {
     const makeInvalid = typeof invalidFactory === 'function' ? invalidFactory : invalidRequest;
     const headers = (req && req.headers) || {};
@@ -685,7 +886,10 @@ function validatePlanBody(payload) {
 function validateApplyModelBody(payload) {
     if (!isPlainObject(payload)) throw invalidApplyModelRequest();
     const keys = Object.keys(payload);
-    if (keys.length !== 2 || !keys.includes('model') || !keys.includes('switchSource')) {
+    const allowedKeys = ['model', 'switchSource', 'attempt_id'];
+    if (keys.length < 2 || keys.length > 3
+        || !keys.includes('model') || !keys.includes('switchSource')
+        || keys.some((key) => !allowedKeys.includes(key))) {
         throw invalidApplyModelRequest();
     }
     const model = payload.model;
@@ -693,7 +897,15 @@ function validateApplyModelBody(payload) {
         throw invalidApplyModelRequest();
     }
     if (typeof payload.switchSource !== 'boolean') throw invalidApplyModelRequest();
-    return { model, switchSource: payload.switchSource };
+    let attemptId = null;
+    if (payload.attempt_id !== undefined) {
+        if (typeof payload.attempt_id !== 'string'
+            || !/^[A-Za-z0-9_-]{1,128}$/.test(payload.attempt_id)) {
+            throw invalidApplyModelRequest();
+        }
+        attemptId = payload.attempt_id;
+    }
+    return { model, switchSource: payload.switchSource, attemptId };
 }
 
 // 单次上游调用：200 → {payload}；其他状态码 → {status}（不读也不回显正文）；
@@ -781,6 +993,34 @@ function createCore(deps) {
     const releaseRateLimitPerMinute = deps && deps.releaseRateLimitPerMinute !== undefined
         ? deps.releaseRateLimitPerMinute
         : DEFAULT_RELEASE_RATE_LIMIT_PER_MINUTE;
+    const relaySyncRateLimitPerMinute = deps && deps.relaySyncRateLimitPerMinute !== undefined
+        ? deps.relaySyncRateLimitPerMinute
+        : DEFAULT_RELAY_SYNC_RATE_LIMIT_PER_MINUTE;
+    const relayRuntime = deps && deps.relayRuntime ? deps.relayRuntime : null;
+    // 插件 init 可把启动归属清理放到后台执行并把完成 promise 传进来：
+    // 路由照常挂载，但每个请求在进入处理器前等待它落定，避免请求与启动清理
+    // 交错写同一用户的 settings/secret。启动清理完成前中继运行时没有内存映射。
+    const startupReady = deps && deps.startupReady
+        && typeof deps.startupReady.then === 'function'
+        ? deps.startupReady
+        : null;
+    const startupRoots = deps && deps.startupRoots instanceof Map
+        ? deps.startupRoots
+        : null;
+    if (relayRuntime && (typeof relayRuntime.isListening !== 'function'
+        || typeof relayRuntime.getUsableFaces !== 'function'
+        || typeof relayRuntime.getOrigin !== 'function'
+        || typeof relayRuntime.baseUrlForFace !== 'function'
+        || typeof relayRuntime.activate !== 'function'
+        || typeof relayRuntime.revokeRoot !== 'function')) {
+        throw new TypeError('relayRuntime must provide relay lifecycle methods');
+    }
+    const verifiedFaces = deps && Array.isArray(deps.verifiedFaces)
+        ? deps.verifiedFaces
+        : VERIFIED_FACES;
+    const responsesMounted = deps && deps.responsesMounted !== undefined
+        ? deps.responsesMounted === true
+        : RESPONSES_MOUNTED;
     // F1：allowedHosts 是额外允许的精确 host（生产由 APERCUS_ALLOWED_HOSTS
     // 注入）；缺省只允许 loopback 默认集。非法配置直接抛 TypeError（fail-closed：
     // 配置坏了不静默放宽）。
@@ -810,9 +1050,53 @@ function createCore(deps) {
         ? deps.writeBinding
         : null;
     const writeBinding = writeBindingRaw ? async (directories, record) => {
+        const root = directories && directories.root;
+        // 重绑/重连写库前立即撤销旧映射并 abort 在途请求：清理旧条目或写库
+        // 失败期间旧 relay credential 不得继续可用。这里是写库前后的临时撤销，
+        // 保留 mint 记录，让同账号同 key 重连且 ST 凭据一致时可恢复；logout/
+        // release 等永久撤销已删除 mint，activateByHash 会拒绝旧凭据复活。
+        let before = null;
+        if (relayRuntime) {
+            try { before = await readBindingRecordFor(directories); } catch { before = null; }
+            try { relayRuntime.revokeRoot(root, { preserveMint: true }); } catch { /* fail-closed later */ }
+        }
         const result = await writeBindingRaw(directories, record);
         if (result === true || (isPlainObject(result) && result.ok === true)) {
             forgetLastCleanClearing(directories);
+            if (relayRuntime) {
+                try { relayRuntime.revokeRoot(root, { preserveMint: true }); } catch { /* fail-closed later */ }
+                // 同账号同 key 重连会保留 relay_ownership、ST active relay
+                // credential 与既有 authGeneration（老信封缺失时补铸）：若
+                // settings 仍精确指向该 face 且 ST 唯一条目就是该指纹，按
+                // 指纹恢复内存映射，避免重连后中继持续 401。
+                try {
+                    let after = null;
+                    try {
+                        after = await readBindingRecordFor(directories);
+                    } catch {
+                        after = null;
+                    }
+                    // 只有写库前后仍是同一 key + username（同账号同 key 重连）时
+                    // 才保留当前接入令牌，旧标签页仍可清理这次已完成/待完成的接入；
+                    // 换账号/换 key 或读盘无法确认时写哨兵，旧令牌清理按 superseded
+                    // 跳过，避免误删新绑定的凭据。进程重启后映射为空，未知令牌的
+                    // 清理在 release 处放行（没有已知更新的接入）。
+                    const sameBinding = !!(before && after
+                        && before.key === after.key
+                        && before.username === after.username);
+                    if (!sameBinding && typeof root === 'string' && root.length > 0) {
+                        relayAttemptByRoot.set(root, SUPERSEDED_ATTEMPT);
+                    }
+                    const restored = await reactivateRelayMappingFromRecord(directories, after);
+                    if (!restored) {
+                        // 重连期间 settings 可能被其他标签页改成第三方 URL 或变为
+                        // 不可读：此时保留的 relay credential 仍在 api_key_custom，
+                        // 会随新 URL 外送。按统一运行时复核撤销映射并清理插件
+                        // 产物（空 URL/网关 base 仍交给 /apply-model 处理）。
+                        await reconcileRelayMappingLocked(directories);
+                    }
+                } catch { /* fail-closed: mapping stays revoked */ }
+            }
         }
         return result;
     } : null;
@@ -886,6 +1170,40 @@ function createCore(deps) {
     const hasCustomSourceEntries = deps && typeof deps.hasCustomSourceEntries === 'function'
         ? deps.hasCustomSourceEntries
         : null;
+    // 三协议发送（阶段 0/1）：settings 读取、归属分类、pending/凭据写入与清理协议。
+    const readSettingsState = deps && typeof deps.readSettingsState === 'function'
+        ? deps.readSettingsState
+        : null;
+    const clearRelayCustomUrl = deps && typeof deps.clearRelayCustomUrl === 'function'
+        ? deps.clearRelayCustomUrl
+        : null;
+    const prepareRelayOwnership = deps && typeof deps.prepareRelayOwnership === 'function'
+        ? deps.prepareRelayOwnership
+        : null;
+    const writeRelayCredential = deps && typeof deps.writeRelayCredential === 'function'
+        ? deps.writeRelayCredential
+        : null;
+    const classifyCustomPreState = deps && typeof deps.classifyCustomPreState === 'function'
+        ? deps.classifyCustomPreState
+        : null;
+    const cleanupPluginArtifacts = deps && typeof deps.cleanupPluginArtifacts === 'function'
+        ? deps.cleanupPluginArtifacts
+        : null;
+    const releasePluginArtifacts = deps && typeof deps.releasePluginArtifacts === 'function'
+        ? deps.releasePluginArtifacts
+        : null;
+    const clearRelayPendingOwnership = deps && typeof deps.clearRelayPendingOwnership === 'function'
+        ? deps.clearRelayPendingOwnership
+        : null;
+    const recordReleasedAttempt = deps && typeof deps.recordReleasedAttempt === 'function'
+        ? deps.recordReleasedAttempt
+        : null;
+    const inspectRelayActive = deps && typeof deps.inspectRelayActive === 'function'
+        ? deps.inspectRelayActive
+        : null;
+    if (!Number.isInteger(relaySyncRateLimitPerMinute) || relaySyncRateLimitPerMinute <= 0) {
+        throw new TypeError('relaySyncRateLimitPerMinute must be a positive integer');
+    }
 
     if (typeof readBinding !== 'function') {
         throw new TypeError('createCore requires readBinding(directories)');
@@ -921,6 +1239,7 @@ function createCore(deps) {
     const takeApplyToken = createPlanRateLimiter(applyModelRateLimitPerMinute, now, RATE_WINDOW_MS);
     const takeQueryToken = createQueryRateLimiter(queryRateLimitPerMinute, now, RATE_WINDOW_MS);
     const takeReleaseToken = createPlanRateLimiter(releaseRateLimitPerMinute, now, RATE_WINDOW_MS);
+    const takeRelaySyncToken = createPlanRateLimiter(relaySyncRateLimitPerMinute, now, RATE_WINDOW_MS);
 
     let gatewayClient = deps && deps.gatewayClient;
     if (gatewayClient) {
@@ -950,6 +1269,54 @@ function createCore(deps) {
     // 返回后、approved 写库前、refreshKey 写前都比对，世代变了就丢弃结果，
     // 防止慢请求把已退出/已失效的登录重新写回。
     const epochs = new Map();
+    // root → 最近一次 /apply-model prepare 成功的时间（仅内存），用于区分
+    // 正在 prepare→persist→/relay-sync 流程中的 pending 与真正的 stale pending。
+    const relayPrepareAt = new Map();
+    // 最近一次非 chat prepare 的客户端操作令牌（root → opaque id）。UI 清理
+    // 时携带该令牌，服务端据此判断本次接入是否已被后续同目标接入取代，避免
+    // 旧标签页的 force release 删除新写入的 relay credential / chat key。
+    const relayAttemptByRoot = new Map();
+    // 请求进入 /apply-model 时的单调序号：用于拒绝“更早进入但更晚到达锁”的
+    // 迟到 attempt 覆盖较新接入，同时允许完成后新发起的更高序号接入。
+    const applyRequestSeqByRoot = new Map();
+    const relayAttemptSeqByRoot = new Map();
+    // 无条件 release 的请求序号屏障：释放时记录当时已发出的最大 apply 序号，
+    // 拒绝在此之前已进入但尚未拿到 root 锁的迟到 /apply-model。
+    const unconditionalReleaseBarrierByRoot = new Map();
+    // 已被成功 release 的 attempt_id 墓碑（root → 有界列表）：即使该 id 尚未
+    // 登记为当前接入（请求在等锁/响应超时后才到），后续 /apply-model 也必须
+    // 拒绝，不能让它重新写入 pending/key。
+    const releasedRelayAttempts = new Map();
+    const MAX_RELEASED_ATTEMPTS = 32;
+    function rememberReleasedRelayAttempt(root, attemptId) {
+        if (typeof root !== 'string' || typeof attemptId !== 'string') return;
+        let list = releasedRelayAttempts.get(root);
+        if (!list) {
+            list = [];
+            releasedRelayAttempts.set(root, list);
+        }
+        if (list.includes(attemptId)) return;
+        list.push(attemptId);
+        if (list.length > MAX_RELEASED_ATTEMPTS) list.shift();
+    }
+    function isReleasedRelayAttempt(root, attemptId) {
+        const list = releasedRelayAttempts.get(root);
+        return Array.isArray(list) && list.includes(attemptId);
+    }
+    async function persistReleasedAttempt(directories, attemptId) {
+        if (typeof recordReleasedAttempt !== 'function') return true;
+        try {
+            const result = await recordReleasedAttempt(directories, attemptId);
+            // 无信封时适配器返回 persisted:false：墓碑没有真正落盘，不能按
+            // 持久化成功处理（重启后无法拒绝同一 attempt 重放）。
+            return !!(result && result.ok === true && result.persisted !== false);
+        } catch {
+            return false;
+        }
+    }
+    // 已知接入被取代/作废但不确定后续令牌时写入的哨兵：旧 attempt_id 清理
+    // 必须按 superseded 跳过，不能因“映射里没有该令牌”误判为进程重启后的未知接入。
+    const SUPERSEDED_ATTEMPT = Symbol('superseded-attempt');
     // 机会式登录探活（S10）：root → 上次成功探活时间；in-flight 防重复。
     const loginProbeAt = new Map();
     const loginProbeInFlight = new Set();
@@ -1150,6 +1517,542 @@ function createCore(deps) {
         return record;
     }
 
+    // ===== 三协议发送：settings 模式、协议面求值与 relay 状态辅助 =====
+
+    // 生产装配始终注入 readSettingsState（不可读 fail-closed）；旧 core 单测只注入
+    // readCustomUrl 或什么都不注入时保留旧口径，避免单测桩把 fail-closed 逻辑锁死。
+    async function readSettingsCompat(directories) {
+        if (readSettingsState) {
+            try {
+                const state = await readSettingsState(directories);
+                if (!state || typeof state !== 'object') return { readable: false };
+                return state;
+            } catch {
+                return { readable: false };
+            }
+        }
+        if (readCustomUrl) {
+            let value = null;
+            try { value = await readCustomUrl(directories); } catch { value = null; }
+            if (typeof value === 'string') {
+                return {
+                    readable: true, customUrl: value, customModel: '',
+                    customPromptPostProcessing: 'NONE', postProcessingNone: true,
+                    customInjectionEmpty: true,
+                };
+            }
+            // 旧测试桩的 null（无法判定）按旧 fail-open 口径放行，仅限未注入
+            // readSettingsState 的测试环境。
+            return {
+                readable: true, customUrl: GATEWAY_CUSTOM_BASE_URL, customModel: '',
+                customPromptPostProcessing: 'NONE', postProcessingNone: true,
+                customInjectionEmpty: true, legacyUnknown: true,
+            };
+        }
+        return {
+            readable: true, customUrl: GATEWAY_CUSTOM_BASE_URL, customModel: '',
+            customPromptPostProcessing: 'NONE', postProcessingNone: true,
+            customInjectionEmpty: true, legacyUnknown: true,
+        };
+    }
+
+    function relayUsableFaces() {
+        if (!relayRuntime) return [];
+        try {
+            if (relayRuntime.isListening() !== true) return [];
+            const faces = relayRuntime.getUsableFaces();
+            if (!Array.isArray(faces)) return [];
+            return faces.filter((face) => face === 'anthropic' || face === 'responses');
+        } catch {
+            return [];
+        }
+    }
+
+    async function relaySecretStateOk(directories, record, settings) {
+        const ownership = record && record.relayOwnership;
+        if (!ownership) return true;
+        const customUrl = settings && typeof settings.customUrl === 'string'
+            ? settings.customUrl
+            : '';
+        if (ownership.active && ownership.baseUrl && customUrl === ownership.baseUrl) {
+            if (typeof inspectRelayActive !== 'function') return false;
+            try {
+                const checked = await inspectRelayActive(directories, ownership.active);
+                return !!(checked && checked.ok === true && checked.consistent === true);
+            } catch {
+                return false;
+            }
+        }
+        if (ownership.pending && ownership.pending.targetBaseUrl
+            && customUrl === ownership.pending.targetBaseUrl) {
+            if (typeof classifyCustomPreState !== 'function') return false;
+            try {
+                const pre = await classifyCustomPreState(directories, record);
+                return !!(pre && pre.ok === true
+                    && (pre.state === 'empty' || pre.state === 'plugin'));
+            } catch {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    // 同面同目标轮换在最终信封写/读回失败时可能留下 active 旧指纹 +
+    // pending.new_fingerprint，而 api_key_custom 已换成新凭据。该 pending
+    // 凭据是可重试/启动恢复的中间态，运行时复核不得按“旧 active 漂移”
+    // 清理插件条目与归属；仅撤销旧内存映射并保留 pending 供重试。
+    async function relayPendingCredentialCommitted(directories, record, settings) {
+        const ownership = record && record.relayOwnership;
+        const pending = ownership && ownership.pending ? ownership.pending : null;
+        if (!pending || !pending.newFingerprint
+            || typeof pending.targetBaseUrl !== 'string') {
+            return false;
+        }
+        const customUrl = settings && typeof settings.customUrl === 'string'
+            ? settings.customUrl
+            : '';
+        if (customUrl !== pending.targetBaseUrl) return false;
+        if (typeof inspectRelayActive !== 'function') return false;
+        try {
+            const checked = await inspectRelayActive(directories, pending.newFingerprint);
+            return !!(checked && checked.ok === true && checked.consistent === true);
+        } catch {
+            return false;
+        }
+    }
+
+    // 返回给浏览器的磁盘 settings 快照（不含凭据）：URL 带 userinfo/query/
+    // fragment 时无法保证不含凭据，整组省略，由 UI 按未知漂移 fail-closed。
+    function clientSettingsSnapshot(settings) {
+        if (!settings || settings.readable !== true) return null;
+        if (typeof settings.customUrl !== 'string'
+            || typeof settings.customModel !== 'string') {
+            return null;
+        }
+        const url = settings.customUrl;
+        if (url !== '') {
+            let parsed;
+            try {
+                parsed = new URL(url);
+            } catch {
+                return null;
+            }
+            if (parsed.username || parsed.password || parsed.search || parsed.hash) {
+                return null;
+            }
+        }
+        return {
+            current_custom_url: url,
+            current_custom_model: settings.customModel,
+        };
+    }
+
+    async function relayStatusPayload(directories, record) {
+        let baseUrl = RELAY_ORIGIN;
+        if (relayRuntime) {
+            try {
+                const origin = relayRuntime.getOrigin();
+                if (typeof origin === 'string' && origin.length > 0) baseUrl = origin;
+            } catch { /* keep constant */ }
+        }
+        let faces = relayUsableFaces();
+        if (faces.length > 0) {
+            // 当前用户配置不满足非 chat 前置（不可读、自定义注入/后处理启用、
+            // 第三方 URL）或 Custom 后置条件不成立（非插件条目/残留条目）时，
+            // 不向 UI 广告任何可用 face。
+            let settings = null;
+            try { settings = await readSettingsCompat(directories); } catch { settings = null; }
+            const url = settings && typeof settings.customUrl === 'string'
+                ? settings.customUrl
+                : null;
+            // 插件自有配置允许空 URL、网关 base 或任一编译期 relay 目标：
+            // 启动清理可能保留指向另一 relay 面的 URL 并清空归属，此时仍须
+            // 允许用户重新 prepare/同步，而不是永久隐藏所有非 chat 面。
+            const allowed = url !== null && (url === ''
+                || url === GATEWAY_CUSTOM_BASE_URL
+                || (record && (relayTargetUrls(record.relayOwnership).includes(url)
+                    || (record.relayOwnership === null && isKnownRelayBaseUrl(url)))));
+            if (!relayPreconditionsOk(settings) || !allowed) {
+                faces = [];
+            } else if (record) {
+                let preOk = true;
+                if (typeof classifyCustomPreState === 'function') {
+                    try {
+                        const pre = await classifyCustomPreState(directories, record);
+                        preOk = !!(pre && pre.ok === true
+                            && (pre.state === 'empty' || pre.state === 'plugin'));
+                    } catch {
+                        preOk = false;
+                    }
+                }
+                if (!preOk || !(await relaySecretStateOk(directories, record, settings))) {
+                    faces = [];
+                }
+            }
+        }
+        let listening = false;
+        try {
+            listening = !!(relayRuntime && relayRuntime.isListening() === true);
+        } catch {
+            listening = false;
+        }
+        return { base_url: baseUrl, faces, listening };
+    }
+
+    function revokeRelayRoot(root) {
+        if (!relayRuntime) return;
+        try { relayRuntime.revokeRoot(root); } catch { /* fail-closed elsewhere */ }
+    }
+
+    // 任何插件路由发现离开插件 relay 目标、settings 不可读/前置失效、Custom
+    // 后置条件不成立或归属已变时立即撤销内存映射。锁内重读绑定与 settings，
+    // 避免用旧快照误撤销并发 /relay-sync 刚激活的新映射。
+    async function reconcileRelayMappingLocked(directories) {
+        if (!relayRuntime) return;
+        const root = directories.root;
+        {
+            let record = null;
+            try {
+                record = await readBindingRecordFor(directories);
+            } catch {
+                revokeRelayRoot(root);
+                return;
+            }
+            if (!record) {
+                revokeRelayRoot(root);
+                return;
+            }
+            if (currentAttemptReleased(record)) {
+                revokeRelayRoot(root);
+                // 已释放 attempt 即使没有 relay_ownership（chat 接入）也要重试清理
+                // 残留插件网关 key，避免它被 ST 发往之后配置的第三方 URL。
+                if (typeof cleanupPluginArtifacts === 'function') {
+                    try {
+                        await cleanupPluginArtifacts(directories, record, {
+                            clearUrl: true,
+                            clearOwnership: true,
+                        });
+                    } catch { /* fail-closed: mapping already revoked */ }
+                } else if (record.relayOwnership && typeof clearRelayCustomUrl === 'function') {
+                    const targets = relayTargetUrls(record.relayOwnership);
+                    if (targets.length > 0) {
+                        try { await clearRelayCustomUrl(directories, targets); } catch { /* ignore */ }
+                    }
+                }
+                return;
+            }
+            if (!record.relayOwnership) {
+                revokeRelayRoot(root);
+                return;
+            }
+            const ownership = record.relayOwnership;
+            const targets = relayTargetUrls(ownership);
+            if (targets.length === 0) {
+                revokeRelayRoot(root);
+                return;
+            }
+            let settings = null;
+            try {
+                settings = await readSettingsCompat(directories);
+            } catch {
+                revokeRelayRoot(root);
+                return;
+            }
+            if (!relayPreconditionsOk(settings)
+                || settings.readable !== true
+                || typeof settings.customUrl !== 'string'
+                || !targets.includes(settings.customUrl)) {
+                const readable = settings && settings.readable === true;
+                // 另一标签页刚切到另一个编译期 relay 目标（例如 responses →
+                // anthropic）时，当前 ownership 属于另一面，但仍是插件本地目标，
+                // 不是第三方漂移；保留 active 映射/凭据/归属，由 verifyMapping
+                // 按 URL/face 精确匹配拒绝不匹配请求，等待 /relay-sync 正常轮换。
+                if (readable && relayPreconditionsOk(settings)
+                    && isKnownRelayBaseUrl(settings.customUrl)
+                    && !targets.includes(settings.customUrl)) {
+                    return;
+                }
+                revokeRelayRoot(root);
+                // settings 不可读或已指向第三方 URL 时，旧 relay credential 仍留在
+                // api_key_custom 就可能被 ST 发往新地址；按归属清理插件自有条目与
+                // relay URL（用户自有条目保留）；清理失败保留归属待重试。
+                // 空 URL / 网关 base / 其他编译期 relay 目标没有第三方外送风险，
+                // 交给 /apply-model 的 stale pending / chat 切换逻辑或用户显式
+                // 清理处理，避免抢先清掉需要按既有契约拒绝或恢复的 pending。
+                const urlIsThirdParty = readable
+                    && typeof settings.customUrl === 'string'
+                    && settings.customUrl !== ''
+                    && settings.customUrl !== GATEWAY_CUSTOM_BASE_URL
+                    && !targets.includes(settings.customUrl)
+                    && !isKnownRelayBaseUrl(settings.customUrl);
+                if (readable && !urlIsThirdParty) return;
+                if (typeof cleanupPluginArtifacts === 'function') {
+                    try {
+                        await cleanupPluginArtifacts(directories, record, {
+                            clearUrl: true,
+                            clearOwnership: true,
+                        });
+                    } catch { /* fail-closed: mapping already revoked */ }
+                } else if (typeof clearRelayCustomUrl === 'function') {
+                    try { await clearRelayCustomUrl(directories, targets); } catch { /* ignore */ }
+                }
+                return;
+            }
+            if (!(await relaySecretStateOk(directories, record, settings))) {
+                revokeRelayRoot(root);
+                if (await relayPendingCredentialCommitted(directories, record, settings)) {
+                    return;
+                }
+                // 运行中发现非插件/残留 Custom 条目：撤销映射、清插件 relay URL
+                // 并清理插件自有条目；用户自有条目保留。清理失败时保留归属供重试。
+                if (typeof cleanupPluginArtifacts === 'function') {
+                    try {
+                        await cleanupPluginArtifacts(directories, record, {
+                            clearUrl: true,
+                            clearOwnership: true,
+                        });
+                    } catch { /* fail-closed: mapping already revoked */ }
+                } else if (typeof clearRelayCustomUrl === 'function') {
+                    try { await clearRelayCustomUrl(directories, targets); } catch { /* ignore */ }
+                }
+                return;
+            }
+            // 当前 settings URL 必须仍指向 active base：若已指向 pending 目标
+            // （prepare 后、/relay-sync 前），旧 active 映射不得继续可用。
+            if (!ownership.active || !ownership.baseUrl
+                || settings.customUrl !== ownership.baseUrl) {
+                revokeRelayRoot(root);
+                return;
+            }
+            if (typeof relayRuntime.getMappingInfo === 'function') {
+                const info = relayRuntime.getMappingInfo(root);
+                if (info && ownership.active && (
+                    info.tokenHash !== ownership.active
+                    || info.face !== ownership.face
+                    || info.baseUrl !== ownership.baseUrl
+                    || info.loginCredential !== record.loginCredential
+                    || info.authGeneration !== (record.authGeneration || '')
+                )) {
+                    revokeRelayRoot(root);
+                }
+            } else if (typeof relayRuntime.getMappingFingerprint === 'function') {
+                const fp = relayRuntime.getMappingFingerprint(root);
+                if (fp !== null && ownership.active && fp !== ownership.active) {
+                    revokeRelayRoot(root);
+                }
+            }
+        }
+    }
+
+    async function reconcileRelayMapping(directories) {
+        if (!relayRuntime) return;
+        await withRootLock(directories.root, () => reconcileRelayMappingLocked(directories));
+    }
+
+    // 同账号同 key 重连或旧信封回填 auth_generation 后，按指纹恢复/刷新本进程
+    // 已铸出的内存映射（不重新写入或暴露 raw credential）。调用方仍需自行做
+    // 失败后的 fail-closed 处理；这里只返回是否恢复成功。
+    async function reactivateRelayMappingFromRecord(directories, record) {
+        if (!relayRuntime || !record || !record.relayOwnership) return false;
+        if (currentAttemptReleased(record)) return false;
+        const ownership = record.relayOwnership;
+        if (!ownership.active || !ownership.face || !ownership.baseUrl) return false;
+        if (typeof relayRuntime.activateByHash !== 'function'
+            || typeof inspectRelayActive !== 'function') return false;
+        try {
+            const settings = await readSettingsCompat(directories);
+            const checked = await inspectRelayActive(directories, ownership.active);
+            const consistent = !!(checked && checked.ok === true && checked.consistent === true);
+            if (!relayPreconditionsOk(settings)
+                || settings.customUrl !== ownership.baseUrl
+                || !consistent) {
+                return false;
+            }
+            return relayRuntime.activateByHash({
+                directories,
+                tokenHash: ownership.active,
+                face: ownership.face,
+                baseUrl: ownership.baseUrl,
+                loginCredential: record.loginCredential,
+                authGeneration: record.authGeneration || '',
+            }) === true;
+        } catch {
+            return false;
+        }
+    }
+
+    function chooseFaceForModel(modelItem, usableFaces) {
+        if (!modelItem || !Array.isArray(modelItem.protocol_faces)) return null;
+        const faces = modelItem.protocol_faces;
+        if (faces.includes('chat')) return 'chat';
+        for (const face of ['responses', 'anthropic']) {
+            if (faces.includes(face) && usableFaces.includes(face)) return face;
+        }
+        return null;
+    }
+
+    // 模型目录查询 401 = 登录凭据失效。调用方都已持有 root 锁：在锁内复核
+    // epoch/logout/在途连接后决定当场清理或登记延迟失效（与查询面 401 同口径），
+    // 不能让 401 只回 409 而 /status 仍显示 authorized。
+    async function handleModelCatalogUnauthorizedLocked(directories, credential, startEpoch) {
+        const root = directories.root;
+        if (epochFor(root) !== startEpoch || isLogoutInFlight(root)) return 'conflict';
+        if (connectSessionFor(root) !== null || connectStarting.has(root)) {
+            deferredInvalidation.set(root, credential);
+            return 'conflict';
+        }
+        const outcome = await invalidateLoginLocked(directories, credential, startEpoch);
+        if (outcome === 'read_failed' && epochFor(root) === startEpoch
+            && !deferredInvalidation.has(root)) {
+            deferredInvalidation.set(root, credential);
+        }
+        return outcome;
+    }
+
+    async function fetchModelForSelection(record, model) {
+        let payload;
+        try {
+            payload = await gatewayClient.fetchModels(record.loginCredential);
+        } catch (error) {
+            if (error && error.unauthorized === true) {
+                return { unauthorized: true, item: null };
+            }
+            throw upstreamUnavailable();
+        }
+        if (!payload || !Array.isArray(payload.items)) throw upstreamUnavailable();
+        const item = payload.items.find((entry) => entry && entry.name === model);
+        return { unauthorized: false, item: item || null };
+    }
+
+    function relayPreconditionsOk(settings) {
+        return settingsPreconditionsOk(settings);
+    }
+
+    // 非 chat prepare 检测到 settings 漂移时，若仍有插件 relay 归属且 URL 已
+    // 指向第三方或 settings 不可读，旧 active relay credential 留在
+    // api_key_custom 就可能被 ST 发往新地址；必须像运行时复核一样立即按归属
+    // 清理插件自有条目、relay URL 与归属（不碰第三方 URL/用户自有条目）。
+    function relaySettingsDriftNeedsCleanup(record, settings) {
+        if (!record || !record.relayOwnership) return false;
+        const readable = !!(settings && settings.readable === true);
+        if (!readable) return true;
+        const url = settings.customUrl;
+        if (typeof url !== 'string' || url === '') return false;
+        if (url === GATEWAY_CUSTOM_BASE_URL) return false;
+        if (isKnownRelayBaseUrl(url)) return false;
+        if (relayTargetUrls(record.relayOwnership).includes(url)) return false;
+        return true;
+    }
+
+    async function cleanupRelayDriftArtifacts(directories, record, settings) {
+        if (!relaySettingsDriftNeedsCleanup(record, settings)) {
+            return { needed: false, ok: true, cleaned: false };
+        }
+        const root = directories.root;
+        revokeRelayRoot(root);
+        if (typeof cleanupPluginArtifacts !== 'function') {
+            return { needed: true, ok: false, cleaned: false };
+        }
+        try {
+            const result = await cleanupPluginArtifacts(directories, record, {
+                clearUrl: true,
+                clearOwnership: true,
+            });
+            if (result && result.ok === true) {
+                relayAttemptByRoot.set(root, SUPERSEDED_ATTEMPT);
+                relayPrepareAt.delete(root);
+                return { needed: true, ok: true, cleaned: true };
+            }
+        } catch { /* fail-closed */ }
+        return { needed: true, ok: false, cleaned: false };
+    }
+
+    function relayChatModeOk(settings, record) {
+        return settings && settings.readable === true
+            && (!record || record.relayOwnership === null || record.relayOwnership === undefined)
+            && settings.customUrl === GATEWAY_CUSTOM_BASE_URL;
+    }
+
+    async function handleRelayKeyRefresh(directories, loginCredential) {
+        if (!refreshKey) return;
+        const root = directories.root;
+        const startEpoch = epochFor(root);
+        let refreshed;
+        try {
+            refreshed = await gatewayClient.fetchMeKey(loginCredential);
+        } catch (error) {
+            if (error && error.unauthorized === true) {
+                try {
+                    await withRootLock(root, async () => {
+                        if (epochFor(root) !== startEpoch || isLogoutInFlight(root)) return;
+                        if (connectSessionFor(root) !== null || connectStarting.has(root)) {
+                            deferredInvalidation.set(root, loginCredential);
+                            return;
+                        }
+                        const outcome = await invalidateLoginLocked(
+                            directories, loginCredential, startEpoch,
+                        );
+                        if (outcome === 'read_failed' && epochFor(root) === startEpoch
+                            && !deferredInvalidation.has(root)) {
+                            deferredInvalidation.set(root, loginCredential);
+                        }
+                    });
+                } catch { /* fail-closed */ }
+            }
+            return;
+        }
+        if (epochFor(root) !== startEpoch) return;
+        let outcome = null;
+        try {
+            outcome = await refreshBindingLocked(
+                directories,
+                refreshed.key,
+                refreshed.username,
+                { expectedLoginCredential: loginCredential },
+                startEpoch,
+            );
+        } catch { /* envelope remains unchanged; next request retries */ }
+        if (epochFor(root) !== startEpoch || isLogoutInFlight(root)) return;
+        try {
+            await withRootLock(root, async () => {
+                if (epochFor(root) !== startEpoch || isLogoutInFlight(root)) return;
+                // relay 模式下 refreshKey 的 custom 恒为 false（不写 Custom），
+                // 且可能在刷新期间发现 settings 已漂移或残留网关 key 清理失败。
+                // 先按适配器复核 Custom 后置条件，仍未清干净就 fail-closed
+                // 撤销映射；再走统一运行时复核，处理 URL 漂移与归属漂移。
+                if (outcome && outcome.envelope && !outcome.conflict
+                    && outcome.custom === false && retryCustomSync) {
+                    let sync = null;
+                    try { sync = await retryCustomSync(directories); } catch { sync = { pending: true }; }
+                    if (sync && sync.pending === true) revokeRelayRoot(root);
+                }
+                await reconcileRelayMappingLocked(directories);
+            });
+        } catch { /* fail-closed: next route reconciles */ }
+    }
+
+    async function handleRelayLoginUnauthorized(directories, loginCredential) {
+        const root = directories.root;
+        const startEpoch = epochFor(root);
+        if (epochFor(root) !== startEpoch || isLogoutInFlight(root)) return;
+        try {
+            await withRootLock(root, async () => {
+                if (epochFor(root) !== startEpoch || isLogoutInFlight(root)) return;
+                if (connectSessionFor(root) !== null || connectStarting.has(root)) {
+                    deferredInvalidation.set(root, loginCredential);
+                    return;
+                }
+                const outcome = await invalidateLoginLocked(
+                    directories, loginCredential, startEpoch,
+                );
+                if (outcome === 'read_failed' && epochFor(root) === startEpoch
+                    && !deferredInvalidation.has(root)) {
+                    deferredInvalidation.set(root, loginCredential);
+                }
+            });
+        } catch { /* fail-closed on next request */ }
+    }
+
     // ===== B3 查询面（v1.35 plugin/me，Bearer 登录凭据）=====
 
     // 查询面 401（登录凭据失效）：仅在 401 对应的 credential 仍等于当前信封
@@ -1302,6 +2205,8 @@ function createCore(deps) {
         // 读取期间 logout 可能已 bump 世代（logout 在取锁前同步 +1）。
         if (epochFor(root) !== startEpoch) return false;
         bumpEpoch(root);
+        revokeRelayRoot(root);
+        relayAttemptByRoot.set(root, SUPERSEDED_ATTEMPT);
         let localCleared = false;
         let customCleared = false;
         if (clearBinding) {
@@ -1498,6 +2403,7 @@ function createCore(deps) {
     async function queryAuth(req) {
         const directories = planRequireDirectories(req);
         assertSameOriginForGet(req);
+        try { await reconcileRelayMapping(directories); } catch { /* best effort; relay rechecks */ }
         const record = await resolveBindingRecordFor(directories);
         if (typeof record.loginCredential !== 'string' || record.loginCredential.length === 0) {
             throw notConnected();
@@ -1758,13 +2664,25 @@ function createCore(deps) {
             let current = await readBindingRecordFor(directories);
             // 老信封没有代际：在本锁内回填一次。适配器自己会重读并只在仍缺
             // 该字段时才铸值，所以两个标签并发首次走到这里不会各铸一个。
+            let backfilled = false;
             if (current && current.loginCredential === credential && current.authGeneration === ''
                 && backfillAuthGeneration) {
                 const generation = await backfillAuthGeneration(directories, credential);
                 if (generation !== '') {
                     // 回填写盘后重读整条记录，不把新代际贴到锁内读到的旧对象上。
                     current = await readBindingRecordFor(directories);
+                    backfilled = true;
                 }
+            }
+            if (backfilled) {
+                // 与 /status 一致：回填后按新代际刷新已激活的内存映射；若无法
+                // 恢复则由锁内复核撤销陈旧映射，避免后续中继请求全部 401。
+                try {
+                    await reactivateRelayMappingFromRecord(directories, current);
+                } catch { /* best effort; reconcile below revokes stale mapping */ }
+                try {
+                    await reconcileRelayMappingLocked(directories);
+                } catch { /* fail-closed: relay rechecks */ }
             }
             // 三重复核：凭据没换、代际仍是请求发起时那一个、且确实已有代际。
             // 只比凭据会漏掉「同账号重绑」——凭据不变但代际变了，那份摘要属于
@@ -1820,7 +2738,9 @@ function createCore(deps) {
             // 一条 401，拿它当整段请求的不变事实会漏掉后到的那条。
             await settleDeferredInvalidation(directories);
             const record = await readBindingRecordFor(directories);
-            const session = connectSessionFor(directories.root);
+            try {
+                await reconcileRelayMapping(directories);
+            } catch { /* fail-closed: reconcile is best-effort; relay requests recheck mapping */ }
             const marker = connectInvalidFor(directories.root);
             // F4：只有登录失效标记才压过信封；连接请求失效只走 /connect/status。
             const loginInvalid = marker !== null && marker.reason === LOGIN_INVALID_REASON;
@@ -1832,7 +2752,9 @@ function createCore(deps) {
             // 两者之间可能已经完成一次重绑（另一标签换号），拼出来的会是
             // 「A 的 username + B 的代际」，而 UI 正是拿这对组合做展示判定的。
             let statusRecord = record;
+            let backfillAttempted = false;
             if (record && !loginInvalid && record.authGeneration === '' && backfillAuthGeneration) {
+                backfillAttempted = true;
                 const root = directories.root;
                 await withRootLock(root, async () => {
                     await backfillAuthGeneration(directories, record.loginCredential);
@@ -1843,18 +2765,43 @@ function createCore(deps) {
                     statusRecord = await readBindingRecordFor(directories);
                 });
             }
+            // 旧信封回填 auth_generation 后，已激活的内存映射仍带着旧空代际，
+            // verifyMapping 会因代际不一致拒绝所有中继请求。按新记录刷新映射
+            // 后再复核一次；若无法恢复则让 reconcile 撤销陈旧映射（fail-closed）。
+            if (backfillAttempted) {
+                if (statusRecord && !loginInvalid && statusRecord.authGeneration !== '') {
+                    try {
+                        await reactivateRelayMappingFromRecord(directories, statusRecord);
+                    } catch { /* best effort; reconcile below revokes stale mapping */ }
+                }
+                try { await reconcileRelayMapping(directories); } catch { /* fail-closed: relay rechecks */ }
+            }
             // 只有实际报告 authorized 时才做机会式探活；logout 在飞时不探活，
             // 否则探活 401 会在退出流程里触发一次清理。
             if (statusRecord && !loginInvalid && !isLogoutInFlight(directories.root)) {
                 maybeProbeLogin(directories, statusRecord);
                 maybeRetryCustomSync(directories);
             }
-            // 发响应前再判一次：读记录、回填代际这些 await 里可能又登记了一条
-            // 失效（并发的查询面 401）。此时信封还是旧的，不能用它报 authorized。
-            // 判据必须包含「结算在途」与「失效标记」两样：待结算记录在进锁前
-            // 就被删掉了，所以正在清理时 has() 是 false；清理尚未走到 markConnectInvalid
-            // 之前，失效标记也还是空的。只看 has() 会让一次正在落地的失效在这段
-            // 窗口里被报成 authorized。
+            // relay 状态要读 settings/secret，可能是本处理器最后一次 await。
+            // 放在最终复核之前，并在其后重读绑定记录，避免并发 logout/重绑在
+            // relayStatusPayload 等待期间落地后仍把旧信封报成 authorized。
+            let relayPayload = null;
+            let relayRecordBefore = null;
+            if (relayRuntime) {
+                relayRecordBefore = statusRecord;
+                relayPayload = await relayStatusPayload(directories, statusRecord);
+                try {
+                    statusRecord = await readBindingRecordFor(directories);
+                } catch {
+                    statusRecord = null;
+                }
+            }
+            // 发响应前再判一次：读记录、回填代际与 relay 状态这些 await 里可能
+            // 又登记了一条失效（并发的查询面 401）或完成了 logout。此时信封还是
+            // 旧的，不能用它报 authorized。判据必须包含「结算在途」与「失效标记」
+            // 两样：待结算记录在进锁前就被删掉了，所以正在清理时 has() 是 false；
+            // 清理尚未走到 markConnectInvalid 之前，失效标记也还是空的。只看
+            // has() 会让一次正在落地的失效在这段窗口里被报成 authorized。
             const stillMarker = connectInvalidFor(directories.root);
             const stillLoginInvalid = stillMarker !== null
                 && stillMarker.reason === LOGIN_INVALID_REASON;
@@ -1883,14 +2830,23 @@ function createCore(deps) {
             // 立刻强清用户自配的 Custom URL/模型，而这条绑定下一拍可能就被
             // 正常清掉。清理旗标按当前已知值给出，暂态下通常还都是缺省。
             const transientInvalid = stillPending && !stillLoginInvalid;
-            sendJson(res, 200, buildStatusBody(
+            const finalSession = connectSessionFor(directories.root);
+            const statusBody = buildStatusBody(
                 stillPending ? null : statusRecord,
-                session !== null,
+                finalSession !== null,
                 stillLoginInvalid || transientInvalid,
                 stillLoginInvalid ? LOGIN_INVALID_REASON : null,
                 stillMarker !== null && stillMarker.localCleared === true,
                 stillMarker !== null && stillMarker.customCleared === true,
-            ));
+            );
+            if (relayRuntime) {
+                const sameRelayRecord = relayStatusRecordToken(relayRecordBefore)
+                    === relayStatusRecordToken(statusRecord);
+                statusBody.relay = (stillPending || !sameRelayRecord)
+                    ? { ...relayPayload, faces: [] }
+                    : relayPayload;
+            }
+            sendJson(res, 200, statusBody);
         } catch (error) {
             sendError(res, error);
         } finally {
@@ -1943,6 +2899,10 @@ function createCore(deps) {
             assertSameOrigin(req);
             settleDirectories = directories;
             const root = directories.root;
+            // 任意可观测插件路由都要复核 relay 映射是否仍与当前 settings 一致；
+            // 先启动复核但不阻塞上游 start 的调度，既有会话提前返回与落会话前
+            // 都必须等它完成。
+            const reconcilePromise = reconcileRelayMapping(directories).catch(() => {});
             // 先结算上一次未收尾的延迟失效，再取会话与采样 epoch：反过来的话，
             // 下面 connectSessionFor 的过期清理会触发结算，bump 掉我们刚采到的
             // startEpoch，把紧接着的上游成功响应误判成 409。没有待结算记录时
@@ -1955,6 +2915,7 @@ function createCore(deps) {
             // 而实际上第一笔连接完好、页面也已打开——用户看到的是一个假的失败。
             const existing = connectSessionFor(root);
             if (existing) {
+                await reconcilePromise;
                 sendJson(res, 200, { status: 'pending', authorize_url: existing.authorizeUrl });
                 return;
             }
@@ -2008,6 +2969,7 @@ function createCore(deps) {
                 }
             };
             releaseConnectStart = releaseStart;
+            await reconcilePromise;
             // 会话占位必须与失效清理同锁串行：上游 I/O 留在锁外（不能把网络
             // 往返塞进全局串行区），但「检查有没有失效 → 写会话」这一小段要
             // 进锁。反例：摘要直接 401 已经 bump 世代、正卡在 clearBinding 里，
@@ -2284,6 +3246,7 @@ function createCore(deps) {
             assertConnectStatusOrigin(req);
             settleDirectories = directories;
             const root = directories.root;
+            try { await reconcileRelayMapping(directories); } catch { /* best effort */ }
             // 与 /status 同一条纪律：结算必须在取会话与读记录之前。connectSessionFor
             // 会在下面顺手清掉过期会话，若把结算留在 finally，本次响应就会用还没
             // 清掉的信封回 authorized——客户端会当成授权成功（UI 会重新显示退出
@@ -2529,10 +3492,241 @@ function createCore(deps) {
             const directories = planRequireDirectories(req);
             assertSameOrigin(req);
             takeReleaseToken(directories.root);
+            const releaseBody = await readOptionalReleaseBody(req);
+            const attemptId = releaseBody.attemptId;
+            const tombstoneAttempts = new Set();
+            const persistTombstones = async () => {
+                if (typeof recordReleasedAttempt !== 'function') return true;
+                let allOk = true;
+                for (const id of tombstoneAttempts) {
+                    try {
+                        const result = await recordReleasedAttempt(directories, id);
+                        if (!result || result.ok !== true || result.persisted === false) allOk = false;
+                    } catch {
+                        allOk = false;
+                    }
+                }
+                return allOk;
+            };
+            // 无 attempt_id 的无条件清理先撤销映射以立刻中止在途请求；携带
+            // attempt_id 时须先入锁确认仍属当前接入，避免误伤同目标的新接入。
+            // pending_only 仅取消 prepare-only pending，不得撤销 active 映射。
+            if (attemptId === null && releaseBody.pendingOnly !== true) {
+                // 无条件清理一入口就作废当前接入令牌并记墓碑：即使随后 URL/
+                // secret 清理失败，迟到的 /relay-sync 或 /apply-model 也不能
+                // 凭旧 attempt_id 重新激活映射或写回 pending。
+                const knownAttempt = relayAttemptByRoot.get(directories.root);
+                if (typeof knownAttempt === 'string') {
+                    rememberReleasedRelayAttempt(directories.root, knownAttempt);
+                    tombstoneAttempts.add(knownAttempt);
+                }
+                relayAttemptByRoot.set(directories.root, SUPERSEDED_ATTEMPT);
+                revokeRelayRoot(directories.root);
+            }
             // H8：读取归属 + 清理整体在 root 锁内，与 approved 写库、refreshKey、
             // apply-model 串行；apply 先完成则本次按更新后的信封归属清理，apply
             // 后完成则不会在清理窗口里插队写入插件 key。
             const outcome = await withRootLock(directories.root, async () => {
+                if (attemptId === null && releaseBody.pendingOnly !== true) {
+                    const latestApplySeq = applyRequestSeqByRoot.get(directories.root);
+                    if (typeof latestApplySeq === 'number') {
+                        const currentBarrier = unconditionalReleaseBarrierByRoot.get(directories.root);
+                        if (typeof currentBarrier !== 'number' || latestApplySeq > currentBarrier) {
+                            unconditionalReleaseBarrierByRoot.set(directories.root, latestApplySeq);
+                        }
+                    }
+                    // 锁内再次作废：等待锁期间并发 apply 可能已写入新令牌。
+                    const latestKnown = relayAttemptByRoot.get(directories.root);
+                    if (typeof latestKnown === 'string') {
+                        rememberReleasedRelayAttempt(directories.root, latestKnown);
+                        tombstoneAttempts.add(latestKnown);
+                    }
+                    relayAttemptByRoot.set(directories.root, SUPERSEDED_ATTEMPT);
+                    // 等待锁期间在途 /relay-sync 可能已激活映射：入锁后先再次撤销，
+                    // 即使随后墓碑落盘失败也不能让已取消接入继续可用。
+                    revokeRelayRoot(directories.root);
+                    // 进程重启后内存没有已知接入：补读持久化信封并墓碑其
+                    // attempt_id，避免旧标签页迟到的 apply/sync 重新写入。
+                    // 读盘失败时不能当“没有待墓碑令牌”继续清理并报成功：
+                    // 那会留下未墓碑的持久 attempt_id，迟到的 apply 可重新写入。
+                    let detailed = null;
+                    try {
+                        detailed = await readBindingRecordDetailed(directories);
+                    } catch {
+                        detailed = null;
+                    }
+                    if (!detailed || detailed.readFailed === true) {
+                        return { status: 'read_failed' };
+                    }
+                    if (detailed.record && typeof detailed.record.attemptId === 'string'
+                        && detailed.record.attemptId !== '') {
+                        rememberReleasedRelayAttempt(directories.root, detailed.record.attemptId);
+                        tombstoneAttempts.add(detailed.record.attemptId);
+                    }
+                    if (!(await persistTombstones())) return { status: 'failed' };
+                }
+                // 携带 attempt_id 时只有已知的当前接入不等于它才按 superseded
+                // 跳过；映射里没有记录（例如服务重启后旧标签页清理）时，必须
+                // 用请求携带的 auth_generation 与当前持久化绑定核对，防止换号后
+                // 旧标签页的延迟清理误删新绑定的凭据（进程重启后内存哨兵已丢失）。
+                const currentAttempt = relayAttemptByRoot.get(directories.root);
+                // 登录失效清理可能因存储失败留下残留信封/凭据；此时当前
+                // attempt 已被置为 superseded 哨兵，但 /release-custom-key 是
+                // 契约允许的重试清理入口，必须仍能按请求的 attempt_id 清理
+                // 残留。标记存在期间绑定已不可用；新登录写库成功会先清标记，
+                // 之后的旧 attempt 仍按 superseded 拒绝。
+                const invalidMarker = connectInvalidFor(directories.root);
+                const allowInvalidatedCleanup = invalidMarker !== null
+                    && invalidMarker.reason === LOGIN_INVALID_REASON;
+                if (attemptId !== null) {
+                    if (currentAttempt !== undefined) {
+                        if (currentAttempt !== attemptId && !allowInvalidatedCleanup) {
+                            // 内存令牌可能是尚未落盘就失败的新接入；此时持久化
+                            // 当前接入仍是旧 attempt，不能把旧 attempt 当作
+                            // superseded 写墓碑（否则下一次核对会误清有效 key）。
+                            let durable = null;
+                            try {
+                                durable = await readBindingRecordDetailed(directories);
+                            } catch {
+                                durable = null;
+                            }
+                            if (!durable || durable.readFailed === true) {
+                                // 读盘失败无法判断该 attempt 是否为持久化当前接入，
+                                // 但仍须记内存墓碑，阻止迟到的同 attempt apply/sync
+                                // 在读盘恢复后重新写入或激活。
+                                rememberReleasedRelayAttempt(directories.root, attemptId);
+                                return { status: 'read_failed' };
+                            }
+                            const durableAttemptId = durable.record
+                                ? (durable.record.attemptId || '')
+                                : '';
+                            const durableReleased = !!(durable.record
+                                && Array.isArray(durable.record.releasedAttempts)
+                                && durable.record.releasedAttempts.includes(attemptId));
+                            if (durableAttemptId === attemptId) {
+                                if (durableReleased) {
+                                    relayAttemptByRoot.set(directories.root, SUPERSEDED_ATTEMPT);
+                                    return { status: 'superseded' };
+                                }
+                                // 请求释放的是持久化当前接入：按当前接入继续清理，
+                                // 不写 superseded 墓碑。pending_only 在清理成功前
+                                // 不改写内存令牌（成功分支会自行置 superseded）。
+                                if (releaseBody.pendingOnly !== true) {
+                                    relayAttemptByRoot.set(directories.root, SUPERSEDED_ATTEMPT);
+                                }
+                            } else {
+                                // 本次取消的接入不是当前接入：记墓碑，防止其迟到
+                                // 的 /apply-model 在清理之后重新写入 pending/key。
+                                rememberReleasedRelayAttempt(directories.root, attemptId);
+                                tombstoneAttempts.add(attemptId);
+                                if (!(await persistTombstones())) return { status: 'failed' };
+                                return { status: 'superseded' };
+                            }
+                        }
+                    } else {
+                        const detailed = await readBindingRecordDetailed(directories);
+                        if (detailed.readFailed) return { status: 'read_failed' };
+                        if (detailed.record && !allowInvalidatedCleanup) {
+                            const currentGeneration = detailed.record.authGeneration || '';
+                            const currentAttemptId = detailed.record.attemptId || '';
+                            const sameDurableAttempt = currentAttemptId !== ''
+                                && currentAttemptId === attemptId;
+                            const generationMatches = releaseBody.authGeneration !== null
+                                && releaseBody.authGeneration === currentGeneration;
+                            if (!sameDurableAttempt || !generationMatches) {
+                                if (sameDurableAttempt) {
+                                    // 请求的是持久化当前接入但无法证明属于当前绑定：
+                                    // 拒绝释放且不写墓碑，避免响应 superseded 却把
+                                    // 有效当前接入标成已释放。
+                                    return { status: 'superseded' };
+                                }
+                                rememberReleasedRelayAttempt(directories.root, attemptId);
+                                tombstoneAttempts.add(attemptId);
+                                if (!(await persistTombstones())) return { status: 'failed' };
+                                return { status: 'superseded' };
+                            }
+                        }
+                    }
+                    // 若 pending_only 的原子写入已落盘（墓碑 + 轮换后的 attempt_id）
+                    // 但回读失败导致内存仍保留旧 attempt，迟到的全量 release 不能
+                    // 凭陈旧内存删除仍有效的 active 凭据；以持久化墓碑/令牌为准
+                    // 按 superseded 跳过。
+                    if (releaseBody.pendingOnly !== true && !allowInvalidatedCleanup
+                        && currentAttempt === attemptId) {
+                        let durable = null;
+                        try {
+                            durable = await readBindingRecordDetailed(directories);
+                        } catch {
+                            durable = null;
+                        }
+                        if (durable && durable.readFailed === true) {
+                            return { status: 'read_failed' };
+                        }
+                        if (durable && durable.record
+                            && durable.record.attemptId !== attemptId
+                            && Array.isArray(durable.record.releasedAttempts)
+                            && durable.record.releasedAttempts.includes(attemptId)) {
+                            rememberReleasedRelayAttempt(directories.root, attemptId);
+                            relayAttemptByRoot.set(directories.root, SUPERSEDED_ATTEMPT);
+                            return { status: 'superseded' };
+                        }
+                    }
+                    // 非 pending_only 的取消请求本身即作废该 attempt：在清理前先落盘
+                    // 墓碑（清理失败或进程重启后也不能让迟到请求复活），并同步记内存
+                    // 墓碑。等待锁期间在途 /relay-sync 可能已激活映射，先撤销当前
+                    // 映射，墓碑落盘失败也不得让旧接入继续可用。pending_only 的墓碑
+                    // 必须与 pending 清理原子落盘，避免清理失败/无 pending 时误把
+                    // 仍有效的 active 接入永久标成已释放。
+                    if (releaseBody.pendingOnly !== true) {
+                        revokeRelayRoot(directories.root);
+                        rememberReleasedRelayAttempt(directories.root, attemptId);
+                        tombstoneAttempts.add(attemptId);
+                        if (!(await persistTombstones())) return { status: 'failed' };
+                    }
+                }
+                // pending_only：仅取消 prepare-only pending（尚无 new_fingerprint），
+                // 保留既有 active relay credential/映射与 URL；用于 UI 因 prepare
+                // 快照不匹配中止切换时，避免误删正在使用的 active 中继凭据。
+                if (releaseBody.pendingOnly === true) {
+                    if (typeof clearRelayPendingOwnership !== 'function') {
+                        return { status: 'failed', reason: 'pending_clear_failed' };
+                    }
+                    let clearedPending;
+                    try {
+                        clearedPending = await clearRelayPendingOwnership(
+                            directories, undefined, attemptId,
+                        );
+                    } catch {
+                        return { status: 'failed', reason: 'pending_clear_failed' };
+                    }
+                    if (!clearedPending || clearedPending.ok !== true) {
+                        const reason = clearedPending
+                            && clearedPending.reason === 'pending_has_credential'
+                            ? 'pending_has_credential'
+                            : 'pending_clear_failed';
+                        return { status: 'failed', reason };
+                    }
+                    if (clearedPending.cleared !== true) {
+                        return { status: 'failed', reason: 'not_pending' };
+                    }
+                    if (attemptId !== null) {
+                        // pending 清理与墓碑已原子落盘：再作废内存中的当前接入
+                        // 令牌，防止迟到的全量 release（同一 attempt_id）误删之后
+                        // 激活的凭据。
+                        rememberReleasedRelayAttempt(directories.root, attemptId);
+                        relayAttemptByRoot.set(directories.root, SUPERSEDED_ATTEMPT);
+                    }
+                    return { status: 'cleared', cleared: true, pendingOnly: true };
+                }
+                // 离开 relay 目标 / 预设切换前清理：撤销该用户内存映射。
+                revokeRelayRoot(directories.root);
+                if (releasePluginArtifacts) {
+                    try {
+                        return await releasePluginArtifacts(directories);
+                    } catch {
+                        return { status: 'failed' };
+                    }
+                }
                 const read = await readBindingForRelease(directories);
                 if (read.readFailed) {
                     return { status: 'read_failed' };
@@ -2573,11 +3767,62 @@ function createCore(deps) {
                     return { cleared: false };
                 }
             });
+            if (outcome.status === 'superseded') {
+                sendJson(res, 200, { cleared: false, reason: 'superseded' });
+                return;
+            }
             if (outcome.status === 'read_failed') {
                 sendJson(res, 200, { cleared: false, reason: 'read_failed' });
                 return;
             }
-            sendJson(res, 200, { cleared: outcome.cleared });
+            if (outcome.status === 'failed') {
+                const failedPayload = { cleared: false };
+                if (typeof outcome.reason === 'string') failedPayload.reason = outcome.reason;
+                sendJson(res, 200, failedPayload);
+                return;
+            }
+            if (outcome.cleared === true) {
+                if (outcome.pendingOnly === true) {
+                    if (attemptId !== null) {
+                        rememberReleasedRelayAttempt(directories.root, attemptId);
+                    }
+                } else {
+                    // 登录失效清理失败后，/release-custom-key 是契约允许的重试
+                    // 清理入口：成功清掉插件自有 Custom 条目后必须把失效标记
+                    // 的 customCleared 置真，否则后续 /status 仍报
+                    // custom_cleared:false，UI 会把用户自配的第三方 URL 强清。
+                    const marker = connectInvalidFor(directories.root);
+                    if (marker !== null && marker.reason === LOGIN_INVALID_REASON) {
+                        marker.customCleared = true;
+                    }
+                    if (attemptId === null) {
+                        relayAttemptByRoot.set(directories.root, SUPERSEDED_ATTEMPT);
+                    } else {
+                        // 无论该 attempt 之前是否已登记，都记录墓碑：迟到的
+                        // /apply-model（同一 attempt_id）必须被拒绝，不能重新写入。
+                        rememberReleasedRelayAttempt(directories.root, attemptId);
+                    }
+                }
+            }
+            const payload = { cleared: outcome.cleared };
+            if (outcome.cleared === true && outcome.pendingOnly === true) {
+                payload.pending_only = true;
+            }
+            if (outcome.cleared === true
+                && (isPlainObject(outcome.url) || outcome.pendingOnly === true)) {
+                if (isPlainObject(outcome.url)) {
+                    // 告诉 UI 服务器是否真的把磁盘上的 relay URL 清掉了：若磁盘 URL
+                    // 已被其他标签页改成第三方/网关 base，matched=false 时绝不能让
+                    // 旧标签页用陈旧快照覆盖它。
+                    payload.url_cleared = outcome.url.changed === true;
+                }
+                try {
+                    const latestSettings = await readSettingsCompat(directories);
+                    const snapshot = clientSettingsSnapshot(latestSettings);
+                    if (snapshot) Object.assign(payload, snapshot);
+                } catch { /* snapshot optional */ }
+            }
+            sendJson(res, 200, payload);
         } catch (error) {
             sendError(res, error);
         }
@@ -2616,6 +3861,8 @@ function createCore(deps) {
             logoutRoot = root;
             beginLogout(root);
             bumpEpoch(root);
+            revokeRelayRoot(root);
+            relayAttemptByRoot.set(root, SUPERSEDED_ATTEMPT);
             // H11：同步摘除该 root 的连接会话与在途 start；任何正在 poll 的
             // approved 结果都会因会话身份/世代不符被丢弃（不落库、不报授权）。
             // 摘除前捕获已取到但尚未落盘的 approved 凭据：poll 与 logout 竞争时
@@ -2726,6 +3973,9 @@ function createCore(deps) {
                         // 绑定」会把这类并发退出误判成失效事件，落一个永久标记。
                         cleared = normalizeClearResult(
                             await withRootLock(root, async () => {
+                                // logout 入口已撤销一次；锁内再撤销一次，覆盖在
+                                // 入口与取得锁之间可能插入的映射激活。
+                                revokeRelayRoot(root);
                                 recordAtClear = await readBindingRecordFor(directories);
                                 // 信封已空时判不出 Custom 归属。若同 root 刚刚确认
                                 // 清干净（并发 logout 或先前的失效清理），且此刻仍
@@ -2855,113 +4105,1009 @@ function createCore(deps) {
     // 固定错误，不报告接入成功（fail-closed）。S6：每 root 限频 10 次/分（可配），
     // 写前必须已有信封（未授权 → 409），严格 body 白名单在限频之后执行。
     async function applyModelHandler(req, res) {
+        let snapshotDirectories = null;
         try {
             assertAllowedHost(req, allowedHosts);
             const directories = planRequireDirectories(req);
+            snapshotDirectories = directories;
             assertSameOrigin(req);
             const root = directories.root;
+            const requestSeq = (applyRequestSeqByRoot.get(root) || 0) + 1;
+            applyRequestSeqByRoot.set(root, requestSeq);
+            try { await reconcileRelayMapping(directories); } catch { /* best effort */ }
             const record = await resolveBindingRecordFor(directories);
             takeApplyToken(root);
             const epochAtStart = epochFor(root);
             const rawBody = await readPlanBody(req, APPLY_MODEL_BODY_MAX, invalidApplyModelRequest);
-            const { model } = validateApplyModelBody(rawBody);
+            const { model, attemptId: clientAttemptId } = validateApplyModelBody(rawBody);
             // 读 body 期间 logout / 登录失效 / 新 approved：不再写 Custom key
             // （避免把已退出或上一账号的 key 重新激活到 ST Custom 源）。
             if (epochFor(root) !== epochAtStart) throw bindingConflict();
             // G9：锁内重读信封、写前复核 credential/epoch、写 Custom、写后复核。
             // G1：写入值一律取锁内重新读到的信封 key，不用请求开始时捕获的 key。
+            // 三协议发送：face 与目标只由服务端按模型可见面 ∩ 门控求值。
             const outcome = await withRootLock(root, async () => {
                 if (epochFor(root) !== epochAtStart) {
-                    return { ok: false, conflict: true, known: true, customWritten: false, envelopeWritten: false };
+                    return { kind: 'conflict' };
                 }
-                const current = await readBindingRecordFor(directories);
-                if (!current || current.loginCredential !== record.loginCredential) {
-                    return { ok: false, conflict: true, known: true, customWritten: false, envelopeWritten: false };
-                }
-                if (!writeCustomSourceKey) {
-                    return { ok: false, conflict: false, known: true, customWritten: false, envelopeWritten: false };
-                }
-                // 安全前置：api_key_custom 会被 ST 的 Custom provider 按请求体里的
-                // custom_url 带出站。写入前确认用户当前设置确实指向网关基址——
-                // 挡住「Custom URL 还指着第三方就把网关 key 物化进去」的误配与
-                // 顺手利用（同源脚本仍可先改设置再调本路由，根治靠代理生成/
-                // ST 上游不信请求体，见 PR #3 复审）。settings 不可读（null）时
-                // 按“无法判定”放行，避免把读失败当成攻击。
-                if (readCustomUrl) {
-                    let customTarget = null;
-                    try {
-                        customTarget = await readCustomUrl(directories);
-                    } catch {
-                        customTarget = null;
+                const releaseBarrier = unconditionalReleaseBarrierByRoot.get(root);
+                if (typeof releaseBarrier === 'number' && requestSeq <= releaseBarrier) {
+                    if (clientAttemptId) {
+                        rememberReleasedRelayAttempt(root, clientAttemptId);
+                        if (!(await persistReleasedAttempt(directories, clientAttemptId))) {
+                            return { kind: 'write_partial' };
+                        }
                     }
-                    if (typeof customTarget === 'string' && customTarget !== GATEWAY_CUSTOM_BASE_URL) {
+                    return { kind: 'attempt_released' };
+                }
+                // 更早进入处理器但更晚到达锁的迟到请求不得覆盖较新接入（无论
+                // 是否携带 attempt_id）；新发起的接入序号更高，仍可正常覆盖。
+                const knownAttempt = relayAttemptByRoot.get(root);
+                const knownSeq = relayAttemptSeqByRoot.get(root);
+                if (typeof knownSeq === 'number' && knownSeq > requestSeq) {
+                    if (clientAttemptId && knownAttempt !== clientAttemptId) {
+                        rememberReleasedRelayAttempt(root, clientAttemptId);
+                        if (!(await persistReleasedAttempt(directories, clientAttemptId))) {
+                            return { kind: 'write_partial' };
+                        }
+                    }
+                    return { kind: 'attempt_released' };
+                }
+                if (clientAttemptId && isReleasedRelayAttempt(root, clientAttemptId)) {
+                    return { kind: 'attempt_released' };
+                }
+                let current = await readBindingRecordFor(directories);
+                if (!current || current.loginCredential !== record.loginCredential) {
+                    return { kind: 'conflict' };
+                }
+                if (clientAttemptId && Array.isArray(current.releasedAttempts)
+                    && current.releasedAttempts.includes(clientAttemptId)) {
+                    rememberReleasedRelayAttempt(root, clientAttemptId);
+                    return { kind: 'attempt_released' };
+                }
+                const usable = relayUsableFaces();
+                const selection = await fetchModelForSelection(current, model);
+                if (selection.unauthorized) {
+                    const invalidation = await handleModelCatalogUnauthorizedLocked(
+                        directories, current.loginCredential, epochAtStart,
+                    );
+                    if (invalidation === 'conflict') throw bindingConflict();
+                    if (invalidation === true || invalidation === 'read_failed') throw loginInvalid();
+                    throw bindingConflict();
+                }
+                const modelItem = selection.item;
+                if (epochFor(root) !== epochAtStart || isLogoutInFlight(root)) {
+                    return { kind: 'conflict' };
+                }
+                const face = chooseFaceForModel(modelItem, usable);
+                if (!face) {
+                    // 非 chat 模型在固定端口未绑定时按契约返回 503，而不是误报
+                    // “模型没有可用 face”；未验证/未挂载面仍是 422 前置拒绝。
+                    const declared = modelItem && Array.isArray(modelItem.protocol_faces)
+                        ? modelItem.protocol_faces
+                        : [];
+                    const nonChatDeclared = !declared.includes('chat')
+                        && (declared.includes('anthropic') || declared.includes('responses'));
+                    if (nonChatDeclared && (!relayRuntime || relayRuntime.isListening() !== true)) {
+                        return { kind: 'relay_unavailable' };
+                    }
+                    return { kind: 'precondition' };
+                }
+                const settings = await readSettingsCompat(directories);
+                if (epochFor(root) !== epochAtStart || isLogoutInFlight(root)) {
+                    return { kind: 'conflict' };
+                }
+                if (face === 'chat') {
+                    if (!settings.readable || settings.customUrl !== GATEWAY_CUSTOM_BASE_URL) {
                         return {
-                            ok: false,
-                            customTarget: true,
-                            known: true,
-                            customWritten: false,
-                            envelopeWritten: false,
+                            kind: 'target_mismatch',
+                            settingsChanged: true,
+                            settingsSnapshot: clientSettingsSnapshot(settings),
                         };
                     }
+                    // chat 写入同样登记本次接入令牌，供界面取消/失败时用
+                    // /release-custom-key 的 attempt_id 栅栏防止误删较新接入的 key。
+                    const attemptId = clientAttemptId || crypto.randomBytes(16).toString('base64url');
+                    const previousAttempt = relayAttemptByRoot.get(root);
+                    const previousAttemptSeq = relayAttemptSeqByRoot.get(root);
+                    const rollbackAttempt = () => {
+                        if (relayAttemptByRoot.get(root) !== attemptId) return;
+                        if (previousAttempt === undefined) relayAttemptByRoot.delete(root);
+                        else relayAttemptByRoot.set(root, previousAttempt);
+                        if (previousAttemptSeq === undefined) relayAttemptSeqByRoot.delete(root);
+                        else relayAttemptSeqByRoot.set(root, previousAttemptSeq);
+                    };
+                    relayAttemptByRoot.set(root, attemptId);
+                    relayAttemptSeqByRoot.set(root, requestSeq);
+                    let working = current;
+                    // 从 relay 模式切回 chat：先撤销映射并按归属清理 relay 条目与
+                    // relay_ownership，再写网关 key。
+                    if (current.relayOwnership) {
+                        if (!cleanupPluginArtifacts) {
+                            rollbackAttempt();
+                            return { kind: 'conflict' };
+                        }
+                        let cleaned;
+                        try {
+                            cleaned = await cleanupPluginArtifacts(directories, current, {
+                                clearUrl: false,
+                                clearOwnership: true,
+                            });
+                        } catch {
+                            rollbackAttempt();
+                            return { kind: 'write_partial' };
+                        }
+                        if (!cleaned || cleaned.ok !== true) {
+                            rollbackAttempt();
+                            return { kind: 'write_partial' };
+                        }
+                        revokeRelayRoot(root);
+                        if (epochFor(root) !== epochAtStart || isLogoutInFlight(root)) {
+                            rollbackAttempt();
+                            return { kind: 'write_partial' };
+                        }
+                        const afterClean = await readBindingRecordFor(directories);
+                        if (!afterClean || afterClean.loginCredential !== current.loginCredential) {
+                            rollbackAttempt();
+                            return { kind: 'conflict' };
+                        }
+                        working = afterClean;
+                    } else {
+                        revokeRelayRoot(root);
+                    }
+                    if (!writeCustomSourceKey) {
+                        rollbackAttempt();
+                        return {
+                            kind: 'normalized',
+                            normalized: {
+                                ok: false, conflict: false, known: true,
+                                customWritten: false, envelopeWritten: false,
+                            },
+                        };
+                    }
+                    let normalized;
+                    try {
+                        normalized = normalizeCustomWriteResult(await writeCustomSourceKey(
+                            directories,
+                            working.key,
+                            {
+                                expectedLoginCredential: working.loginCredential,
+                                attemptId,
+                            },
+                        ));
+                    } catch {
+                        return {
+                            kind: 'normalized',
+                            normalized: {
+                                ok: false, conflict: false, known: false,
+                                customWritten: null, envelopeWritten: null,
+                            },
+                        };
+                    }
+                    if (normalized.conflict) {
+                        if (normalized.known === true
+                            && normalized.customWritten === false
+                            && normalized.envelopeWritten === false) {
+                            rollbackAttempt();
+                        }
+                        return { kind: 'normalized', normalized };
+                    }
+                    if (!normalized.ok) {
+                        if (normalized.known === true
+                            && normalized.customWritten === false
+                            && normalized.envelopeWritten === false) {
+                            rollbackAttempt();
+                        }
+                        return { kind: 'normalized', normalized };
+                    }
+                    if (epochFor(root) !== epochAtStart) {
+                        return {
+                            kind: 'normalized',
+                            normalized: {
+                                ok: false, conflict: true, known: normalized.known,
+                                customWritten: normalized.customWritten,
+                                envelopeWritten: normalized.envelopeWritten,
+                            },
+                        };
+                    }
+                    const after = await readBindingRecordFor(directories);
+                    if (!after || after.loginCredential !== working.loginCredential
+                        || after.key !== working.key) {
+                        return {
+                            kind: 'normalized',
+                            normalized: {
+                                ok: false, conflict: true, known: normalized.known,
+                                customWritten: normalized.customWritten,
+                                envelopeWritten: normalized.envelopeWritten,
+                            },
+                        };
+                    }
+                    // 写 Custom 期间另一标签页可能把 URL 改成第三方：必须重读
+                    // settings 复核 chat 网关模式，漂移时立刻删除刚写入的插件
+                    // key 并按 settings_changed 失败，不能让 key 留在第三方 URL 下。
+                    let latestSettings = null;
+                    try {
+                        latestSettings = await readSettingsCompat(directories);
+                    } catch {
+                        latestSettings = null;
+                    }
+                    if (!latestSettings || latestSettings.readable !== true
+                        || latestSettings.customUrl !== GATEWAY_CUSTOM_BASE_URL) {
+                        let cleaned = false;
+                        if (typeof cleanupPluginArtifacts === 'function') {
+                            try {
+                                const cleanup = await cleanupPluginArtifacts(directories, after, {
+                                    clearUrl: false,
+                                    clearOwnership: true,
+                                });
+                                cleaned = !!(cleanup && cleanup.ok === true);
+                            } catch {
+                                cleaned = false;
+                            }
+                        }
+                        return {
+                            kind: 'settings_changed',
+                            cleaned,
+                            settingsSnapshot: clientSettingsSnapshot(latestSettings),
+                        };
+                    }
+                    return { kind: 'normalized', normalized };
                 }
-                let normalized;
+                // 非 chat 面只做 prepare：不写 api_key_custom、不要求当前 URL 等于目标。
+                if (!relayRuntime || relayRuntime.isListening() !== true) {
+                    return { kind: 'relay_unavailable' };
+                }
+                if (!relayPreconditionsOk(settings)) return { kind: 'precondition' };
+                if (!usable.includes(face)) return { kind: 'precondition' };
+                if (current.relayOwnership && current.relayOwnership.pending) {
+                    const pending = current.relayOwnership.pending;
+                    // 仅 prepare 留下、尚未写任何凭据的 pending（newFingerprint 为空），
+                    // 且当前 settings URL 已不指向该 pending 目标：视为 stale，可在
+                    // 用户显式重试 /apply-model 时先清 pending 再重新 prepare。
+                    // 已持久化 pending（URL 已匹配）或已写凭据的 pending 一律拒绝。
+                    const preparedAt = relayPrepareAt.get(root);
+                    const staleByAge = typeof preparedAt !== 'number'
+                        || (now() - preparedAt) >= RELAY_STALE_PREPARE_MS;
+                    const stalePrepare = pending.newFingerprint === null
+                        && settings.customUrl !== pending.targetBaseUrl
+                        && staleByAge
+                        && typeof clearRelayPendingOwnership === 'function';
+                    if (!stalePrepare) return { kind: 'precondition' };
+                    let cleared;
+                    try {
+                        cleared = await clearRelayPendingOwnership(
+                            directories, current.loginCredential,
+                        );
+                    } catch {
+                        return { kind: 'write_partial' };
+                    }
+                    if (!cleared || cleared.ok !== true) return { kind: 'write_partial' };
+                    relayPrepareAt.delete(root);
+                    relayAttemptByRoot.delete(root);
+                    current = await readBindingRecordFor(directories);
+                    if (!current || current.loginCredential !== record.loginCredential) {
+                        return { kind: 'conflict' };
+                    }
+                    if (current.relayOwnership && current.relayOwnership.pending) {
+                        return { kind: 'precondition' };
+                    }
+                }
+                const pre = classifyCustomPreState
+                    ? await classifyCustomPreState(directories, current)
+                    : { ok: false };
+                if (!pre || pre.ok !== true || (pre.state !== 'empty' && pre.state !== 'plugin')) {
+                    return { kind: 'precondition' };
+                }
+                const allowedPrepareUrl = settings.customUrl === ''
+                    || settings.customUrl === GATEWAY_CUSTOM_BASE_URL
+                    || relayTargetUrls(current.relayOwnership).includes(settings.customUrl)
+                    || (current.relayOwnership === null && isKnownRelayBaseUrl(settings.customUrl));
+                if (!allowedPrepareUrl) {
+                    return { kind: 'precondition' };
+                }
+                const targetBaseUrl = relayRuntime.baseUrlForFace(face);
+                if (typeof targetBaseUrl !== 'string' || !prepareRelayOwnership) {
+                    return { kind: 'precondition' };
+                }
+                // prepare 前重读 settings：模型目录查询/前置态读取期间另一标签页
+                // 可能改了 URL/model；与最初读到的值不一致时按 settings_changed
+                // 中止，并把服务器观测到的磁盘值作为快照返回给 UI 比对/对齐。
+                let latestPrepareSettings = null;
                 try {
-                    normalized = normalizeCustomWriteResult(await writeCustomSourceKey(
-                        directories,
-                        current.key,
-                        { expectedLoginCredential: current.loginCredential },
-                    ));
+                    latestPrepareSettings = await readSettingsCompat(directories);
                 } catch {
-                    // 适配器异常：无法得知写入进度（可能 partial）。
-                    return { ok: false, conflict: false, known: false, customWritten: null, envelopeWritten: null };
+                    latestPrepareSettings = null;
                 }
-                if (normalized.conflict) return normalized;
-                if (epochFor(root) !== epochAtStart) {
+                if (epochFor(root) !== epochAtStart || isLogoutInFlight(root)) {
+                    return { kind: 'conflict' };
+                }
+                if (!latestPrepareSettings || latestPrepareSettings.readable !== true
+                    || !relayPreconditionsOk(latestPrepareSettings)
+                    || latestPrepareSettings.customUrl !== settings.customUrl
+                    || latestPrepareSettings.customModel !== settings.customModel) {
+                    const settingsSnapshot = clientSettingsSnapshot(latestPrepareSettings);
+                    const cleanup = await cleanupRelayDriftArtifacts(
+                        directories, current, latestPrepareSettings,
+                    );
+                    if (!cleanup.ok) {
+                        return {
+                            kind: 'settings_changed',
+                            cleaned: false,
+                            activeCleanupFailed: cleanup.needed === true,
+                            settingsSnapshot,
+                        };
+                    }
                     return {
-                        ok: false,
-                        conflict: true,
-                        known: normalized.known,
-                        customWritten: normalized.customWritten,
-                        envelopeWritten: normalized.envelopeWritten,
+                        kind: 'settings_changed',
+                        cleaned: true,
+                        settingsSnapshot,
                     };
                 }
-                const after = await readBindingRecordFor(directories);
-                if (!after || after.loginCredential !== current.loginCredential
-                    || after.key !== current.key) {
+                // 客户端可预先生成 attempt_id，使响应丢失/超时后的清理也能
+                // 精确栅栏到本次接入；未提供时由服务端生成。必须在写 pending
+                // 之前登记，才能覆盖 prepare 部分写入/响应丢失后的清理。
+                const attemptId = clientAttemptId || crypto.randomBytes(16).toString('base64url');
+                const previousAttempt = relayAttemptByRoot.get(root);
+                const previousAttemptSeq = relayAttemptSeqByRoot.get(root);
+                const rollbackAttempt = () => {
+                    if (relayAttemptByRoot.get(root) !== attemptId) return;
+                    if (previousAttempt === undefined) relayAttemptByRoot.delete(root);
+                    else relayAttemptByRoot.set(root, previousAttempt);
+                    if (previousAttemptSeq === undefined) relayAttemptSeqByRoot.delete(root);
+                    else relayAttemptSeqByRoot.set(root, previousAttemptSeq);
+                };
+                relayAttemptByRoot.set(root, attemptId);
+                relayAttemptSeqByRoot.set(root, requestSeq);
+                let prepared;
+                try {
+                    prepared = await prepareRelayOwnership(directories, {
+                        face,
+                        targetBaseUrl,
+                        expectedLoginCredential: current.loginCredential,
+                        attemptId,
+                    });
+                } catch {
+                    return { kind: 'write_partial' };
+                }
+                if (!prepared || prepared.ok !== true) {
+                    if (prepared && prepared.reason === 'conflict') {
+                        rollbackAttempt();
+                        return { kind: 'conflict' };
+                    }
+                    if (prepared && prepared.partial === true) return { kind: 'write_partial' };
+                    rollbackAttempt();
+                    return { kind: 'write_failed' };
+                }
+                // prepare 已写入 pending；期间 logout/epoch 变化不能再报成功，
+                // 否则 UI 会把 relay URL 落盘到已退出的配置上。
+                if (epochFor(root) !== epochAtStart || isLogoutInFlight(root)) {
+                    return { kind: 'write_partial' };
+                }
+                // 写 pending 期间另一标签页可能改了 settings：写前读到的快照
+                // 已不新鲜，必须写后重读核对；漂移时立即取消本次刚写入的
+                // pending 并按 settings_changed 中止，绝不把旧快照当新鲜基线
+                // 返回给 UI 覆盖磁盘上的新设置。
+                let postPrepareSettings = null;
+                try {
+                    postPrepareSettings = await readSettingsCompat(directories);
+                } catch {
+                    postPrepareSettings = null;
+                }
+                if (epochFor(root) !== epochAtStart || isLogoutInFlight(root)) {
+                    return { kind: 'write_partial' };
+                }
+                if (!postPrepareSettings || postPrepareSettings.readable !== true
+                    || !relayPreconditionsOk(postPrepareSettings)
+                    || postPrepareSettings.customUrl !== latestPrepareSettings.customUrl
+                    || postPrepareSettings.customModel !== latestPrepareSettings.customModel) {
+                    const settingsSnapshot = clientSettingsSnapshot(postPrepareSettings);
+                    const needsActiveCleanup = relaySettingsDriftNeedsCleanup(
+                        current, postPrepareSettings,
+                    );
+                    if (needsActiveCleanup) {
+                        revokeRelayRoot(root);
+                        let pendingCleared = false;
+                        if (typeof clearRelayPendingOwnership === 'function') {
+                            try {
+                                const clearedPending = await clearRelayPendingOwnership(
+                                    directories, current.loginCredential, attemptId,
+                                );
+                                pendingCleared = !!(clearedPending
+                                    && clearedPending.ok === true
+                                    && clearedPending.cleared === true);
+                            } catch { pendingCleared = false; }
+                        }
+                        let latestRecord = null;
+                        try {
+                            latestRecord = await readBindingRecordFor(directories);
+                        } catch { latestRecord = null; }
+                        let activeCleaned = false;
+                        if (latestRecord && typeof cleanupPluginArtifacts === 'function') {
+                            try {
+                                const result = await cleanupPluginArtifacts(
+                                    directories, latestRecord,
+                                    { clearUrl: true, clearOwnership: true },
+                                );
+                                activeCleaned = !!(result && result.ok === true);
+                            } catch { activeCleaned = false; }
+                        }
+                        if (!activeCleaned) {
+                            return {
+                                kind: 'settings_changed',
+                                cleaned: false,
+                                activeCleanupFailed: true,
+                                settingsSnapshot,
+                            };
+                        }
+                        rememberReleasedRelayAttempt(root, attemptId);
+                        relayAttemptByRoot.set(root, SUPERSEDED_ATTEMPT);
+                        relayPrepareAt.delete(root);
+                        const tombstoneOk = pendingCleared
+                            ? true
+                            : await persistReleasedAttempt(directories, attemptId);
+                        return {
+                            kind: 'settings_changed',
+                            cleaned: tombstoneOk,
+                            settingsSnapshot,
+                        };
+                    }
+                    let clearedPending = null;
+                    if (typeof clearRelayPendingOwnership === 'function') {
+                        try {
+                            clearedPending = await clearRelayPendingOwnership(
+                                directories, current.loginCredential, attemptId,
+                            );
+                        } catch { clearedPending = null; }
+                    }
+                    if (!clearedPending || clearedPending.ok !== true
+                        || clearedPending.cleared !== true) {
+                        // 没有 active relay 凭据暴露在第三方 URL 下：仅 pending
+                        // 清理失败按 settings_changed（cleaned:false）返回，UI
+                        // 保留 active 映射且不得升级为全量清理。
+                        return {
+                            kind: 'settings_changed',
+                            cleaned: false,
+                            settingsSnapshot,
+                        };
+                    }
+                    rememberReleasedRelayAttempt(root, attemptId);
+                    relayAttemptByRoot.set(root, SUPERSEDED_ATTEMPT);
+                    relayPrepareAt.delete(root);
                     return {
-                        ok: false,
-                        conflict: true,
-                        known: normalized.known,
-                        customWritten: normalized.customWritten,
-                        envelopeWritten: normalized.envelopeWritten,
+                        kind: 'settings_changed',
+                        cleaned: true,
+                        settingsSnapshot,
                     };
                 }
-                return normalized;
+                relayPrepareAt.set(root, now());
+                return {
+                    kind: 'prepared',
+                    face,
+                    base_url: targetBaseUrl,
+                    attempt_id: attemptId,
+                    settingsSnapshot: {
+                        custom_url: postPrepareSettings.customUrl,
+                        custom_model: postPrepareSettings.customModel,
+                    },
+                };
             });
             // H5：冲突只有“可证明完全未写”（known 且 custom/envelope 都 false）
-            // 才能按 409 让 UI 安全回滚 URL；只要已知任一写入或结果未知（例如
-            // 适配器先写归属后 epoch 变化），一律按 partial 502——写后不得把
-            // 已发生的副作用谎报成“未接入、可回滚”。
-            if (outcome.customTarget) throw customTargetMismatch();
-            if (outcome.conflict) {
-                const fullyUnwritten = outcome.known === true
-                    && outcome.customWritten === false
-                    && outcome.envelopeWritten === false;
+            // 才能按 409 让 UI 安全回滚 URL；只要已知任一写入或结果未知，按 partial 502。
+            // 注意 Custom 写失败后的归属回滚可能已把本次 attempt_id 透传写入信封
+            // （适配器仍报 envelopeWritten:false）；该子例不改变错误映射，但内存
+            // 令牌回滚不代表信封里没有记录该 attempt_id。
+            if (outcome.kind === 'target_mismatch') {
+                const extra = outcome.settingsChanged === true
+                    ? { settings_changed: true }
+                    : undefined;
+                if (extra && outcome.settingsSnapshot) Object.assign(extra, outcome.settingsSnapshot);
+                throw customTargetMismatch(extra);
+            }
+            if (outcome.kind === 'attempt_released') throw attemptReleased();
+            if (outcome.kind === 'settings_changed') {
+                const extra = { settings_changed: true };
+                if (outcome.settingsSnapshot) Object.assign(extra, outcome.settingsSnapshot);
+                if (outcome.activeCleanupFailed === true) {
+                    extra.active_cleanup_failed = true;
+                }
+                if (outcome.cleaned === false) {
+                    throw customSourceWritePartial(extra);
+                }
+                throw customSettingsChanged(extra);
+            }
+            if (outcome.kind === 'conflict') throw bindingConflict();
+            if (outcome.kind === 'precondition') throw relayPreconditionFailed();
+            if (outcome.kind === 'relay_unavailable') throw relayUnavailable();
+            if (outcome.kind === 'write_partial') throw customSourceWritePartial();
+            if (outcome.kind === 'write_failed') throw customSourceWriteFailed();
+            if (outcome.kind === 'prepared') {
+                sendJson(res, 200, {
+                    status: 'prepared',
+                    model,
+                    face: outcome.face,
+                    base_url: outcome.base_url,
+                    attempt_id: outcome.attempt_id,
+                    settings_snapshot: outcome.settingsSnapshot,
+                });
+                return;
+            }
+            const normalized = outcome.normalized;
+            if (normalized.conflict) {
+                const fullyUnwritten = normalized.known === true
+                    && normalized.customWritten === false
+                    && normalized.envelopeWritten === false;
                 if (fullyUnwritten) throw bindingConflict();
                 throw customSourceWritePartial();
             }
-            if (!outcome.ok) {
-                // G1：信封归属已写/写入状态未知 → 结果不确定，返回 partial；
-                // 只有明确“完全未写”才允许 UI 安全回滚 custom_url/custom_model。
-                if (outcome.known === true
-                    && outcome.customWritten === false
-                    && outcome.envelopeWritten === false) {
+            if (!normalized.ok) {
+                if (normalized.known === true
+                    && normalized.customWritten === false
+                    && normalized.envelopeWritten === false) {
                     throw customSourceWriteFailed();
                 }
                 throw customSourceWritePartial();
             }
             sendJson(res, 200, { status: 'applied', model });
         } catch (error) {
+            // 写面冲突（logout/重绑/epoch 变化/登录失效/attempt 已取消）统一
+            // 409 not_connected；额外标记 binding_changed 供 UI 判断不能用旧快照
+            // 回滚（重绑后旧 relay 快照恢复会在新绑定上重新 prepare/sync，覆盖
+            // 新账号配置）。
+            if (error instanceof GatewayError && error.status === 409
+                && error.code === 'not_connected') {
+                error.extra = { ...(error.extra || {}), binding_changed: true };
+            }
+            if (error instanceof GatewayError && error.extra
+                && (error.extra.settings_changed === true
+                    || error.extra.binding_changed === true)
+                && !Object.hasOwn(error.extra, 'current_custom_url')
+                && snapshotDirectories !== null) {
+                try {
+                    const latestSettings = await readSettingsCompat(snapshotDirectories);
+                    const snapshot = clientSettingsSnapshot(latestSettings);
+                    if (snapshot) error.extra = { ...error.extra, ...snapshot };
+                } catch { /* snapshot optional */ }
+            }
+            sendError(res, error);
+        }
+    }
+
+    // ===== POST /relay-sync：非 chat 中继凭据唯一对外 HTTP 写路由 =====
+    async function relaySyncHandler(req, res) {
+        let root = null;
+        let started = false;
+        let skipFinalRevoke = false;
+        try {
+            assertAllowedHost(req, allowedHosts);
+            const directories = planRequireDirectories(req);
+            assertSameOrigin(req);
+            root = directories.root;
+            takeRelaySyncToken(root);
+            const syncBody = await readOptionalRelaySyncBody(req);
+            started = true;
+            const startEpoch = epochFor(root);
+            await withRootLock(root, async () => {
+                let targetBaseUrlForFailure = null;
+                let baselineSettings = null;
+                let failureCleanupAttempted = false;
+                let pendingTransitionForFailure = false;
+                let pendingTargetBaseUrlForFailure = null;
+                let preserveActiveMapping = false;
+                let transitioningToPending = false;
+                try {
+                    if (epochFor(root) !== startEpoch || isLogoutInFlight(root)) {
+                        // 尚未做任何写入：绑定已变（例如同账号重连已恢复新映射）
+                        // 或 logout 已撤销；不得在这里/外层 catch 再撤销新映射。
+                        skipFinalRevoke = true;
+                        throw bindingConflict();
+                    }
+                    let current = await resolveBindingRecordFor(directories);
+                    if (syncBody.attemptId !== null) {
+                        const knownAttempt = relayAttemptByRoot.get(root);
+                        const released = isReleasedRelayAttempt(root, syncBody.attemptId)
+                            || (Array.isArray(current.releasedAttempts)
+                                && current.releasedAttempts.includes(syncBody.attemptId));
+                        if (released
+                            || (knownAttempt !== undefined && knownAttempt !== syncBody.attemptId)
+                            || current.attemptId !== syncBody.attemptId) {
+                            // 迟到的旧 attempt 同步：不得覆盖/轮换较新接入的凭据。
+                            skipFinalRevoke = true;
+                            throw bindingConflict();
+                        }
+                    }
+                    // 归属核对放在 attempt 校验之后：迟到的旧 attempt 不得在
+                    // 核对过程中触发清理/撤销，也不得因 settings 不可读被误处理。
+                    try { await reconcileRelayMappingLocked(directories); } catch { /* best effort */ }
+                    // 核对可能按归属清理/撤销映射或改写信封，重新读取当前绑定。
+                    current = await resolveBindingRecordFor(directories);
+                    if (syncBody.attemptId !== null
+                        && (isReleasedRelayAttempt(root, syncBody.attemptId)
+                            || current.attemptId !== syncBody.attemptId
+                            || (Array.isArray(current.releasedAttempts)
+                                && current.releasedAttempts.includes(syncBody.attemptId)))) {
+                        skipFinalRevoke = true;
+                        throw bindingConflict();
+                    }
+                    const settings = await readSettingsCompat(directories);
+                    baselineSettings = settings;
+                    const ownership = current.relayOwnership;
+                    const pending = ownership && ownership.pending ? ownership.pending : null;
+                    let face;
+                    let targetBaseUrl;
+                    let pendingTransition = false;
+                    let noAttemptPendingConfirm = false;
+                    if (pending) {
+                        // active + pending 且 settings 仍指向 active base：这是另一
+                        // 标签页 prepare 了新面但尚未持久化 URL 的过渡态。按 active
+                        // 目标做非破坏性幂等确认，不能把 active URL 当漂移清理掉。
+                        if (ownership.active && ownership.face && ownership.baseUrl
+                            && (pending.face !== ownership.face
+                                || pending.targetBaseUrl !== ownership.baseUrl)
+                            && settings.readable === true
+                            && settings.customUrl === ownership.baseUrl) {
+                            face = ownership.face;
+                            targetBaseUrl = ownership.baseUrl;
+                            pendingTransition = true;
+                            pendingTransitionForFailure = true;
+                            pendingTargetBaseUrlForFailure = pending.targetBaseUrl;
+                        } else if (syncBody.attemptId === null
+                            && !pending.newFingerprint
+                            && current.attemptId !== ''
+                            && ownership.active && ownership.face && ownership.baseUrl
+                            && pending.face === ownership.face
+                            && pending.targetBaseUrl === ownership.baseUrl
+                            && settings.readable === true
+                            && settings.customUrl === ownership.baseUrl) {
+                            // 同面同目标的 prepare-only pending（例如同面换模型）：
+                            // 状态刷新触发的无 attempt 同步只做 active 幂等确认，
+                            // 不消费另一接入流程的 pending。
+                            face = ownership.face;
+                            targetBaseUrl = ownership.baseUrl;
+                            noAttemptPendingConfirm = true;
+                        } else {
+                            face = pending.face;
+                            targetBaseUrl = pending.targetBaseUrl;
+                        }
+                    } else if (ownership && ownership.active && ownership.face && ownership.baseUrl) {
+                        face = ownership.face;
+                        targetBaseUrl = ownership.baseUrl;
+                    } else {
+                        // 无归属时保持旧错误优先级：先报中继不可用/面无可用/依赖缺失，
+                        // 再按前置拒绝；此分支没有插件 relay 凭据可清理。
+                        if (!relayRuntime || relayRuntime.isListening() !== true) {
+                            throw relayUnavailable();
+                        }
+                        const noOwnershipUsable = relayUsableFaces();
+                        if (noOwnershipUsable.length === 0) throw relayPreconditionFailed();
+                        if (!writeRelayCredential) throw relayUnavailable();
+                        throw relayPreconditionFailed();
+                    }
+                    targetBaseUrlForFailure = targetBaseUrl;
+                    if (pending && syncBody.attemptId === null
+                        && current.attemptId !== ''
+                        && !pendingTransition && !noAttemptPendingConfirm
+                        && relayPreconditionsOk(settings)
+                        && settings.customUrl === pending.targetBaseUrl) {
+                        // 无 attempt 的状态同步不得消费另一接入流程已落盘的
+                        // pending（否则会轮换掉对方凭据并换新 attempt_id，使
+                        // 其带 attempt 的提交 409）。保留 active 凭据/映射/pending，
+                        // 按绑定冲突让状态同步对齐磁盘，由携带 attempt_id 的
+                        // 接入流程完成提交。无 attempt_id 的历史/遗留 pending
+                        // 没有可被抢占的接入令牌，仍允许旧轮换语义。
+                        preserveActiveMapping = true;
+                        throw bindingConflict();
+                    }
+                    if (!relayRuntime || relayRuntime.isListening() !== true) {
+                        throw relayUnavailable();
+                    }
+                    const usable = relayUsableFaces();
+                    if (usable.length === 0) throw relayPreconditionFailed();
+                    if (!writeRelayCredential) throw relayUnavailable();
+                    if (!relayPreconditionsOk(settings)
+                        || settings.customUrl !== targetBaseUrl) {
+                        throw relayPreconditionFailed();
+                    }
+                    if (!usable.includes(face)
+                        || relayRuntime.baseUrlForFace(face) !== targetBaseUrl) {
+                        throw relayPreconditionFailed();
+                    }
+                    const selection = await fetchModelForSelection(current, settings.customModel);
+                    if (selection.unauthorized) {
+                        const invalidation = await handleModelCatalogUnauthorizedLocked(
+                            directories, current.loginCredential, startEpoch,
+                        );
+                        if (invalidation === 'conflict') throw bindingConflict();
+                        if (invalidation === true || invalidation === 'read_failed') throw loginInvalid();
+                        throw bindingConflict();
+                    }
+                    const modelItem = selection.item;
+                    if (!modelItem || !Array.isArray(modelItem.protocol_faces)
+                        || !modelItem.protocol_faces.includes(face)) {
+                        throw relayPreconditionFailed();
+                    }
+                    const pre = classifyCustomPreState
+                        ? await classifyCustomPreState(directories, current)
+                        : { ok: false };
+                    if (!pre || pre.ok !== true || (pre.state !== 'empty' && pre.state !== 'plugin')) {
+                        throw relayPreconditionFailed();
+                    }
+                    // 模型目录查询/前置态读取可能等待较久：写凭据前重读 settings，
+                    // 防止期间 URL/模型/注入设置被改成第三方或失效后仍用旧快照提交。
+                    const latestSettings = await readSettingsCompat(directories);
+                    if (!relayPreconditionsOk(latestSettings)
+                        || latestSettings.customUrl !== targetBaseUrl
+                        || latestSettings.customModel !== settings.customModel) {
+                        throw relayPreconditionFailed();
+                    }
+                    if (epochFor(root) !== startEpoch || isLogoutInFlight(root)) {
+                        skipFinalRevoke = true;
+                        throw bindingConflict();
+                    }
+                    // 幂等：无 pending，或处于 active+pending 过渡态且 URL 仍指向
+                    // active base；内存映射指纹/身份、信封 active 与 Custom 唯一条目
+                    // 全部一致时幂等返回，不重写 secret/不破坏 pending。
+                    if (!pending || pendingTransition || noAttemptPendingConfirm) {
+                        let mappingConsistent = false;
+                        if (typeof relayRuntime.getMappingInfo === 'function') {
+                            const info = relayRuntime.getMappingInfo(root);
+                            mappingConsistent = !!(info
+                                && info.tokenHash === ownership.active
+                                && info.face === face
+                                && info.baseUrl === targetBaseUrl
+                                && info.loginCredential === current.loginCredential
+                                && info.authGeneration === (current.authGeneration || ''));
+                        } else if (typeof relayRuntime.getMappingFingerprint === 'function') {
+                            const mapped = relayRuntime.getMappingFingerprint(root);
+                            mappingConsistent = mapped !== null && mapped === ownership.active;
+                        }
+                        let consistent = false;
+                        if (inspectRelayActive) {
+                            const checked = await inspectRelayActive(directories, ownership.active);
+                            consistent = !!(checked && checked.ok === true && checked.consistent === true);
+                        }
+                        if (mappingConsistent && consistent) {
+                            const finalSettings = await readSettingsCompat(directories);
+                            if (!relayPreconditionsOk(finalSettings)
+                                || finalSettings.customUrl !== targetBaseUrl
+                                || finalSettings.customModel !== settings.customModel) {
+                                throw relayPreconditionFailed();
+                            }
+                            if (epochFor(root) !== startEpoch || isLogoutInFlight(root)) {
+                                skipFinalRevoke = true;
+                                throw bindingConflict();
+                            }
+                            sendJson(res, 200, { status: 'synced', face, base_url: targetBaseUrl });
+                            return;
+                        }
+                    }
+                    if (pendingTransition || noAttemptPendingConfirm) {
+                        // 过渡态下 active 不一致时不轮换（轮换会覆盖 pending）；
+                        // 非破坏性拒绝须保留 active 凭据/映射/pending（除非
+                        // catch 中检测到设置漂移并实际清理）。
+                        preserveActiveMapping = true;
+                        throw relayPreconditionFailed();
+                    }
+                    // 非幂等轮换：写新凭据前先撤销旧内存映射并中止在途请求，
+                    // 避免旧 relay credential 在写窗口内继续可用。
+                    revokeRelayRoot(root);
+                    const rawCredential = crypto.randomBytes(32).toString('base64url');
+                    let written;
+                    try {
+                        written = await writeRelayCredential(directories, {
+                            rawCredential,
+                            face,
+                            targetBaseUrl,
+                            expectedLoginCredential: current.loginCredential,
+                            requirePending: pending !== null,
+                            attemptId: syncBody.attemptId === null
+                                ? crypto.randomBytes(16).toString('base64url')
+                                : syncBody.attemptId,
+                        });
+                    } catch {
+                        written = { ok: false, reason: 'store_failed', partial: true };
+                    }
+                    if (!written || written.ok !== true) {
+                        revokeRelayRoot(root);
+                        if (written && written.reason === 'conflict') throw bindingConflict();
+                        if (written && written.reason === 'not_connected') throw bindingConflict();
+                        if (written && (written.reason === 'nonplugin_entry'
+                            || written.reason === 'nonplugin_or_residual_entry')) {
+                            // 运行时发现非插件/残留 Custom 条目（后者可能已提交新
+                            // relay credential）：与 /status 复核一致，立即清插件
+                            // 自有条目与归属（保留用户条目、清精确插件 relay URL），
+                            // 清不干净按 partial fail-closed。残留分支必须重读记录，
+                            // 才能拿到刚提交的 pending.new_fingerprint 一并清理。
+                            failureCleanupAttempted = true;
+                            let cleanupRecord = current;
+                            if (written.reason === 'nonplugin_or_residual_entry') {
+                                let detailed = null;
+                                try {
+                                    detailed = await readBindingRecordDetailed(directories);
+                                } catch {
+                                    detailed = { readFailed: true, record: null };
+                                }
+                                if (!detailed || detailed.readFailed) throw relaySyncPartial();
+                                cleanupRecord = detailed.record || current;
+                            }
+                            let cleaned = null;
+                            if (typeof cleanupPluginArtifacts === 'function') {
+                                try {
+                                    cleaned = await cleanupPluginArtifacts(directories, cleanupRecord, {
+                                        clearUrl: true,
+                                        clearOwnership: true,
+                                    });
+                                } catch { cleaned = null; }
+                            }
+                            if (!cleaned || cleaned.ok !== true) throw relaySyncPartial();
+                            throw relayPreconditionFailed();
+                        }
+                        if (written && written.reason === 'no_pending'
+                            || written && written.reason === 'invalid_face'
+                            || written && written.reason === 'ownership_mismatch'
+                            || written && written.reason === 'invalid_credential') {
+                            throw relayPreconditionFailed();
+                        }
+                        if (written && written.partial === false) throw customSourceWriteFailed();
+                        throw relaySyncPartial();
+                    }
+                    // 写凭据/清理条目均可能等待较久：激活映射与返回成功前再次
+                    // 复核 settings 前置与 URL/model，期间被改到第三方或失效则失败。
+                    // 凭据已落盘：失败时必须先按归属清掉刚提交的 relay credential
+                    // 与 relay_ownership（不改 URL），否则 settings 已指向第三方时
+                    // ST 会把该 relay credential 发给第三方；清不掉按 partial 返回。
+                    const discardCommitted = async () => {
+                        failureCleanupAttempted = true;
+                        if (!cleanupPluginArtifacts || !written.record) return false;
+                        try {
+                            const cleaned = await cleanupPluginArtifacts(directories, written.record, {
+                                clearUrl: false,
+                                clearOwnership: true,
+                            });
+                            return !!(cleaned && cleaned.ok === true);
+                        } catch {
+                            return false;
+                        }
+                    };
+                    const postWriteSettings = await readSettingsCompat(directories);
+                    if (!relayPreconditionsOk(postWriteSettings)
+                        || postWriteSettings.customUrl !== targetBaseUrl
+                        || postWriteSettings.customModel !== settings.customModel) {
+                        if (!(await discardCommitted())) throw relaySyncPartial();
+                        throw relayPreconditionFailed();
+                    }
+                    if (epochFor(root) !== startEpoch || isLogoutInFlight(root)) {
+                        revokeRelayRoot(root);
+                        if (!(await discardCommitted())) throw relaySyncPartial();
+                        throw bindingConflict();
+                    }
+                    let activated = false;
+                    try {
+                        activated = relayRuntime.activate({
+                            directories,
+                            rawCredential,
+                            face,
+                            baseUrl: targetBaseUrl,
+                            loginCredential: current.loginCredential,
+                            authGeneration: current.authGeneration,
+                        });
+                    } catch {
+                        activated = false;
+                    }
+                    if (!activated) {
+                        revokeRelayRoot(root);
+                        if (!(await discardCommitted())) throw relaySyncPartial();
+                        throw relayUnavailable();
+                    }
+                    if (syncBody.attemptId === null) {
+                        relayAttemptByRoot.set(root, SUPERSEDED_ATTEMPT);
+                        relayAttemptSeqByRoot.delete(root);
+                    } else {
+                        relayAttemptByRoot.set(root, syncBody.attemptId);
+                    }
+                    sendJson(res, 200, { status: 'synced', face, base_url: targetBaseUrl });
+                } catch (error) {
+                    let latest = null;
+                    let latestRead = false;
+                    const readLatest = async () => {
+                        if (latestRead) return latest;
+                        latestRead = true;
+                        try { latest = await readSettingsCompat(directories); } catch { latest = null; }
+                        return latest;
+                    };
+                    // 409 not_connected（logout/重绑/epoch 变化/无绑定）同样意味着
+                    // 当前绑定已变，UI 不得用旧快照回滚；错误体统一带 binding_changed。
+                    if (error instanceof GatewayError && error.status === 409
+                        && error.code === 'not_connected') {
+                        error.extra = { ...(error.extra || {}), binding_changed: true };
+                    }
+                    // 持久化 settings 在请求期间偏离目标（例如另一标签页改成第三方
+                    // URL / 换模型 / 启用注入）时，插件 relay credential 若仍在
+                    // api_key_custom 就可能被 ST 发往新地址。先按归属清除插件条目
+                    // 与归属（不改 URL），并在错误体带 settings_changed:true，让 UI
+                    // 不要用旧内存快照覆盖磁盘上更新的配置。
+                    if (targetBaseUrlForFailure !== null
+                        && typeof cleanupPluginArtifacts === 'function') {
+                        const currentSettings = await readLatest();
+                        const latestReadable = !!(currentSettings && currentSettings.readable === true);
+                        const allowedFailureUrls = [targetBaseUrlForFailure];
+                        if (pendingTransitionForFailure && pendingTargetBaseUrlForFailure) {
+                            allowedFailureUrls.push(pendingTargetBaseUrlForFailure);
+                        }
+                        const currentUrl = latestReadable && typeof currentSettings.customUrl === 'string'
+                            ? currentSettings.customUrl
+                            : null;
+                        const urlUnsafe = !latestReadable
+                            || currentUrl === null
+                            || !allowedFailureUrls.includes(currentUrl);
+                        transitioningToPending = !!(pendingTransitionForFailure
+                            && latestReadable && pendingTargetBaseUrlForFailure
+                            && currentUrl === pendingTargetBaseUrlForFailure);
+                        const changedAfterBaseline = !!(baselineSettings && currentSettings
+                            && baselineSettings.readable === true && latestReadable
+                            && !transitioningToPending
+                            && (currentSettings.customModel !== baselineSettings.customModel
+                                || !relayPreconditionsOk(currentSettings)));
+                        if (urlUnsafe || changedAfterBaseline) {
+                            if (!failureCleanupAttempted) {
+                                failureCleanupAttempted = true;
+                                let detailed = null;
+                                try {
+                                    detailed = await readBindingRecordDetailed(directories);
+                                } catch {
+                                    detailed = { readFailed: true, record: null };
+                                }
+                                if (!detailed || detailed.readFailed) {
+                                    throw relaySyncPartial({ settings_changed: true });
+                                }
+                                const record = detailed.record;
+                                const ownership = record && record.relayOwnership;
+                                const hasCredential = !!(ownership
+                                    && (ownership.active
+                                        || (ownership.pending && ownership.pending.newFingerprint)));
+                                if (hasCredential) {
+                                    let cleaned = null;
+                                    try {
+                                        cleaned = await cleanupPluginArtifacts(directories, record, {
+                                            clearUrl: false,
+                                            clearOwnership: true,
+                                        });
+                                    } catch { cleaned = null; }
+                                    if (!cleaned || cleaned.ok !== true) {
+                                        throw relaySyncPartial({ settings_changed: true });
+                                    }
+                                }
+                            }
+                            if (error instanceof GatewayError) {
+                                error.extra = { ...(error.extra || {}), settings_changed: true };
+                            }
+                        }
+                    }
+                    // 非破坏性过渡/延迟分支：未触发设置漂移清理时保留 active
+                    // 内存映射，不得在最终 catch 中误撤销。但请求期间 URL 已从
+                    // active 漂到 pending target 时不能再保留旧映射：须撤销以中止
+                    // 在途请求，防止 URL 切回 active 后旧凭据无需复核即恢复可用。
+                    if (preserveActiveMapping && !failureCleanupAttempted
+                        && !transitioningToPending) {
+                        skipFinalRevoke = true;
+                    }
+                    // 给需要 UI 同步内存设置的错误附上当前可读的 custom_url/model
+                    // （不含凭据）；UI 据此对齐内存，避免后续 settings 保存覆盖磁盘新值。
+                    if (error instanceof GatewayError && error.extra
+                        && (error.extra.settings_changed === true
+                            || error.extra.binding_changed === true)) {
+                        const currentSettings = await readLatest();
+                        const snapshot = clientSettingsSnapshot(currentSettings);
+                        if (snapshot) Object.assign(error.extra, snapshot);
+                    }
+                    throw error;
+                }
+            });
+        } catch (error) {
+            // 契约：/relay-sync 任一步失败都撤销旧映射（包括模型校验/目录查询等
+            // 轮换前失败），旧 relay credential 不得继续可用。例外：绑定在写入前
+            // 已变化（epoch/logout）时，新绑定可能已由 writeBinding 恢复映射，
+            // 本请求没有写入任何凭据，不能再撤销别人的新映射。
+            if (started && root !== null && !skipFinalRevoke) revokeRelayRoot(root);
             sendError(res, error);
         }
     }
@@ -2981,6 +5127,7 @@ function createCore(deps) {
             // 限频先于读 body / 上游调用（评审 E）：每用户固定窗口。
             takePlanToken(directories.root);
             // 身份先于请求体：未连接时 /plan 恒 409，不解析/不回显请求体。
+            try { await reconcileRelayMapping(directories); } catch { /* best effort */ }
             const binding = await resolveBindingRecordFor(directories);
             const planEpoch = epochFor(directories.root);
             // /plan 请求体专用上限 64KiB（提示词 ≤32768 字符且转义后 ≤60KiB）。
@@ -3146,6 +5293,7 @@ function createCore(deps) {
         login: loginHandler,
         plan: planHandler,
         applyModel: applyModelHandler,
+        relaySync: relaySyncHandler,
         connect: connectHandler,
         connectStatus: connectStatusHandler,
         logout: logoutHandler,
@@ -3156,22 +5304,54 @@ function createCore(deps) {
         if (!router || typeof router.get !== 'function' || typeof router.post !== 'function') {
             throw new TypeError('registerRoutes requires an Express-style router');
         }
-        router.get('/status', handlers.status);
-        router.get('/keys', handlers.keys);
-        router.get('/models', handlers.models);
-        router.get('/balance', handlers.balance);
-        router.get('/account-summary', handlers.accountSummary);
-        router.get('/model-health', handlers.modelHealth);
-        router.post('/login', handlers.login);
-        router.post('/plan', handlers.plan);
-        router.post('/apply-model', handlers.applyModel);
-        router.post('/connect', handlers.connect);
-        router.get('/connect/status', handlers.connectStatus);
-        router.post('/logout', handlers.logout);
-        router.post('/release-custom-key', handlers.releaseCustomKey);
+        const gate = (handler) => {
+            if (!startupReady) return handler;
+            return async (req, res, ...rest) => {
+                const root = req && req.user && req.user.directories
+                    ? req.user.directories.root
+                    : null;
+                let ready = startupReady;
+                if (startupRoots && typeof root === 'string') {
+                    const entry = startupRoots.get(root);
+                    if (entry) {
+                        ready = entry && typeof entry.then === 'function'
+                            ? entry
+                            : (entry.promise && typeof entry.promise.then === 'function'
+                                ? entry.promise
+                                : startupReady);
+                    }
+                }
+                try {
+                    await ready;
+                } catch {
+                    // 启动核对内部已捕获异常；即使 promise 意外拒绝也继续交给
+                    // 处理器按未轮换状态 fail-closed 处理（中继无内存映射）。
+                }
+                return handler(req, res, ...rest);
+            };
+        };
+        router.get('/status', gate(handlers.status));
+        router.get('/keys', gate(handlers.keys));
+        router.get('/models', gate(handlers.models));
+        router.get('/balance', gate(handlers.balance));
+        router.get('/account-summary', gate(handlers.accountSummary));
+        router.get('/model-health', gate(handlers.modelHealth));
+        router.post('/login', gate(handlers.login));
+        router.post('/plan', gate(handlers.plan));
+        router.post('/apply-model', gate(handlers.applyModel));
+        router.post('/relay-sync', gate(handlers.relaySync));
+        router.post('/connect', gate(handlers.connect));
+        router.get('/connect/status', gate(handlers.connectStatus));
+        router.post('/logout', gate(handlers.logout));
+        router.post('/release-custom-key', gate(handlers.releaseCustomKey));
     }
 
-    return { handlers, registerRoutes };
+    return {
+        handlers,
+        registerRoutes,
+        handleRelayKeyRefresh,
+        handleRelayLoginUnauthorized,
+    };
 }
 
 module.exports = {

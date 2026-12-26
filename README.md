@@ -19,7 +19,7 @@
 | 防截断分节（B2） | 已实现（stub） | 规划调用经插件服务端 `/plan`（Bearer 当前 key）；未授权时 409，默认关闭。一次调用同时出节名单与分层；预设设置与条目内容**原样**发送到 `api.apercus.ai`（不脱敏，预设里不要放凭据）；`/plan` 不设超时、不自动重试 |
 | 上下文计量 | 已实现（stub） | 发送时/面板打开时估算；上限按 ST 聊天补全设置（1.17.0 口径） |
 | Key 保存 / 凭据交付 | 已交付（本地实机） | 仅经网关连接交付；本地实例已写入 `apercus_gateway` 信封，Custom 源使用当前 key；不提供手填 key、共享 key 或任何替代入口 |
-| 原生协议适配 | blocked | 本版没有已核实、已落地的原生适配器；选择模型不代表可连接 |
+| 原生协议适配 | 已实现但禁用（待网关批准与真实 ST 门控） | `anthropic` / `responses` 原生适配器与固定回环中继（`127.0.0.1:17861`）已本地落地，但网关尚未正式批准并交付 relay credential 凭据类型、尚未通过真实 SillyTavern 门控，编译期 `VERIFIED_FACES` 为空，当前均禁用；启动阶段只清理与撤销归属、不签发新凭据；选择模型不代表可连接 |
 | 自动更新 / 下载 loader | 未实现 | 本版没有 updater 或下载安装器 |
 
 不要把 `GET /status` 的 200 理解为登录成功：`connected` 恒为 `false`，三个协议面均为 `false`。「已授权」与「已连接」分层——已连接只在酒馆报告连接成功后显示。
@@ -28,9 +28,9 @@
 
 ### 插件路由（挂载在 `/api/plugins/apercus-gateway`）
 
-`GET /status`、`POST /connect`、`GET /connect/status`、`POST /logout`、`GET /keys`、`GET /models`、`GET /model-health`、`GET /balance`、`GET /account-summary`、`POST /plan`、`POST /apply-model`、`POST /release-custom-key`、`POST /login`（骨架，501）。
+`GET /status`、`POST /connect`、`GET /connect/status`、`POST /logout`、`GET /keys`、`GET /models`、`GET /model-health`、`GET /balance`、`GET /account-summary`、`POST /plan`、`POST /apply-model`、`POST /release-custom-key`、`POST /relay-sync`、`POST /login`（骨架，501）。
 
-> 规格草案 §2 计「7 新＋1 改」；实现偏离：另增 `POST /apply-model`（模型接入确认）与 `POST /release-custom-key`（运行时清理插件写入的 Custom 凭据）；`GET /connect/status` 的 pending 响应附加 `write_retry:{attempt,max}`（写入重试态）；`GET /status` 附加 `connect_pending`（独立于 state 表示仍有存活连接请求，用于已授权后重新发起的连接在刷新后恢复轮询）与 invalid 状态的 `local_cleared` / `custom_cleared`（登录失效时信封与 Custom 源的清理结果，UI 据此清空或保留 Custom 设置）；查询面对象响应附 `auth_generation`（服务端读取时所用绑定的代际，空值不外发；UI 与本标签 `/status` 确认值不一致即丢弃，防多标签换号后串号展示）；v3 设计已无 `POST /login`，本仓仍保留骨架 501（待删）。以上待 C1 契约评审回写。
+> 规格草案 §2 计「7 新＋1 改」；实现偏离：另增 `POST /apply-model`（模型接入确认）、`POST /release-custom-key`（运行时清理插件写入的 Custom 凭据）与 `POST /relay-sync`（非 chat 固定回环中继的 relay credential 同步/轮换）；`GET /connect/status` 的 pending 响应附加 `write_retry:{attempt,max}`（写入重试态）；`GET /status` 附加 `connect_pending`（独立于 state 表示仍有存活连接请求，用于已授权后重新发起的连接在刷新后恢复轮询）与 invalid 状态的 `local_cleared` / `custom_cleared`（登录失效时信封与 Custom 源的清理结果，UI 据此清空或保留 Custom 设置）；查询面对象响应附 `auth_generation`（服务端读取时所用绑定的代际，空值不外发；UI 与本标签 `/status` 确认值不一致即丢弃，防多标签换号后串号展示）；v3 设计已无 `POST /login`，本仓仍保留骨架 501（待删）。以上待 C1 契约评审回写。
 
 ## 目录内容
 
@@ -85,7 +85,7 @@ enableServerPlugins: true
 
 服务端插件只访问两类编译期常量目标（两个 host），不接受请求方传入的 URL、Origin 或目标覆盖：
 
-- 数据面 host `https://api.apercus.ai`：`/v1/chat/completions`（防截断规划转发，Bearer 当前 key）
+- 数据面 host `https://api.apercus.ai`：`/v1/chat/completions`（chat 直连与 B2 规划转发，Bearer 当前 key）、`/v1/responses`、`/v1/messages`（非 chat 固定回环中继转发，Bearer 当前 key；`responses` 受网关实际挂载门控）
 - 网关 host `https://gateway.apercus.ai`：`/api/connect/*`（连接授权：发起 / 轮询）、`/api/plugin/*`（查询面：`/me`、`/me/keys`、`/me/key`、`/me/models`、`/me/model-health`、`/me/balance`、`/me/account-summary`、`/me/usage`、`/logout`）。当前插件消费 `/me/keys`、`/me/key`、`/me/models`、`/me/model-health`、`/me/balance`、`/me/account-summary`、`/logout`；`/me` 与 `/me/usage` 未消费（usage 字段清单待 C1 冻结后接入）。
 
 目录、余额与规划请求只使用当前 SillyTavern 用户的服务器端连接，不回落到默认用户；未连接时返回 `409 not_connected`。浏览器不保存原始 key、不读取共享 key、不显示 `Authorization`；服务端只把连接契约取得的 key 与登录凭据写入两个专用 secret 命名空间（见下）。
@@ -123,19 +123,19 @@ Pass 是未来唯一的身份权威。网关连接契约（v1.35 草稿）采用
 - **HTTPS 反代**：插件的写路由做精确同源校验；反向代理终止 TLS 时须设置 `X-Forwarded-Proto: https` 并透传原始 `Host`，否则写路由会 403（fail-closed）。
 - **规划请求上限**：`/plan` 请求体上限 64KiB；提示词 ≤32768 字符，且 JSON 转义后 ≤60KiB（界面侧按转义后字节留余量，避免到服务端才被 422）。
 - 多用户部署需同时满足上方多用户隔离条件，并满足 DNS rebinding 防护之一。
-- **Custom 源凭据提醒**：接入模型后网关 key 会写入当前用户的 `api_key_custom`（ST Custom 源读取的按用户凭据，非全局共享）。若随后切换到 `custom_url` 指向非网关地址的预设/配置，ST 会把该 key 发往该地址（`bind_preset_to_connection` 默认开启）——请勿将网关 key 与第三方端点混用；插件在预设切换与生成前**尽力**清理自己写入的条目，但 ST 自身的 Connect/Test 状态检查、手动编辑 URL、清理失败窗口不在自动清理覆盖内（清理失败即意味着 key 可能已外送）。退出登录/登录失效时只清除自己写入的条目；清理后若 Custom 源 URL 仍指向网关，UI 会清空 Custom URL/模型（不猜旧地址，用户重新选择模型），避免 ST 删除活动条目后重新激活的用户自有 key 继续发往网关；登录失效按服务端 `custom_cleared`：Custom 清理未确认时强制清空 Custom URL，Custom 已清且用户 URL 为第三方地址时保留用户配置（清空落盘未确认时会显式提示）。接入切换窗口内，原先的第三方 Custom key 也可能被短暂发往网关；预设 `custom_include_headers`/`custom_include_body` 中的第三方凭据在切换到网关源时也可能随请求发出，接入前请自行清理。
+- **Custom 源凭据提醒**：接入模型后网关 key 会写入当前用户的 `api_key_custom`（ST Custom 源读取的按用户凭据，非全局共享）。若随后切换到 `custom_url` 指向非网关地址的预设/配置，ST 会把该 key 发往该地址（`bind_preset_to_connection` 默认开启）——请勿将网关 key 与第三方端点混用；插件在预设切换与生成前**尽力**清理自己写入的条目，但 ST 自身的 Connect/Test 状态检查、手动编辑 URL、清理失败窗口不在自动清理覆盖内（清理失败即意味着 key 可能已外送）。退出登录/登录失效时只清除自己写入的条目；清理后若 Custom 源 URL 仍指向网关或固定回环 relay（`127.0.0.1:17861`），UI 会清空 Custom URL/模型（不猜旧地址，用户重新选择模型），避免 ST 删除活动条目后重新激活的用户自有 key 继续发往网关或保留无凭据的 relay 地址；登录失效按服务端 `custom_cleared`：Custom 清理未确认时强制清空 Custom URL，Custom 已清且用户 URL 为第三方地址时保留用户配置（清空落盘未确认时会显式提示）。接入切换窗口内，原先的第三方 Custom key 也可能被短暂发往网关；预设 `custom_include_headers`/`custom_include_body` 中的第三方凭据在切换到网关源时也可能随请求发出，接入前请自行清理。
 - **Key 列表**：v1 恒一把 key，列表只读展示（名称/脱敏标识/状态）；多 key 选用交互待 C1 冻结后补。
 
 ### 协议声明
 
-UI 状态栏声明 `chat`、`anthropic`、`responses` 三个协议面，但**原生适配没有落地**：
+UI 状态栏声明 `chat`、`anthropic`、`responses` 三个协议面。`anthropic` / `responses` 适配器与固定回环中继（`127.0.0.1:17861`）已实现，但网关尚未正式批准并交付 relay credential 凭据类型、**尚未通过真实 SillyTavern 门控**，编译期 `VERIFIED_FACES` 为空，当前均禁用；启动阶段只做清理与归属撤销，不签发 relay credential，`POST /relay-sync` 是唯一签发路径：
 
-- `chat`：唯一候选协议面；仍需服务端绑定和已核实适配，当前不可连接；
-- `anthropic`：不提供安全适配，明确禁用；
-- `responses`：仅声明，未启用；responses-only 模型保持禁用；
+- `chat`：唯一可用协议面；仍需服务端绑定和已核实适配，当前不可连接；
+- `anthropic`：适配器已落地但未通过真实 ST 门控，明确禁用；
+- `responses`：适配器已落地但未通过真实 ST 门控（且受网关挂载门控约束），保持禁用；
 - 其他协议面（image、tts、embedding、video）不参与连接选择。
 
-未连接网关时 `GET /models` 返回 `409 not_connected`，扩展无法取得目录，因此现在不会展示任何模型条目。连接接通后仍必须实现经过核实的安全协议适配；选择模型不代表可连接，也不会静默修改 SillyTavern 的模型或来源。
+启用任一非 chat 面还须满足 `AGENTS.md` 规则 7 与 `docs/api/api.md` 的部署前置（访问认证/可信反代、`hostWhitelist`、CSRF、`requestProxy.bypass` 与 `privateAddressWhitelist` 含 loopback、`allowKeysExposure: false`、ST 日志级别/访问控制；同机只有一个 ST 实例可启用非 chat）。未连接网关时 `GET /models` 返回 `409 not_connected`，扩展无法取得目录，因此现在不会展示任何模型条目。选择模型不代表可连接，也不会静默修改 SillyTavern 的模型或来源。
 
 ## 测试与校验
 

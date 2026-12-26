@@ -10,6 +10,7 @@ const { ReadableStream } = require('node:stream/web');
 
 const { createCore } = require('../server/core.js');
 const { createSecretBindingAdapter } = require('../server/secrets-binding.js');
+const { RELAY_BASE_BY_FACE } = require('../server/relay-config.js');
 
 const GEN_A = 'a'.repeat(32);
 const GEN_B = 'b'.repeat(32);
@@ -2373,7 +2374,21 @@ function realBindingAdapter(store) {
             return snapshot;
         }
     }
-    return createSecretBindingAdapter({ stRoot: 'irrelevant', secretManagerLoader: async () => Manager });
+    return createSecretBindingAdapter({
+        stRoot: 'irrelevant',
+        secretManagerLoader: async () => Manager,
+        settingsStateReader: async () => ({
+            readable: true,
+            customUrl: 'https://api.apercus.ai/v1',
+            customModel: '',
+            customPromptPostProcessing: 'NONE',
+            postProcessingNone: true,
+            customInjectionEmpty: true,
+        }),
+        settingsUrlClearer: async () => ({
+            ok: true, changed: false, matched: false, readable: true,
+        }),
+    });
 }
 
 test('concurrent logouts with a user-owned Custom entry both report custom_cleared', async () => {
@@ -2532,6 +2547,15 @@ test('a Custom-key write that rewrites the envelope invalidates the confirmed cl
         readBindingState: adapter.readBindingState,
         clearBinding: adapter.clearBinding,
         writeCustomSourceKey: adapter.writeCustomSourceKey,
+        gatewayClient: {
+            async startConnect() { return {}; },
+            async pollConnect() { return {}; },
+            async logout() { return {}; },
+            async fetchKeys() { return { keys: [] }; },
+            async fetchMeKey() { return { key: 'agw_key', username: 'alice' }; },
+            async fetchModels() { return { items: [{ name: 'model-a', protocol_faces: ['chat'] }] }; },
+            async fetchBalance() { return {}; },
+        },
         fetchImpl: async () => statusResponse(204),
     });
     const logoutPath = '/api/plugins/apercus-gateway/logout';
@@ -2706,4 +2730,68 @@ test('logging out after a clean login invalidation answers not_connected', async
 
     const after = await call(core.handlers.status, makeReq({ root: '/u/alice' }));
     assert.equal(after.json().state, 'not_connected');
+});
+
+test('account-summary backfill refreshes an active relay mapping generation like /status', async () => {
+    const active = 'a'.repeat(64);
+    const baseUrl = RELAY_BASE_BY_FACE.responses;
+    let record = {
+        loginCredential: 'cred_a',
+        key: 'agw_key_1',
+        username: 'alice',
+        customKeys: [],
+        authGeneration: '',
+        relayOwnership: {
+            baseUrl,
+            face: 'responses',
+            active,
+            pending: null,
+            history: [],
+        },
+    };
+    let mapping = {
+        tokenHash: active,
+        face: 'responses',
+        baseUrl,
+        loginCredential: 'cred_a',
+        authGeneration: '',
+    };
+    const calls = { activateByHash: [], revoke: 0 };
+    const core = createCore({
+        readBinding: async () => (record ? { ...record } : null),
+        backfillAuthGeneration: async () => {
+            record = { ...record, authGeneration: GEN_A };
+            return GEN_A;
+        },
+        readSettingsState: async () => ({
+            readable: true,
+            customUrl: baseUrl,
+            customModel: 'gpt-x',
+            postProcessingNone: true,
+            customInjectionEmpty: true,
+        }),
+        inspectRelayActive: async () => ({ ok: true, consistent: true }),
+        relayRuntime: {
+            isListening: () => true,
+            getUsableFaces: () => ['responses'],
+            getOrigin: () => 'http://127.0.0.1:17861',
+            baseUrlForFace: () => baseUrl,
+            activate: () => false,
+            getMappingInfo: () => mapping,
+            activateByHash: (params) => {
+                calls.activateByHash.push(params);
+                mapping = { ...mapping, authGeneration: params.authGeneration };
+                return true;
+            },
+            revokeRoot: () => { calls.revoke += 1; mapping = null; },
+        },
+        fetchImpl: async () => jsonResponse(validSummary()),
+    });
+    const result = await call(core.handlers.accountSummary, summaryReq());
+    assert.equal(result.statusCode, 200);
+    assert.equal(calls.activateByHash.length, 1);
+    assert.equal(calls.activateByHash[0].tokenHash, active);
+    assert.equal(calls.activateByHash[0].authGeneration, GEN_A);
+    assert.equal(mapping && mapping.authGeneration, GEN_A);
+    assert.equal(calls.revoke, 0);
 });

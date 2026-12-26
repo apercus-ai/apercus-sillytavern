@@ -31,19 +31,86 @@
 
 const path = require('node:path');
 const fs = require('node:fs/promises');
+const crypto = require('node:crypto');
 const { pathToFileURL } = require('node:url');
 
 const {
     BINDING_NAMESPACE,
     CUSTOM_SOURCE_NAMESPACE,
     MAX_CUSTOM_KEYS,
+    MAX_RELAY_HISTORY,
     serializeBindingRecord,
     parseBindingRecord,
     normalizeCustomKeys,
     newAuthGeneration,
+    isValidAttemptId,
     isValidBindingKey,
     isValidUsername,
+    isFingerprint,
 } = require('./binding-store');
+const {
+    GATEWAY_CUSTOM_BASE_URL,
+    RELAY_BASE_URLS,
+    isRelayFace,
+    baseUrlForFace,
+    relayTargetUrls,
+} = require('./relay-config');
+const {
+    readSettingsState,
+    clearCustomUrlIfMatch,
+    urlClearUnresolved,
+} = require('./settings-store');
+
+function sha256Hex(value) {
+    return crypto.createHash('sha256').update(value, 'utf8').digest('hex');
+}
+
+function isValidRelayCredential(value) {
+    return typeof value === 'string' && value.length >= 22 && value.length <= 512
+        && /^[A-Za-z0-9_-]+$/.test(value);
+}
+
+function gatewayKeyValues(record) {
+    const values = [];
+    if (!record) return values;
+    for (const value of [record.key].concat(Array.isArray(record.customKeys) ? record.customKeys : [])) {
+        if (isValidBindingKey(value) && !values.includes(value)) values.push(value);
+    }
+    return values;
+}
+
+function relayFingerprints(record, includePendingNew) {
+    const fps = [];
+    if (!record || !record.relayOwnership) return fps;
+    const ownership = record.relayOwnership;
+    if (isFingerprint(ownership.active)) fps.push(ownership.active);
+    if (includePendingNew !== false && ownership.pending && isFingerprint(ownership.pending.newFingerprint)) {
+        if (!fps.includes(ownership.pending.newFingerprint)) fps.push(ownership.pending.newFingerprint);
+    }
+    for (const fp of ownership.history || []) {
+        if (isFingerprint(fp) && !fps.includes(fp)) fps.push(fp);
+    }
+    return fps;
+}
+
+function relayOwnershipTargetUrls(ownership) {
+    if (!ownership) return [];
+    return typeof relayTargetUrls === 'function' ? relayTargetUrls(ownership) : [];
+}
+
+function relayPendingFingerprint(record) {
+    if (!record || !record.relayOwnership || !record.relayOwnership.pending) return null;
+    return record.relayOwnership.pending.newFingerprint || null;
+}
+
+function addHistory(ownership) {
+    const history = [];
+    if (ownership && isFingerprint(ownership.active)) history.push(ownership.active);
+    for (const fp of ownership && ownership.history ? ownership.history : []) {
+        if (isFingerprint(fp) && !history.includes(fp)) history.push(fp);
+    }
+    return history.slice(0, MAX_RELAY_HISTORY);
+}
 
 const SECRET_LABEL = 'apercus gateway binding';
 const CUSTOM_SOURCE_LABEL = 'apercus gateway binding (custom source)';
@@ -76,6 +143,13 @@ function createSecretBindingAdapter(options) {
     const secretManagerLoader = typeof config.secretManagerLoader === 'function'
         ? config.secretManagerLoader
         : defaultSecretManagerLoader(stRoot);
+    // 测试注入缝：生产固定使用 settings-store 的真实读取/原子写。
+    const settingsStateReader = typeof config.settingsStateReader === 'function'
+        ? config.settingsStateReader
+        : readSettingsState;
+    const settingsUrlClearer = typeof config.settingsUrlClearer === 'function'
+        ? config.settingsUrlClearer
+        : clearCustomUrlIfMatch;
 
     // 进程内归属表：root → 最近一次 writeCustomSourceKey 写入的条目 id。
     // 不持久化、不进信封、不进日志；map 为空时仍按值比较清理。
@@ -162,6 +236,9 @@ function createSecretBindingAdapter(options) {
                 username: current.username,
                 customKeys: current.customKeys,
                 authGeneration: generation,
+                attemptId: current.attemptId,
+                releasedAttempts: current.releasedAttempts,
+                relayOwnership: current.relayOwnership,
             });
             if (!serialized) return '';
             await manager.writeSecret(BINDING_NAMESPACE, serialized, SECRET_LABEL);
@@ -210,18 +287,26 @@ function createSecretBindingAdapter(options) {
                 sameKeySameUser = previous.key === record.key
                     && previous.username === record.username;
                 if (!sameKeySameUser) {
-                    const oldKeys = [];
-                    for (const key of [previous.key].concat(previous.customKeys)) {
-                        if (isValidBindingKey(key) && !oldKeys.includes(key)) oldKeys.push(key);
-                    }
+                    const oldKeys = gatewayKeyValues(previous);
+                    const oldFingerprints = relayFingerprints(previous);
                     let cleaned;
                     try {
-                        cleaned = await clearCustomSourceEntries(manager, oldKeys);
+                        cleaned = await clearCustomSourceEntries(manager, oldKeys, oldFingerprints);
                     } catch {
                         cleaned = { ok: false, cleared: false };
                     }
-                    // 旧插件 key 未清干净：不覆盖信封（保留旧归属供重试/注销）。
+                    // 旧插件条目未清干净：不覆盖信封（保留旧归属供重试/注销）。
                     if (!cleaned || cleaned.cleared !== true) return false;
+                    const oldTargets = relayOwnershipTargetUrls(previous.relayOwnership);
+                    if (oldTargets.length > 0) {
+                        let urlCleared;
+                        try {
+                            urlCleared = await settingsUrlClearer(directories, oldTargets);
+                        } catch {
+                            urlCleared = { ok: false, matched: true, readable: false };
+                        }
+                        if (urlClearUnresolved(urlCleared)) return false;
+                    }
                 }
             }
             // J5：同 key 时保留旧归属（旧 Custom 条目未清理），信封必须继续记录
@@ -236,14 +321,27 @@ function createSecretBindingAdapter(options) {
             const bounded = await boundCustomKeys(manager, envelopeKeys);
             // 淘汰清理失败且保留后装不下：拒绝写入并带 warn（旧信封原样保留）。
             if (!bounded.ok) return { ok: false, warn: bounded.warn };
-            // 重绑入口：铸新代际。UI 靠它区分「已完成的重绑」与「重绑前发出的
-            // 在途摘要请求」；同一绑定内的其他写入一律原样透传旧值。
+            // 换账号/换 key 的重绑铸新代际（UI 靠它区分已完成的重绑与在途摘要
+            // 请求）；同账号同 key 重连保留既有代际（若老信封无代际则补铸），
+            // 使旧 attempt 在重连后即使经过服务重启仍能用原 auth_generation 核对
+            // 同一绑定。同一绑定内的其他写入一律原样透传旧值。
+            const sameBindingGeneration = sameKeySameUser && previous.authGeneration
+                ? previous.authGeneration
+                : newAuthGeneration();
             const serialized = serializeBindingRecord({
                 loginCredential: record.loginCredential,
                 key: record.key,
                 username: record.username,
                 customKeys: bounded.keys,
-                authGeneration: newAuthGeneration(),
+                authGeneration: sameBindingGeneration,
+                // 同账号同 key 重连保留当前接入令牌，旧标签页仍可清理这次待完成
+                // 接入；换账号/换 key 清空，旧令牌清理按 superseded 跳过。
+                attemptId: sameKeySameUser && previous ? previous.attemptId : '',
+                // 已取消 attempt 墓碑不随换账号/换 key 丢弃：迟到旧 attempt 在
+                // 重启后仍必须被拒绝，不能命中新绑定重新写 pending/key。
+                releasedAttempts: previous ? previous.releasedAttempts : [],
+                // 同账号同 key 重连保留既有 relay 归属；换账号/换 key 不继承。
+                relayOwnership: sameKeySameUser ? previous.relayOwnership : null,
             });
             if (!serialized) return false;
             await manager.writeSecret(BINDING_NAMESPACE, serialized, SECRET_LABEL);
@@ -321,35 +419,60 @@ function createSecretBindingAdapter(options) {
     // G8：返回 {ok, cleared} 区分“操作没做成”（ok:false，无法确认）与“做了但
     // 仍有残留”（ok:true, cleared:false）；任何读/枚举/删除失败都 fail-closed
     // 到 ok:false，不把未知状态报成清干净。
-    async function clearCustomSourceEntries(manager, keys) {
-        if (typeof manager.getAllSecrets !== 'function'
-            || typeof manager.deleteSecret !== 'function') {
-            return { ok: false, cleared: false };
-        }
+    function isOwnedCustomValue(value, keys, fingerprints) {
+        if (typeof value !== 'string') return false;
+        if (keys.includes(value)) return true;
+        return fingerprints.includes(sha256Hex(value));
+    }
+
+    async function readCustomEntries(manager) {
+        if (typeof manager.getAllSecrets !== 'function') return { ok: false };
         let secrets;
         try {
             secrets = manager.getAllSecrets();
         } catch {
-            return { ok: false, cleared: false };
+            return { ok: false };
         }
-        if (!secrets || typeof secrets !== 'object') return { ok: false, cleared: false };
+        if (!secrets || typeof secrets !== 'object') return { ok: false };
         const entries = secrets[CUSTOM_SOURCE_NAMESPACE];
-        if (entries === undefined || entries === null) return { ok: true, cleared: true };
-        const owned = new Set(keys);
-        const targets = [];
-        if (Array.isArray(entries)) {
-            for (const entry of entries) {
-                if (entry && typeof entry === 'object'
-                    && typeof entry.value === 'string' && owned.has(entry.value)) {
-                    targets.push({ id: entry.id, value: entry.value });
-                }
-            }
-        } else if (typeof entries === 'string' && owned.has(entries)) {
-            // 兼容简化的旧测试存储：整个命名空间就是一个活动字符串。
-            targets.push({ id: null, value: entries });
-        } else {
+        if (entries === undefined || entries === null) {
+            return { ok: true, kind: 'empty', entries: [] };
+        }
+        if (typeof entries === 'string') {
+            return {
+                ok: true,
+                kind: 'string',
+                entries: [{ id: null, value: entries, active: true }],
+            };
+        }
+        if (!Array.isArray(entries)) return { ok: false };
+        const result = [];
+        for (const entry of entries) {
+            if (!entry || typeof entry !== 'object') return { ok: false };
+            if (typeof entry.value !== 'string') return { ok: false };
+            result.push({
+                id: entry.id,
+                value: entry.value,
+                active: entry.active === true,
+            });
+        }
+        return { ok: true, kind: 'array', entries: result };
+    }
+
+    async function clearCustomSourceEntries(manager, keys, fingerprints) {
+        if (typeof manager.getAllSecrets !== 'function'
+            || typeof manager.deleteSecret !== 'function') {
             return { ok: false, cleared: false };
         }
+        const keyList = Array.isArray(keys) ? keys : [];
+        const fpList = Array.isArray(fingerprints) ? fingerprints : [];
+        const current = await readCustomEntries(manager);
+        if (!current.ok) return { ok: false, cleared: false };
+        if (current.entries.length === 0) return { ok: true, cleared: true };
+        const targets = current.entries.filter((entry) => isOwnedCustomValue(entry.value, keyList, fpList));
+        // inactive 先删、active 最后，避免 ST deleteSecret 删除 active 时重新激活
+        // 尚未删除的插件历史条目。
+        targets.sort((a, b) => (a.active === b.active ? 0 : (a.active ? 1 : -1)));
         for (const target of targets) {
             try {
                 if (target.id === undefined || target.id === null) {
@@ -362,20 +485,10 @@ function createSecretBindingAdapter(options) {
             }
         }
         // 重新枚举：只要还残留任一插件值（active 或 inactive）就算未清干净。
-        try {
-            secrets = manager.getAllSecrets();
-        } catch {
-            return { ok: false, cleared: false };
-        }
-        if (!secrets || typeof secrets !== 'object') return { ok: false, cleared: false };
-        const remaining = secrets[CUSTOM_SOURCE_NAMESPACE];
-        if (remaining === undefined || remaining === null) return { ok: true, cleared: true };
-        if (Array.isArray(remaining)) {
-            const clean = remaining.every((entry) => !(entry && typeof entry === 'object'
-                && typeof entry.value === 'string' && owned.has(entry.value)));
-            return { ok: true, cleared: clean };
-        }
-        return { ok: true, cleared: !(typeof remaining === 'string' && owned.has(remaining)) };
+        const after = await readCustomEntries(manager);
+        if (!after.ok) return { ok: false, cleared: false };
+        const clean = after.entries.every((entry) => !isOwnedCustomValue(entry.value, keyList, fpList));
+        return { ok: true, cleared: clean };
     }
 
     // G5：custom_keys 上限 MAX_CUSTOM_KEYS。淘汰最旧条目之前先清掉该值对应的
@@ -465,13 +578,37 @@ function createSecretBindingAdapter(options) {
                 return { envelope: false, custom: false };
             }
             const keys = [];
+            const fingerprints = [];
+            let urlUnresolved = false;
+            const fixedTargets = Array.isArray(RELAY_BASE_URLS) ? RELAY_BASE_URLS : [];
             if (state.status === 'ok') {
-                keys.push(state.record.key);
-                for (const key of state.record.customKeys) {
-                    if (!keys.includes(key)) keys.push(key);
+                for (const key of gatewayKeyValues(state.record)) keys.push(key);
+                for (const fp of relayFingerprints(state.record)) fingerprints.push(fp);
+                // 先尝试原子清插件写入的 relay URL（仅 settings 可读且精确匹配）；
+                // 不可读/写失败不得跳过后续清理插件 secret，但必须按未确认处理。
+                const targets = Array.from(new Set(
+                    fixedTargets.concat(relayOwnershipTargetUrls(state.record.relayOwnership)),
+                ));
+                if (targets.length > 0) {
+                    try {
+                        const urlResult = await settingsUrlClearer(directories, targets);
+                        if (urlClearUnresolved(urlResult)) urlUnresolved = true;
+                    } catch { urlUnresolved = true; }
                 }
+            } else if (fixedTargets.length > 0) {
+                // 空信封仍尝试清固定 relay URL：覆盖上一轮清 URL 失败但信封已删
+                // 的残留（否则启动与后续 logout 都没有归属记录可重试）。settings
+                // 不可读时没有归属证据，不得据此把从未用过 relay 的退出判成
+                // customUncertain（UI 会据此强清用户自己的 Custom 配置）。
+                try {
+                    const urlResult = await settingsUrlClearer(directories, fixedTargets);
+                    if (urlClearUnresolved(urlResult)
+                        && !(urlResult && urlResult.readable === false)) {
+                        urlUnresolved = true;
+                    }
+                } catch { urlUnresolved = true; }
             }
-            const custom = await clearCustomSourceEntries(manager, keys);
+            const custom = await clearCustomSourceEntries(manager, keys, fingerprints);
             if (custom.cleared !== true) {
                 // custom 未清干净（失败或仍有残留）：信封必须保留（否则下次
                 // 清理失去归属依据）。
@@ -493,12 +630,17 @@ function createSecretBindingAdapter(options) {
                     customUncertain = true;
                 }
             }
+            if (state.status === 'ok' && urlUnresolved) {
+                // settings 不可读或 relay URL 清理失败：URL 可能仍指向插件中继，
+                // 保留信封与 relay_ownership 供重启/重试继续清理，不谎报已退出。
+                return { envelope: false, custom: true, customUncertain: true };
+            }
             const envelope = await deleteEnvelopeNamespace(manager);
             if (envelope) {
                 // H3：信封已清，待同步标记不再有意义。
                 customSyncPending.delete(directories.root);
             }
-            return customUncertain
+            return (customUncertain || urlUnresolved)
                 ? { envelope, custom: true, customUncertain: true }
                 : { envelope, custom: true };
         } catch {
@@ -565,61 +707,87 @@ function createSecretBindingAdapter(options) {
                 // key 轮换不是重绑：代际必须原样保留，否则每次刷新都像换了账号，
                 // UI 会把已渲染的摘要误判为过期。
                 authGeneration: current.authGeneration,
+                attemptId: current.attemptId,
+                releasedAttempts: current.releasedAttempts,
+                // 所有信封重序列化路径必须完整保留 relay_ownership。
+                relayOwnership: current.relayOwnership,
             });
             if (!serialized) return { envelope: false, custom: false, conflict: false };
             await manager.writeSecret(BINDING_NAMESPACE, serialized, SECRET_LABEL);
 
             let custom = true;
-            let active = null;
-            let activeReadable = true;
             try {
-                active = await manager.readSecret(CUSTOM_SOURCE_NAMESPACE);
-            } catch {
-                activeReadable = false;
-                custom = false;
-                // I6：读失败时活动值归属未知（可能仍是插件旧 key）。信封已
-                // 刷新为新 key，记录待修复；/status 探活在读取恢复后按归属
-                // 同步（retryCustomSync）。
-                customSyncPending.set(directories.root, true);
-            }
-            // 只在 Custom 活动值是插件自有 key 时同步；用户自取值不动。
-            const customOwned = activeReadable && typeof active === 'string' && active.length > 0
-                && (current.customKeys.includes(active) || active === current.key);
-            if (customOwned) {
-                if (active !== key) {
-                    // 安全前置（与 /apply-model、retryCustomSync 同口径）：key 轮换
-                    // 同样不能把新 key 写进已指向第三方的 Custom 源。信封照常刷新，
-                    // 保留待同步标记，URL 指回网关后由 retryCustomSync 补写。
-                    const customTarget = await readCustomUrl(directories);
-                    if (typeof customTarget === 'string' && customTarget !== GATEWAY_CUSTOM_URL) {
-                        custom = false;
+                const settings = await settingsStateReader(directories);
+                // gateway-key 写入前置：settings 可读、无 relay 归属且处于 chat 网关模式。
+                const chatMode = settings.readable === true
+                    && current.relayOwnership === null
+                    && settings.customUrl === GATEWAY_CUSTOM_URL;
+                if (!chatMode) {
+                    custom = false;
+                    if (settings.readable !== true) {
                         customSyncPending.set(directories.root, true);
-                    } else {
-                        try {
-                            const id = await manager.writeSecret(
-                                CUSTOM_SOURCE_NAMESPACE, key, CUSTOM_SOURCE_LABEL,
-                            );
-                            if (id !== undefined && id !== null) {
-                                customSourceWriteIds.set(directories.root, id);
-                            } else {
-                                customSourceWriteIds.delete(directories.root);
-                            }
-                            // H3：同步成功，待修复标记清除。
-                            customSyncPending.delete(directories.root);
-                        } catch {
-                            custom = false;
-                            // H3：信封已刷新但 Custom 仍是旧插件值；记录待修复，
-                            // 后续 /status 探活重试（不因此推翻信封刷新）。
+                    } else if (current.relayOwnership !== null) {
+                        // relay 模式下绝不把网关 key 同步写进 Custom；若意外发现
+                        // 网关 key 条目，按归属清理并读回，失败 fail-closed。
+                        const cleaned = await clearCustomSourceEntries(
+                            manager, gatewayKeyValues(current), [],
+                        );
+                        if (!cleaned.ok || !cleaned.cleared) {
                             customSyncPending.set(directories.root, true);
+                        } else {
+                            customSyncPending.delete(directories.root);
                         }
+                    } else if (settings.customUrl !== GATEWAY_CUSTOM_URL) {
+                        customSyncPending.set(directories.root, true);
                     }
                 } else {
-                    // 活动值已是新 key：无需同步。
-                    customSyncPending.delete(directories.root);
+                    let active = null;
+                    let activeReadFailed = false;
+                    try {
+                        active = await manager.readSecret(CUSTOM_SOURCE_NAMESPACE);
+                    } catch {
+                        active = null;
+                        activeReadFailed = true;
+                        custom = false;
+                        customSyncPending.set(directories.root, true);
+                    }
+                    if (!activeReadFailed) {
+                        const activeEmpty = active === null || active === undefined || active === '';
+                        const activeOwned = !activeEmpty
+                            && (current.customKeys.includes(active) || active === current.key);
+                        if ((activeOwned && active !== key) || activeEmpty) {
+                            // chat 网关模式且 active 为空/插件旧值：写入新网关 key 并读回。
+                            try {
+                                const id = await manager.writeSecret(
+                                    CUSTOM_SOURCE_NAMESPACE, key, CUSTOM_SOURCE_LABEL,
+                                );
+                                if (id !== undefined && id !== null) {
+                                    customSourceWriteIds.set(directories.root, id);
+                                } else {
+                                    customSourceWriteIds.delete(directories.root);
+                                }
+                                const after = await manager.readSecret(CUSTOM_SOURCE_NAMESPACE);
+                                if (after === key) {
+                                    customSyncPending.delete(directories.root);
+                                } else {
+                                    custom = false;
+                                    customSyncPending.set(directories.root, true);
+                                }
+                            } catch {
+                                custom = false;
+                                customSyncPending.set(directories.root, true);
+                            }
+                        } else if (activeOwned || active === key) {
+                            customSyncPending.delete(directories.root);
+                        } else {
+                            // 用户自有值：不再有待同步的插件值，绝不覆盖。
+                            customSyncPending.delete(directories.root);
+                        }
+                    }
                 }
-            } else if (activeReadable) {
-                // 用户自有值 / 空值：不再有待同步的插件值。
-                customSyncPending.delete(directories.root);
+            } catch {
+                custom = false;
+                customSyncPending.set(directories.root, true);
             }
             return boundedResult.warn
                 ? { envelope: true, custom, conflict: false, warn: boundedResult.warn }
@@ -674,6 +842,13 @@ function createSecretBindingAdapter(options) {
         const expected = options && typeof options.expectedLoginCredential === 'string'
             ? options.expectedLoginCredential
             : null;
+        const requestedAttemptId = options && options.attemptId !== undefined
+            ? options.attemptId
+            : undefined;
+        if (requestedAttemptId !== undefined && requestedAttemptId !== ''
+            && !isValidAttemptId(requestedAttemptId)) {
+            return { ok: false, conflict: false, customWritten: false, envelopeWritten: false };
+        }
         let envelopeWritten = false;
         let customWritten = false;
         if (!isValidBindingKey(key)) {
@@ -703,6 +878,21 @@ function createSecretBindingAdapter(options) {
             if (key !== bindingKey) {
                 return { ok: false, conflict: true, customWritten, envelopeWritten };
             }
+            // 所有 gateway-key 写入必须证明 settings 可读且处于 chat 网关模式
+            // （无 relay 归属、custom_url 精确等于网关 base）；否则 fail-closed。
+            const settings = await settingsStateReader(directories);
+            if (settings.readable !== true) {
+                return {
+                    ok: false, conflict: false, customWritten: false, envelopeWritten: false,
+                    reason: 'settings_unreadable',
+                };
+            }
+            if (current.relayOwnership !== null || settings.customUrl !== GATEWAY_CUSTOM_URL) {
+                return {
+                    ok: false, conflict: false, customWritten: false, envelopeWritten: false,
+                    reason: current.relayOwnership !== null ? 'relay_mode' : 'custom_target_mismatch',
+                };
+            }
             let active = null;
             try {
                 active = await manager.readSecret(CUSTOM_SOURCE_NAMESPACE);
@@ -711,27 +901,39 @@ function createSecretBindingAdapter(options) {
             }
             const alreadyListed = current.customKeys.includes(bindingKey);
             const originalCustomKeys = current.customKeys.slice();
-            // 第一步：写归属（custom_keys），再写 Custom 值。
-            if (!alreadyListed) {
-                const desired = originalCustomKeys.concat(bindingKey);
-                const bounded = await boundCustomKeys(manager, desired);
-                if (!bounded.ok) {
-                    return {
-                        ok: false,
-                        conflict: false,
-                        customWritten: false,
-                        envelopeWritten: false,
-                        reason: bounded.warn,
-                        warn: bounded.warn,
-                    };
+            const desiredAttemptId = requestedAttemptId !== undefined
+                ? requestedAttemptId
+                : current.attemptId;
+            const attemptChanged = (desiredAttemptId || '') !== (current.attemptId || '');
+            // 第一步：写归属（custom_keys）与当前接入令牌，再写 Custom 值。
+            if (!alreadyListed || attemptChanged) {
+                let envelopeKeys = originalCustomKeys;
+                if (!alreadyListed) {
+                    const desired = originalCustomKeys.concat(bindingKey);
+                    const bounded = await boundCustomKeys(manager, desired);
+                    if (!bounded.ok) {
+                        return {
+                            ok: false,
+                            conflict: false,
+                            customWritten: false,
+                            envelopeWritten: false,
+                            reason: bounded.warn,
+                            warn: bounded.warn,
+                        };
+                    }
+                    envelopeKeys = bounded.keys;
                 }
                 const serialized = serializeBindingRecord({
                     loginCredential: current.loginCredential,
                     key: bindingKey,
                     username: current.username,
-                    customKeys: bounded.keys,
+                    customKeys: envelopeKeys,
                     // 接模型改的是 Custom 归属，不是身份：代际透传。
                     authGeneration: current.authGeneration,
+                    attemptId: desiredAttemptId,
+                    releasedAttempts: current.releasedAttempts,
+                    // 所有信封重序列化路径必须保留 relay_ownership。
+                    relayOwnership: current.relayOwnership,
                 });
                 if (!serialized) {
                     return { ok: false, conflict: false, customWritten, envelopeWritten };
@@ -739,7 +941,7 @@ function createSecretBindingAdapter(options) {
                 await manager.writeSecret(BINDING_NAMESPACE, serialized, SECRET_LABEL);
                 envelopeWritten = true;
             } else {
-                // 归属此前已记录（本次没有新增信封写入），但仍是“已归属”。
+                // 归属此前已记录且接入令牌未变（本次没有新增信封写入），但仍是“已归属”。
                 envelopeWritten = true;
             }
             // 第二步：写 Custom 值。
@@ -752,6 +954,13 @@ function createSecretBindingAdapter(options) {
                         customSourceWriteIds.set(directories.root, id);
                     } else {
                         customSourceWriteIds.delete(directories.root);
+                    }
+                    const verifyActive = await manager.readSecret(CUSTOM_SOURCE_NAMESPACE);
+                    if (verifyActive !== bindingKey) {
+                        return {
+                            ok: false, conflict: false, customWritten: false,
+                            envelopeWritten, reason: 'custom_source_write_failed',
+                        };
                     }
                     customWritten = true;
                     // H3：Custom 已指向当前信封 key，没有待修复项。
@@ -773,8 +982,12 @@ function createSecretBindingAdapter(options) {
                                 key: bindingKey,
                                 username: current.username,
                                 customKeys: originalCustomKeys,
-                                // 回滚只还原 Custom 归属，不动身份：代际透传。
+                                // 回滚只还原 Custom 归属，不动身份：代际与本次接入令牌透传。
                                 authGeneration: current.authGeneration,
+                                attemptId: desiredAttemptId,
+                                releasedAttempts: current.releasedAttempts,
+                                // 所有信封重序列化路径必须保留 relay_ownership。
+                                relayOwnership: current.relayOwnership,
                             });
                         } catch {
                             rollbackSerialized = null;
@@ -870,28 +1083,37 @@ function createSecretBindingAdapter(options) {
                 customSyncPending.delete(root);
                 return { pending: false, synced: false };
             }
-            const active = await manager.readSecret(CUSTOM_SOURCE_NAMESPACE);
-            if (typeof active !== 'string' || active.length === 0) {
+            if (record.relayOwnership !== null) {
+                // relay 模式下绝不把网关 key 写进 Custom。若发现意外残留的
+                // 插件网关 key 条目，按归属清理并读回；失败保留待修复。
+                const cleaned = await clearCustomSourceEntries(manager, gatewayKeyValues(record), []);
+                if (!cleaned.ok || !cleaned.cleared) {
+                    customSyncPending.set(root, true);
+                    return { pending: true, synced: false };
+                }
                 customSyncPending.delete(root);
                 return { pending: false, synced: false };
             }
-            const pluginOwned = record.customKeys.includes(active) || active === record.key;
-            if (!pluginOwned) {
-                // 用户改回自有值：不再有插件待同步项。
-                customSyncPending.delete(root);
-                return { pending: false, synced: false };
-            }
-            if (active === record.key) {
-                customSyncPending.delete(root);
-                return { pending: false, synced: true };
-            }
-            // 安全前置（与 /apply-model 同口径）：Custom URL 已不指向网关时
-            // 不把 key 写回 Custom——它会被发往当前 URL。保留待同步标记，
-            // URL 指回网关后下一次探活再同步。
-            const customTarget = await readCustomUrl(directories);
-            if (typeof customTarget === 'string' && customTarget !== GATEWAY_CUSTOM_URL) {
+            const settings = await settingsStateReader(directories);
+            if (settings.readable !== true || settings.customUrl !== GATEWAY_CUSTOM_URL) {
+                // settings 不可读或不在 chat 网关模式：绝不写网关 key。
                 return { pending: true, synced: false };
             }
+            const active = await manager.readSecret(CUSTOM_SOURCE_NAMESPACE);
+            const activeEmpty = active === null || active === undefined || active === '';
+            if (!activeEmpty) {
+                const pluginOwned = record.customKeys.includes(active) || active === record.key;
+                if (!pluginOwned) {
+                    // 用户改回自有值：不再有插件待同步项。
+                    customSyncPending.delete(root);
+                    return { pending: false, synced: false };
+                }
+                if (active === record.key) {
+                    customSyncPending.delete(root);
+                    return { pending: false, synced: true };
+                }
+            }
+            // active 为空或仍是插件旧值：写入当前信封 key 并读回确认。
             const id = await manager.writeSecret(
                 CUSTOM_SOURCE_NAMESPACE, record.key, CUSTOM_SOURCE_LABEL,
             );
@@ -900,10 +1122,604 @@ function createSecretBindingAdapter(options) {
             } else {
                 customSourceWriteIds.delete(root);
             }
+            const verified = await manager.readSecret(CUSTOM_SOURCE_NAMESPACE);
+            if (verified !== record.key) {
+                customSyncPending.set(root, true);
+                return { pending: true, synced: false };
+            }
             customSyncPending.delete(root);
             return { pending: false, synced: true };
         } catch {
             return { pending: true, synced: false };
+        }
+    }
+
+    // ===== 三协议发送：relay 归属、凭据同步与清理协议 =====
+
+    function envelopeWithRelayOwnership(current, relayOwnership, attemptId, releasedAttemptId) {
+        let releasedAttempts = current.releasedAttempts;
+        if (typeof releasedAttemptId === 'string' && !releasedAttempts.includes(releasedAttemptId)) {
+            releasedAttempts = releasedAttempts.concat([releasedAttemptId]);
+        }
+        return serializeBindingRecord({
+            loginCredential: current.loginCredential,
+            key: current.key,
+            username: current.username,
+            customKeys: current.customKeys,
+            authGeneration: current.authGeneration,
+            attemptId: attemptId === undefined ? current.attemptId : attemptId,
+            releasedAttempts,
+            relayOwnership,
+        });
+    }
+
+    // 持久化已取消 attempt 墓碑：清理/轮换等所有重写信封的路径都必须保留该
+    // 字段，进程重启后仍能拒绝迟到的 /apply-model 与 /relay-sync。
+    async function recordReleasedAttempt(directories, attemptId) {
+        if (!isValidAttemptId(attemptId)) {
+            return { ok: false, reason: 'invalid_attempt' };
+        }
+        const Manager = await loadSecretManager();
+        if (!Manager || !validDirectories(directories)) {
+            return { ok: false, reason: 'store_unavailable' };
+        }
+        try {
+            const manager = new Manager(directories);
+            if (typeof manager.readSecret !== 'function'
+                || typeof manager.writeSecret !== 'function') {
+                return { ok: false, reason: 'store_unavailable' };
+            }
+            const current = parseBindingRecord(await manager.readSecret(BINDING_NAMESPACE));
+            if (!current) return { ok: true, persisted: false };
+            if (current.releasedAttempts.includes(attemptId)) {
+                return { ok: true, persisted: true };
+            }
+            const serialized = serializeBindingRecord({
+                loginCredential: current.loginCredential,
+                key: current.key,
+                username: current.username,
+                customKeys: current.customKeys,
+                authGeneration: current.authGeneration,
+                attemptId: current.attemptId,
+                releasedAttempts: current.releasedAttempts.concat([attemptId]),
+                relayOwnership: current.relayOwnership,
+            });
+            if (!serialized) return { ok: false, reason: 'serialize_failed' };
+            await manager.writeSecret(BINDING_NAMESPACE, serialized, SECRET_LABEL);
+            const after = parseBindingRecord(await manager.readSecret(BINDING_NAMESPACE));
+            if (!after || !after.releasedAttempts.includes(attemptId)) {
+                return { ok: false, reason: 'readback_failed' };
+            }
+            return { ok: true, persisted: true };
+        } catch {
+            return { ok: false, reason: 'store_failed' };
+        }
+    }
+
+    async function prepareRelayOwnership(directories, options) {
+        const opts = options || {};
+        const face = opts.face;
+        const targetBaseUrl = opts.targetBaseUrl;
+        const expected = typeof opts.expectedLoginCredential === 'string'
+            ? opts.expectedLoginCredential
+            : null;
+        if (opts.attemptId !== undefined && opts.attemptId !== ''
+            && !isValidAttemptId(opts.attemptId)) {
+            return { ok: false, reason: 'invalid_attempt' };
+        }
+        if (!isRelayFace(face) || baseUrlForFace(face) !== targetBaseUrl) {
+            return { ok: false, reason: 'invalid_face' };
+        }
+        const Manager = await loadSecretManager();
+        if (!Manager || !validDirectories(directories)) {
+            return { ok: false, reason: 'store_unavailable' };
+        }
+        try {
+            const manager = new Manager(directories);
+            if (typeof manager.readSecret !== 'function'
+                || typeof manager.writeSecret !== 'function') {
+                return { ok: false, reason: 'store_unavailable' };
+            }
+            const current = parseBindingRecord(await manager.readSecret(BINDING_NAMESPACE));
+            if (!current) return { ok: false, reason: 'not_connected' };
+            if (expected !== null && current.loginCredential !== expected) {
+                return { ok: false, reason: 'conflict' };
+            }
+            const existing = current.relayOwnership;
+            if (existing && existing.pending) {
+                return { ok: false, reason: 'pending_exists' };
+            }
+            const nextOwnership = {
+                baseUrl: existing ? existing.baseUrl : null,
+                face: existing ? existing.face : null,
+                active: existing ? existing.active : null,
+                pending: {
+                    targetBaseUrl,
+                    face,
+                    newFingerprint: null,
+                },
+                history: existing ? existing.history.slice() : [],
+            };
+            const desiredAttemptId = opts.attemptId === undefined
+                ? current.attemptId
+                : opts.attemptId;
+            const serialized = envelopeWithRelayOwnership(current, nextOwnership, desiredAttemptId);
+            if (!serialized) return { ok: false, reason: 'serialize_failed', partial: false };
+            let writeAttempted = false;
+            try {
+                writeAttempted = true;
+                await manager.writeSecret(BINDING_NAMESPACE, serialized, SECRET_LABEL);
+                const after = parseBindingRecord(await manager.readSecret(BINDING_NAMESPACE));
+                if (!after || !after.relayOwnership || !after.relayOwnership.pending
+                    || after.relayOwnership.pending.targetBaseUrl !== targetBaseUrl
+                    || after.relayOwnership.pending.face !== face
+                    || (after.attemptId || '') !== (desiredAttemptId || '')) {
+                    return { ok: false, reason: 'readback_failed', partial: true };
+                }
+                return { ok: true, ownership: after.relayOwnership };
+            } catch {
+                return { ok: false, reason: 'store_failed', partial: writeAttempted };
+            }
+        } catch {
+            return { ok: false, reason: 'store_failed', partial: false };
+        }
+    }
+
+    async function writeRelayCredential(directories, options) {
+        const opts = options || {};
+        const rawCredential = opts.rawCredential;
+        const face = opts.face;
+        const targetBaseUrl = opts.targetBaseUrl;
+        const expected = typeof opts.expectedLoginCredential === 'string'
+            ? opts.expectedLoginCredential
+            : null;
+        if (opts.attemptId !== undefined && opts.attemptId !== ''
+            && !isValidAttemptId(opts.attemptId)) {
+            return { ok: false, reason: 'invalid_attempt', partial: false };
+        }
+        if (!isValidRelayCredential(rawCredential)) {
+            return { ok: false, reason: 'invalid_credential', partial: false };
+        }
+        if (!isRelayFace(face) || baseUrlForFace(face) !== targetBaseUrl) {
+            return { ok: false, reason: 'invalid_face', partial: false };
+        }
+        const shouldStop = typeof opts.shouldStop === 'function' ? opts.shouldStop : null;
+        const stopped = () => {
+            if (!shouldStop) return false;
+            try { return shouldStop() === true; } catch { return false; }
+        };
+        const stopResult = (partial) => ({ ok: false, reason: 'stopped', partial: partial === true });
+        if (stopped()) return stopResult(false);
+        const Manager = await loadSecretManager();
+        if (stopped()) return stopResult(false);
+        if (!Manager || !validDirectories(directories)) {
+            return { ok: false, reason: 'store_unavailable', partial: false };
+        }
+        let writeAttempted = false;
+        try {
+            const manager = new Manager(directories);
+            if (typeof manager.readSecret !== 'function'
+                || typeof manager.writeSecret !== 'function') {
+                return { ok: false, reason: 'store_unavailable', partial: false };
+            }
+            if (stopped()) return stopResult(false);
+            const current = parseBindingRecord(await manager.readSecret(BINDING_NAMESPACE));
+            if (!current) return { ok: false, reason: 'not_connected', partial: false };
+            if (expected !== null && current.loginCredential !== expected) {
+                return { ok: false, reason: 'conflict', partial: false };
+            }
+            const existing = current.relayOwnership;
+            const desiredAttemptId = opts.attemptId === undefined
+                ? current.attemptId
+                : opts.attemptId;
+            const pending = existing && existing.pending ? existing.pending : null;
+            const matchingPending = pending !== null
+                && pending.targetBaseUrl === targetBaseUrl && pending.face === face;
+            const matchingActive = existing && existing.active
+                && existing.baseUrl === targetBaseUrl && existing.face === face;
+            if (opts.requirePending === true) {
+                if (!matchingPending) return { ok: false, reason: 'no_pending', partial: false };
+            } else if (!matchingPending && !matchingActive) {
+                return { ok: false, reason: 'ownership_mismatch', partial: false };
+            }
+            // 任何写入（包括 pending.new_fingerprint）前确认 Custom 命名空间为空
+            // 或全部为当前绑定的插件自有条目；/relay-sync 写凭据共用此闸。
+            const preEntries = await readCustomEntries(manager);
+            if (!preEntries.ok) return { ok: false, reason: 'read_failed', partial: false };
+            const ownedValues = gatewayKeyValues(current);
+            const ownedFps = relayFingerprints(current);
+            const allOwned = preEntries.entries.every(
+                (entry) => isOwnedCustomValue(entry.value, ownedValues, ownedFps),
+            );
+            if (!allOwned) return { ok: false, reason: 'nonplugin_entry', partial: false };
+            if (stopped()) return stopResult(false);
+            const newFingerprint = sha256Hex(rawCredential);
+            // 重试轮换时，上一轮可能已把旧 relay credential 写进 api_key_custom
+            // 并把其指纹记在 pending.new_fingerprint。覆盖 pending 前必须把旧指纹
+            // 保留进 history：否则在这之后崩溃会丢失旧条目归属，启动清理会把它
+            // 当成非插件条目保留，永远无法满足只剩当前凭据的后置条件。
+            const pendingHistory = [];
+            const previousPendingFp = pending ? pending.newFingerprint : null;
+            if (isFingerprint(previousPendingFp) && previousPendingFp !== newFingerprint) {
+                pendingHistory.push(previousPendingFp);
+            }
+            for (const fp of existing ? existing.history : []) {
+                if (isFingerprint(fp) && fp !== newFingerprint
+                    && !pendingHistory.includes(fp)) {
+                    pendingHistory.push(fp);
+                }
+            }
+            // history 有上限：截断前必须先删掉被淘汰指纹仍留在 api_key_custom
+            // 的旧凭据并读回确认，否则所有权一丢就再也无法识别/清理它，之后
+            // 会被当成非插件条目永久保留（或阻塞后续轮换）。清不掉则保留原
+            // 归属、不覆盖 pending，供下次重试继续清理。
+            const boundedHistory = pendingHistory.slice(0, MAX_RELAY_HISTORY);
+            const droppedHistory = pendingHistory.slice(MAX_RELAY_HISTORY)
+                .filter((fp) => isFingerprint(fp)
+                    && fp !== (existing && existing.active));
+            if (droppedHistory.length > 0) {
+                let droppedCleanup = null;
+                try {
+                    droppedCleanup = await clearCustomSourceEntries(manager, [], droppedHistory);
+                } catch {
+                    droppedCleanup = null;
+                }
+                if (stopped()) return stopResult(false);
+                if (!droppedCleanup || droppedCleanup.ok !== true || droppedCleanup.cleared !== true) {
+                    return { ok: false, reason: 'cleanup_failed', partial: false };
+                }
+            }
+            if (stopped()) return stopResult(false);
+            const beforeWrite = {
+                baseUrl: existing ? existing.baseUrl : null,
+                face: existing ? existing.face : null,
+                active: existing ? existing.active : null,
+                pending: {
+                    targetBaseUrl,
+                    face,
+                    newFingerprint,
+                },
+                history: boundedHistory,
+            };
+            const pendingSerialized = envelopeWithRelayOwnership(current, beforeWrite, desiredAttemptId);
+            if (!pendingSerialized) {
+                return { ok: false, reason: 'serialize_failed', partial: false };
+            }
+            if (stopped()) return stopResult(false);
+            writeAttempted = true;
+            await manager.writeSecret(BINDING_NAMESPACE, pendingSerialized, SECRET_LABEL);
+            if (stopped()) return stopResult(false);
+            // 写 relay credential 到 api_key_custom（ST writeSecret 追加并停用旧条目）。
+            try {
+                await manager.writeSecret(CUSTOM_SOURCE_NAMESPACE, rawCredential, CUSTOM_SOURCE_LABEL);
+            } catch {
+                return { ok: false, reason: 'secret_write_failed', partial: true };
+            }
+            if (stopped()) return stopResult(true);
+            let entries = await readCustomEntries(manager);
+            const activeOk = entries.ok && entries.entries.some(
+                (entry) => entry.active && entry.value === rawCredential,
+            );
+            if (!activeOk) {
+                return { ok: false, reason: 'secret_readback_failed', partial: true };
+            }
+            if (stopped()) return stopResult(true);
+            // 删除除当前 raw credential 外所有插件自有条目（网关 key 与旧 relay）。
+            const fingerprintsToClear = relayFingerprints(current)
+                .filter((fp) => fp !== newFingerprint);
+            const cleared = await clearCustomSourceEntries(
+                manager, gatewayKeyValues(current), fingerprintsToClear,
+            );
+            if (stopped()) return stopResult(true);
+            if (!cleared.ok || !cleared.cleared) {
+                return { ok: false, reason: 'cleanup_failed', partial: true };
+            }
+            if (stopped()) return stopResult(true);
+            entries = await readCustomEntries(manager);
+            if (!entries.ok) {
+                return { ok: false, reason: 'readback_failed', partial: true };
+            }
+            const onlyCurrent = entries.entries.length === 1
+                && entries.entries[0].active === true
+                && entries.entries[0].value === rawCredential;
+            if (!onlyCurrent) {
+                return { ok: false, reason: 'nonplugin_or_residual_entry', partial: true };
+            }
+            const history = [];
+            for (const fp of [
+                existing && existing.active,
+                existing && existing.pending ? existing.pending.newFingerprint : null,
+                ...(existing ? existing.history : []),
+            ]) {
+                if (isFingerprint(fp) && fp !== newFingerprint && !history.includes(fp)) {
+                    history.push(fp);
+                }
+            }
+            const finalOwnership = {
+                baseUrl: targetBaseUrl,
+                face,
+                active: newFingerprint,
+                pending: null,
+                history: history.slice(0, MAX_RELAY_HISTORY),
+            };
+            const finalSerialized = envelopeWithRelayOwnership(current, finalOwnership, desiredAttemptId);
+            if (!finalSerialized) {
+                return { ok: false, reason: 'serialize_failed', partial: true };
+            }
+            if (stopped()) return stopResult(true);
+            await manager.writeSecret(BINDING_NAMESPACE, finalSerialized, SECRET_LABEL);
+            if (stopped()) return stopResult(true);
+            const after = parseBindingRecord(await manager.readSecret(BINDING_NAMESPACE));
+            if (!after || !after.relayOwnership
+                || after.relayOwnership.active !== newFingerprint
+                || after.relayOwnership.pending !== null
+                || after.relayOwnership.baseUrl !== targetBaseUrl
+                || after.relayOwnership.face !== face
+                || (after.attemptId || '') !== (desiredAttemptId || '')) {
+                return { ok: false, reason: 'readback_failed', partial: true };
+            }
+            customSyncPending.delete(directories.root);
+            return { ok: true, record: after, ownership: after.relayOwnership };
+        } catch {
+            return { ok: false, reason: 'store_failed', partial: writeAttempted };
+        }
+    }
+
+    async function classifyCustomPreState(directories, record) {
+        const Manager = await loadSecretManager();
+        if (!Manager || !validDirectories(directories)) {
+            return { ok: false, reason: 'store_unavailable' };
+        }
+        try {
+            const manager = new Manager(directories);
+            const current = await readCustomEntries(manager);
+            if (!current.ok) return { ok: false, reason: 'read_failed' };
+            if (current.entries.length === 0) return { ok: true, state: 'empty' };
+            if (!record) return { ok: true, state: 'nonplugin' };
+            const values = gatewayKeyValues(record);
+            const fps = relayFingerprints(record);
+            const allOwned = current.entries.every(
+                (entry) => isOwnedCustomValue(entry.value, values, fps),
+            );
+            return { ok: true, state: allOwned ? 'plugin' : 'nonplugin' };
+        } catch {
+            return { ok: false, reason: 'read_failed' };
+        }
+    }
+
+    // 清理一个绑定的全部插件自有 Custom 条目（网关 key 值与 relay 指纹），
+    // 仅当 settings 可读且 URL 精确匹配插件 relay 目标时原子清 URL；清除
+    // relay_ownership 前必须确认无插件条目残留。用户自有条目保留。
+    async function cleanupPluginArtifacts(directories, record, options) {
+        const opts = options || {};
+        if (!record) return { ok: false, reason: 'no_record' };
+        const shouldStop = typeof opts.shouldStop === 'function' ? opts.shouldStop : null;
+        const stopped = () => {
+            if (!shouldStop) return false;
+            try { return shouldStop() === true; } catch { return false; }
+        };
+        const Manager = await loadSecretManager();
+        if (!Manager || !validDirectories(directories)) {
+            return { ok: false, reason: 'store_unavailable' };
+        }
+        try {
+            const manager = new Manager(directories);
+            if (typeof manager.readSecret !== 'function'
+                || typeof manager.writeSecret !== 'function') {
+                return { ok: false, reason: 'store_unavailable' };
+            }
+            if (stopped()) return { ok: false, reason: 'stopped', ownershipCleared: false };
+            // 固定 relay 基址是编译期常量：即使信封缺失/归属丢失，release/清理
+            // 也要能清掉仍精确指向插件中继的 custom_url。
+            const fixedTargets = Array.isArray(RELAY_BASE_URLS) ? RELAY_BASE_URLS : [];
+            const targets = Array.from(new Set(
+                fixedTargets.concat(relayOwnershipTargetUrls(record.relayOwnership)),
+            ));
+            let urlResult = { ok: true, changed: false, matched: false };
+            let urlClearFailed = false;
+            if (targets.length > 0 && opts.clearUrl !== false) {
+                // settings 不可读/写失败不得跳过后续删除插件 secret；但 URL 仍可能
+                // 指向插件 relay 时保留归属，供启动/重试继续处理。
+                if (stopped()) {
+                    return { ok: false, reason: 'stopped', url: urlResult, ownershipCleared: false };
+                }
+                try {
+                    urlResult = await settingsUrlClearer(directories, targets);
+                } catch {
+                    urlResult = { ok: false, changed: false, matched: false, readable: false };
+                }
+                if (stopped()) {
+                    return { ok: false, reason: 'stopped', url: urlResult, ownershipCleared: false };
+                }
+                if (urlClearUnresolved(urlResult)) urlClearFailed = true;
+            }
+            if (stopped()) {
+                return { ok: false, reason: 'stopped', url: urlResult, ownershipCleared: false };
+            }
+            const values = gatewayKeyValues(record);
+            const fps = relayFingerprints(record);
+            const cleared = await clearCustomSourceEntries(manager, values, fps);
+            if (stopped()) {
+                return { ok: false, reason: 'stopped', url: urlResult, ownershipCleared: false };
+            }
+            if (!cleared.ok || !cleared.cleared) {
+                return {
+                    ok: false,
+                    reason: 'cleanup_failed',
+                    url: urlResult,
+                    ownershipCleared: false,
+                };
+            }
+            if (urlClearFailed) {
+                return {
+                    ok: false,
+                    reason: 'url_clear_failed',
+                    url: urlResult,
+                    ownershipCleared: false,
+                };
+            }
+            let ownershipCleared = false;
+            if (record.relayOwnership) {
+                if (opts.clearOwnership === false) {
+                    ownershipCleared = false;
+                } else {
+                    const serialized = envelopeWithRelayOwnership(record, null);
+                    if (!serialized) {
+                        return { ok: false, reason: 'serialize_failed', url: urlResult, ownershipCleared };
+                    }
+                    if (stopped()) {
+                        return { ok: false, reason: 'stopped', url: urlResult, ownershipCleared: false };
+                    }
+                    await manager.writeSecret(BINDING_NAMESPACE, serialized, SECRET_LABEL);
+                    const after = parseBindingRecord(await manager.readSecret(BINDING_NAMESPACE));
+                    if (!after || after.relayOwnership !== null) {
+                        return { ok: false, reason: 'readback_failed', url: urlResult, ownershipCleared };
+                    }
+                    ownershipCleared = true;
+                }
+            }
+            customSyncPending.delete(directories.root);
+            return {
+                ok: true,
+                url: urlResult,
+                ownershipCleared,
+            };
+        } catch {
+            return { ok: false, reason: 'store_failed' };
+        }
+    }
+
+    // release-custom-key：读取状态 → 清理 URL（精确匹配）与全部插件自有条目
+    // → 确认后清 relay_ownership。无信封时仍尝试清精确匹配的固定 relay URL，
+    // 并沿用旧规则探测 Custom 命名空间。
+    async function releasePluginArtifacts(directories) {
+        const state = await readBindingState(directories);
+        if (state.status === 'error' || state.status === 'invalid') {
+            return { status: 'read_failed' };
+        }
+        if (state.status === 'empty') {
+            const fixedTargets = Array.isArray(RELAY_BASE_URLS) ? RELAY_BASE_URLS : [];
+            let urlResult = { ok: true, matched: false };
+            if (fixedTargets.length > 0) {
+                try {
+                    urlResult = await settingsUrlClearer(directories, fixedTargets);
+                } catch {
+                    urlResult = { ok: false, matched: true };
+                }
+            }
+            const probe = await hasCustomSourceEntries(directories);
+            if (!probe || probe.known !== true || probe.present === true) {
+                return { status: 'read_failed' };
+            }
+            if (urlClearUnresolved(urlResult)) {
+                return { status: 'failed' };
+            }
+            return { status: 'cleared', cleared: true, url: urlResult };
+        }
+        const result = await cleanupPluginArtifacts(directories, state.record, {
+            clearUrl: true,
+            clearOwnership: true,
+        });
+        if (!result.ok) return { status: 'failed' };
+        return { status: 'cleared', cleared: true, url: result.url || null };
+    }
+
+    // 清理仅 prepare 留下、尚无凭据写入的 stale pending（保留 active 归属）。
+    // releasedAttemptId 可选：仅在确认清掉 pending 的同一次信封写入里追加墓碑，
+    // 避免取消失败/无 pending 时先把当前 active 接入永久标成已释放。
+    async function clearRelayPendingOwnership(directories, expectedLoginCredential, releasedAttemptId, options) {
+        const opts = options || {};
+        const shouldStop = typeof opts.shouldStop === 'function' ? opts.shouldStop : null;
+        const stopped = () => {
+            if (!shouldStop) return false;
+            try { return shouldStop() === true; } catch { return false; }
+        };
+        if (releasedAttemptId !== undefined && releasedAttemptId !== null
+            && !isValidAttemptId(releasedAttemptId)) {
+            return { ok: false, reason: 'invalid_attempt' };
+        }
+        if (stopped()) return { ok: false, reason: 'stopped' };
+        const Manager = await loadSecretManager();
+        if (stopped()) return { ok: false, reason: 'stopped' };
+        if (!Manager || !validDirectories(directories)) {
+            return { ok: false, reason: 'store_unavailable' };
+        }
+        try {
+            const manager = new Manager(directories);
+            if (typeof manager.readSecret !== 'function'
+                || typeof manager.writeSecret !== 'function') {
+                return { ok: false, reason: 'store_unavailable' };
+            }
+            if (stopped()) return { ok: false, reason: 'stopped' };
+            const current = parseBindingRecord(await manager.readSecret(BINDING_NAMESPACE));
+            if (stopped()) return { ok: false, reason: 'stopped' };
+            if (!current) return { ok: false, reason: 'not_connected' };
+            if (typeof expectedLoginCredential === 'string'
+                && current.loginCredential !== expectedLoginCredential) {
+                return { ok: false, reason: 'conflict' };
+            }
+            if (!current.relayOwnership || !current.relayOwnership.pending) {
+                return { ok: true, cleared: false };
+            }
+            // 锁内/落盘前复核：另一进程可能已在 pending 上持久化 new_fingerprint
+            // 并写入 relay credential；此时清 pending 会让残留 secret 失去归属。
+            if (current.relayOwnership.pending.newFingerprint !== null) {
+                return { ok: false, reason: 'pending_has_credential' };
+            }
+            const existing = current.relayOwnership;
+            const nextOwnership = existing.active
+                ? {
+                    baseUrl: existing.baseUrl,
+                    face: existing.face,
+                    active: existing.active,
+                    pending: null,
+                    history: existing.history.slice(),
+                }
+                : null;
+            // 取消 pending 即作废该次接入：换成新的服务端令牌，避免旧 attempt
+            // 之后（尤其服务重启后）误清仍保留的 active 凭据。携带的 attempt
+            // 墓碑与 pending 清理原子落盘，清理失败时不会留下“已释放”状态。
+            const nextAttemptId = crypto.randomBytes(16).toString('base64url');
+            const serialized = envelopeWithRelayOwnership(
+                current, nextOwnership, nextAttemptId, releasedAttemptId,
+            );
+            if (!serialized) return { ok: false, reason: 'serialize_failed' };
+            if (stopped()) return { ok: false, reason: 'stopped' };
+            await manager.writeSecret(BINDING_NAMESPACE, serialized, SECRET_LABEL);
+            if (stopped()) return { ok: false, reason: 'stopped' };
+            const after = parseBindingRecord(await manager.readSecret(BINDING_NAMESPACE));
+            if (!after || after.attemptId !== nextAttemptId
+                || (nextOwnership === null
+                    ? after.relayOwnership !== null
+                    : (!after.relayOwnership || after.relayOwnership.pending !== null))
+                || (typeof releasedAttemptId === 'string'
+                    && !after.releasedAttempts.includes(releasedAttemptId))) {
+                return { ok: false, reason: 'readback_failed' };
+            }
+            return { ok: true, cleared: true };
+        } catch {
+            return { ok: false, reason: 'store_failed' };
+        }
+    }
+
+    // /relay-sync 幂等判定：api_key_custom 只含一条 active 条目且其指纹等于
+    // 指定值；不返回原文给调用方。
+    async function inspectRelayActive(directories, fingerprint) {
+        if (!validDirectories(directories) || !isFingerprint(fingerprint)) {
+            return { ok: false, consistent: false };
+        }
+        const Manager = await loadSecretManager();
+        if (!Manager) return { ok: false, consistent: false };
+        try {
+            const manager = new Manager(directories);
+            const current = await readCustomEntries(manager);
+            if (!current.ok) return { ok: false, consistent: false };
+            const consistent = current.entries.length === 1
+                && current.entries[0].active === true
+                && sha256Hex(current.entries[0].value) === fingerprint;
+            return { ok: true, consistent };
+        } catch {
+            return { ok: false, consistent: false };
         }
     }
 
@@ -919,6 +1735,17 @@ function createSecretBindingAdapter(options) {
         readCustomUrl,
         retryCustomSync,
         backfillAuthGeneration,
+        readSettingsState: settingsStateReader,
+        clearRelayCustomUrl: settingsUrlClearer,
+        prepareRelayOwnership,
+        writeRelayCredential,
+        classifyCustomPreState,
+        cleanupPluginArtifacts,
+        releasePluginArtifacts,
+        clearRelayPendingOwnership,
+        recordReleasedAttempt,
+        inspectRelayActive,
+        sha256Hex,
     };
 }
 

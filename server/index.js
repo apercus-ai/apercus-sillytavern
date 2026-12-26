@@ -30,6 +30,20 @@ const { pathToFileURL } = require('node:url');
 const { createCore, BINDING_SECRET_KEY } = require('./core');
 const { createSecretBindingAdapter } = require('./secrets-binding');
 const { createGatewayClient } = require('./gateway-client');
+const { createRelayRuntime } = require('./relay');
+const { runStartupRelayReconcile } = require('./relay-startup');
+
+let activeRelayRuntime = null;
+let activeRelayStopping = null;
+
+// ST users 模块逐用户枚举（启动阶段没有 req.user；不自行猜用户目录）。
+async function loadStUserDirectories() {
+    const usersFile = path.join(process.cwd(), 'src', 'users.js');
+    if (!fs.existsSync(usersFile)) return null;
+    const users = await import(pathToFileURL(usersFile).href);
+    if (!users || typeof users.getUserDirectoriesList !== 'function') return null;
+    return users.getUserDirectoriesList();
+}
 
 const info = Object.freeze({
     id: 'apercus-gateway',
@@ -81,7 +95,29 @@ async function init(router) {
     const bindingAdapter = createSecretBindingAdapter({ stRoot: process.cwd() });
     const gatewayClient = createGatewayClient({ fetchImpl: globalThis.fetch });
 
-    const core = createCore({
+    let core = null;
+    const relayRuntime = createRelayRuntime({
+        readBindingState: bindingAdapter.readBindingState,
+        readSettingsState: bindingAdapter.readSettingsState,
+        gatewayClient,
+        fetchImpl: globalThis.fetch,
+        onUpstreamUnauthorized: async (params) => {
+            if (core) await core.handleRelayKeyRefresh(params.directories, params.loginCredential);
+        },
+        onLoginUnauthorized: async (params) => {
+            if (core) await core.handleRelayLoginUnauthorized(params.directories, params.loginCredential);
+        },
+    });
+    // 启动归属清理会逐用户读取绑定/settings 并清理插件产物（不签发凭据、
+    // 不查询模型目录）：不在 init 里同步等待，避免拖住 ST 启动与路由挂载；
+    // 插件路由在服务前统一等待该 promise，中继运行时在清理完成前没有任何
+    // 内存映射，保持 fail-closed。
+    // 先构造 core 并挂路由，再启动中继与后台清理：core 构造失败（如非法
+    // APERCUS_ALLOWED_HOSTS）时不会留下监听器或后台清理任务。
+    let resolveStartupReady;
+    const startupReady = new Promise((resolve) => { resolveStartupReady = resolve; });
+    const startupRoots = new Map();
+    core = createCore({
         readBinding: bindingAdapter.readBinding,
         readBindingState: bindingAdapter.readBindingState,
         writeBinding: bindingAdapter.writeBinding,
@@ -93,10 +129,58 @@ async function init(router) {
         hasCustomSourceEntries: bindingAdapter.hasCustomSourceEntries,
         retryCustomSync: bindingAdapter.retryCustomSync,
         backfillAuthGeneration: bindingAdapter.backfillAuthGeneration,
+        readSettingsState: bindingAdapter.readSettingsState,
+        clearRelayCustomUrl: bindingAdapter.clearRelayCustomUrl,
+        prepareRelayOwnership: bindingAdapter.prepareRelayOwnership,
+        writeRelayCredential: bindingAdapter.writeRelayCredential,
+        classifyCustomPreState: bindingAdapter.classifyCustomPreState,
+        cleanupPluginArtifacts: bindingAdapter.cleanupPluginArtifacts,
+        releasePluginArtifacts: bindingAdapter.releasePluginArtifacts,
+        clearRelayPendingOwnership: bindingAdapter.clearRelayPendingOwnership,
+        recordReleasedAttempt: bindingAdapter.recordReleasedAttempt,
+        inspectRelayActive: bindingAdapter.inspectRelayActive,
         allowedHosts: readAllowedHosts(),
         gatewayClient,
+        relayRuntime,
+        startupReady,
+        startupRoots,
     });
     core.registerRoutes(router);
+    // 固定端口绑定失败不换端口、不抛到 init：chat/查询面照常挂载。
+    try {
+        await relayRuntime.start();
+    } catch { /* fail-closed: usableFaces empty */ }
+    const lifecycle = { stopping: false, abortController: new AbortController() };
+    activeRelayRuntime = relayRuntime;
+    activeRelayStopping = lifecycle;
+    let reconcilePromise;
+    try {
+        reconcilePromise = runStartupRelayReconcile({
+            adapter: bindingAdapter,
+            runtime: relayRuntime,
+            listUserDirectories: loadStUserDirectories,
+            perRootReady: startupRoots,
+            isStopped: () => lifecycle.stopping,
+            signal: lifecycle.abortController.signal,
+        });
+    } catch {
+        reconcilePromise = Promise.resolve({ skipped: true });
+    }
+    Promise.resolve(reconcilePromise).then(
+        (result) => resolveStartupReady(result),
+        () => resolveStartupReady({ skipped: true }),
+    );
 }
 
-module.exports = { info, init };
+async function exit() {
+    if (activeRelayStopping) {
+        activeRelayStopping.stopping = true;
+        try { activeRelayStopping.abortController.abort(); } catch { /* ignore */ }
+    }
+    if (!activeRelayRuntime) return;
+    const runtime = activeRelayRuntime;
+    activeRelayRuntime = null;
+    try { await runtime.stop(); } catch { /* best effort */ }
+}
+
+module.exports = { info, init, exit };

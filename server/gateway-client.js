@@ -261,7 +261,7 @@ function createGatewayClient(deps) {
     }
 
     // 200 响应体有界读取（512KB 上限；response.text() 无上限）。
-    async function responseText(response, makeError) {
+    async function responseText(response, makeError, makeDecodeError) {
         if (!response || !response.body || typeof response.body.getReader !== 'function') {
             throw makeError();
         }
@@ -286,7 +286,22 @@ function createGatewayClient(deps) {
         for (const chunk of chunks) {
             parts.push(Buffer.from(chunk));
         }
-        return Buffer.concat(parts).toString('utf8');
+        // 严格 UTF-8 解码：非法/截断字节直接失败，不能让网关响应里的坏字节
+        // 被替换成 U+FFFD 后混进模型目录或查询字段（契约 general-1 同口径）。
+        let decoder;
+        try {
+            decoder = new TextDecoder('utf-8', { fatal: true });
+        } catch {
+            throw makeError();
+        }
+        try {
+            return decoder.decode(Buffer.concat(parts));
+        } catch {
+            // 非法/截断 UTF-8 属于响应体形态无效（与坏 JSON 同口径），
+            // 让查询面返回 upstream_invalid_response 而不是 upstream_unavailable；
+            // 超限/缺体仍走 makeError（upstream_unavailable）。
+            throw typeof makeDecodeError === 'function' ? makeDecodeError() : makeError();
+        }
     }
 
     // 单次调用：固定 URL + redirect:error + AbortController 总超时。
@@ -301,6 +316,12 @@ function createGatewayClient(deps) {
     async function requestJson(url, init, makeError, expectedStatus, makeParseError) {
         const parseError = typeof makeParseError === 'function' ? makeParseError : makeError;
         const controller = new AbortController();
+        const externalSignal = init && init.signal;
+        const onExternalAbort = () => controller.abort();
+        if (externalSignal) {
+            if (externalSignal.aborted) controller.abort();
+            else externalSignal.addEventListener('abort', onExternalAbort, { once: true });
+        }
         let timer;
         const timeoutPromise = new Promise((_, reject) => {
             timer = setTimeout(() => {
@@ -338,7 +359,7 @@ function createGatewayClient(deps) {
                 return { ok: false, status: statusSnapshot, errorCode };
             }
             const text = await Promise.race([
-                responseText(response, makeError),
+                responseText(response, makeError, parseError),
                 timeoutPromise,
             ]);
             let parsed;
@@ -353,6 +374,7 @@ function createGatewayClient(deps) {
             throw makeError();
         } finally {
             clearTimeout(timer);
+            if (externalSignal) externalSignal.removeEventListener('abort', onExternalAbort);
         }
     }
 
@@ -564,10 +586,11 @@ function createGatewayClient(deps) {
     // 标记（core 清本地登录），其他失败 → 固定错误。响应体仍走 512KB 有界读取。
     // 失败时把上游 error.code 挂到错误对象上（upstreamCode），供账户摘要面做
     // (status, code) 二元组判定；其余查询面不看它，行为不变。
-    async function queryGet(path, loginCredential, code, message, project) {
+    async function queryGet(path, loginCredential, code, message, project, options) {
         const makeError = () => new GatewayClientError(code, message);
         const makeInvalid = () => new GatewayClientError(code, message, { invalidShape: true });
         if (!isValidLoginCredential(loginCredential)) throw makeError();
+        const signal = options && options.signal;
         const outcome = await requestJson(
             `${PORTAL_ORIGIN}${path}`,
             {
@@ -576,6 +599,7 @@ function createGatewayClient(deps) {
                     accept: 'application/json',
                     authorization: `Bearer ${loginCredential}`,
                 },
+                ...(signal ? { signal } : {}),
             },
             makeError,
             200,
@@ -630,7 +654,7 @@ function createGatewayClient(deps) {
     // 插件线形状统一为 {items:[{name:<id>, protocol_faces, 可选 modality/
     // capabilities/classification_name}]}，与既有目录行渲染口径对齐；未知协议面
     // 整包拒绝（fail-closed），未知字段丢弃。
-    async function fetchModels(loginCredential) {
+    async function fetchModels(loginCredential, options) {
         return queryGet(MODELS_PATH, loginCredential, MODELS_CODE, MESSAGE_MODELS_FAILED, (payload, invalid) => {
             if (!isPlainObject(payload) || payload.object !== 'list'
                 || !Array.isArray(payload.data) || payload.data.length > MAX_QUERY_MODELS) {
@@ -663,7 +687,7 @@ function createGatewayClient(deps) {
                 return projected;
             });
             return { items };
-        });
+        }, options);
     }
 
     // ponytail: 完整上游带 48 格 success_buckets，超过 512 KiB 时沿用查询面
