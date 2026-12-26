@@ -819,28 +819,6 @@ export function contextMeterView(usedTokens, maxTokens) {
     return { used, max, ratio: used / max };
 }
 
-/**
- * 计数聚合：把消息数组的文本字段拼接成单个字符串供 getTokenCountAsync 计数
- * （ST 1.17.0 的 getTokenCountAsync 只接受字符串，喂对象数组会静默返回 0）。
- * 逐条取指定文本字段（非字符串条目跳过），按换行拼接；没有任何文本 → null。
- * @param {unknown} messages
- * @param {string} textField
- * @returns {string | null}
- */
-export function joinMessageText(messages, textField) {
-    if (!Array.isArray(messages) || messages.length === 0) return null;
-    if (typeof textField !== 'string' || textField.length === 0) return null;
-    const parts = [];
-    for (const message of messages) {
-        if (message !== null && typeof message === 'object'
-            && typeof message[textField] === 'string' && message[textField].length > 0) {
-            parts.push(message[textField]);
-        }
-    }
-    if (parts.length === 0) return null;
-    return parts.join('\n');
-}
-
 // ===== B2 防截断分节（纯逻辑；DOM/事件/存储都在 ui/index.js）=====
 //
 // 2026-12-19 规格修订：插件只负责“喂单”——一次出题（同时出节名单与分层）、
