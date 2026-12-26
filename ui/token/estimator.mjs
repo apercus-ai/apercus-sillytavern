@@ -51,7 +51,7 @@ const ACCURACIES = Object.freeze(['exact', 'approx', 'rough']);
 const ADMITTED_COMPONENT_ACCURACIES = Object.freeze(['exact', 'approx']);
 const TOKENIZER_KEYS = Object.freeze(['id', 'family', 'encoding', 'version']);
 
-// Limits mirror the `/memory/count` request contract (plugin-3.4). No fixed
+// Limits mirror the `/memory/count` request contract (plugin-3.5). No fixed
 // message count limit: content totals are bounded instead.
 const CONTENT_MAX = 1000000;
 const CONTENT_TOTAL_MAX = 2000000;

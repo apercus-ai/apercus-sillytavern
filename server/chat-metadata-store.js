@@ -1,6 +1,6 @@
 'use strict';
 
-// POST /memory/metadata 的聊天 JSONL header 读写适配器（api.md plugin-3.6）。
+// POST /memory/metadata 的聊天 JSONL header 读写适配器（api.md plugin-3.7）。
 //
 // 职责边界：
 //   - 只写当前 req.user.directories 下的目标聊天文件；标识符由调用方严格校验，

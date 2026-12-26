@@ -154,6 +154,7 @@ test('generation type and dry-run gate arms and disarms the permit', () => {
             { type: 'continue' },
             { chat_completion_source: 'openai' },
             { custom_url: 'https://example.com/v1' },
+            { custom_url: 'http://127.0.0.1:17861/responses/v1' },
             { model: 'gpt-4o-mini' },
         ]) {
             observer.onGenerationStarted('normal', {}, false);

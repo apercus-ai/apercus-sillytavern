@@ -1,6 +1,6 @@
 'use strict';
 
-// POST /memory/metadata（api.md plugin-3.6）行为锁定：
+// POST /memory/metadata（api.md plugin-3.7）行为锁定：
 // 鉴权顺序、同源、独立 60 次/分/root 限流、严格请求体、canonical 标识符与
 // 路径穿越 / symlink 拒绝、JSONL header 原始字节保留、integrity / 引导规则、
 // root 串行、同 fd 指纹基线、O_EXCL 临时文件、rename 前复核与失败保留原文件。

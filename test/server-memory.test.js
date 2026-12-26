@@ -164,6 +164,7 @@ function buildCore(overrides) {
         maxBytes: options.maxBytes,
         memoryChatRateLimitPerMinute: options.memoryChatRateLimitPerMinute,
         memoryCountRateLimitPerMinute: options.memoryCountRateLimitPerMinute,
+        relayRuntime: options.relayRuntime,
     });
     return { core, gateway, refreshCalls, fetchImpl, binding, tick: (ms) => { clock += ms; } };
 }
@@ -204,6 +205,29 @@ for (const [route, spec] of Object.entries(ROUTES)) {
         assert.equal(result.json().error.code, 'not_connected');
         assert.equal(result.json().error.message, MESSAGES.notConnected);
         assert.equal(unbound.gateway.meKey.length, 0);
+    });
+
+    test(`memory ${route}: reconciles relay mapping before the upstream call`, async () => {
+        const order = [];
+        const relayRuntime = {
+            isListening: () => true,
+            getUsableFaces: () => [],
+            getOrigin: () => 'http://127.0.0.1:17861',
+            baseUrlForFace: () => null,
+            activate: () => false,
+            revokeRoot: (root) => { order.push(`revoke:${root}`); },
+        };
+        const built = buildCore({
+            relayRuntime,
+            fetchImpl: async () => {
+                order.push('fetch');
+                return { status: 200, body: streamOf(completionBody('{"ok":1}')) };
+            },
+        });
+        const result = await invoke(built.core);
+        assert.equal(result.statusCode, 200, result.body.slice(0, 120));
+        assert.deepEqual(order, ['revoke:/u/alice', 'fetch'],
+            'memory routes must reconcile the relay mapping before resolving the binding and calling upstream');
     });
 
     test(`memory ${route}: strict body whitelist rejects unknown fields and malformed messages`, async () => {

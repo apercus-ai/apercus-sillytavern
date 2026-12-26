@@ -650,6 +650,7 @@ test('registerRoutes wires the exact fixed paths and methods', () => {
         'POST /memory/chat',
         'POST /memory/metadata',
         'POST /apply-model',
+        'POST /relay-sync',
         'POST /connect',
         'GET /connect/status',
         'POST /logout',

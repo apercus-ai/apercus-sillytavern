@@ -278,7 +278,7 @@ extension_settings.apercus_state_profile = {
 - 展示 diff，用户确认后才写入；取消则保留用户手动保存的版本。
 - 写入时只复核这一份的 `updatedAt`，冲突则重新预览。
 - 不从剧情聊天后台自动提取画像；助手也不会主动记录，只有用户要求时才帮用户改或写。
-- 请求：经插件 `POST /memory/chat`（`api.md` plugin-3.5，`task:'profile'`）发送两条消息：`system` 为画像学习提示词，`user` 为 JSON 文本 `{scope, before, after, diff:[{path, kind, before, after}]}`；`scope` 为 `summary` 或 `analysis`，`before` / `after` 分别是该画像的旧 `text` 与用户手动保存的新 `text`，`diff` 只列这一份画像 `text` 的字段级差异。不带整段剧情，不带另一份画像。
+- 请求：经插件 `POST /memory/chat`（`api.md` plugin-3.6，`task:'profile'`）发送两条消息：`system` 为画像学习提示词，`user` 为 JSON 文本 `{scope, before, after, diff:[{path, kind, before, after}]}`；`scope` 为 `summary` 或 `analysis`，`before` / `after` 分别是该画像的旧 `text` 与用户手动保存的新 `text`，`diff` 只列这一份画像 `text` 的字段级差异。不带整段剧情，不带另一份画像。
 - 准入：`requestTokenBudget` 有效，且按 `memory-retrieval.md` §5.5 用 `countRequestTokens` 取得最终请求的完整请求计数（`scope:'request'`，`accuracy:'exact'`，或来源明确给出保守上界的 `approx`），输入计数加输出预留 16384 ≤ `requestTokenBudget` 才发送。不满足、请求失败或输出不合格时不写入，保留用户手动保存的版本，面板提示原因，由用户重试「应用并学习」；不自动重试。
 - 输出：去除首尾空白的纯文本（不加代码围栏），作为该画像新的 `text`；超过 12000 字或为空按不合格处理。
 

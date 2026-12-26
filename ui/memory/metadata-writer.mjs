@@ -1,6 +1,6 @@
 /**
  * Single persistence entry for `chat_metadata.apercus_memory` and
- * `chat_metadata.apercus_state` (`api.md` plugin-3.6, `memory-retrieval.md`
+ * `chat_metadata.apercus_state` (`api.md` plugin-3.7, `memory-retrieval.md`
  * §2.2 / §3.3 / §5.8).
  *
  * The writer serializes the whole read-modify-write per stable owner and
