@@ -186,6 +186,7 @@ function installDom() {
     const nativeInputs = {
         custom_api_url_text: makeElement('input'),
         custom_model_id: makeElement('input'),
+        send_textarea: makeElement('textarea'),
     };
     const documentStub = {
         readyState: 'loading',
@@ -822,6 +823,10 @@ function resetAll() {
     delete ctx.chatMetadata;
     delete ctx.generate;
     delete ctx.worldInfo;
+    if (globalThis.document && globalThis.document.nativeInputs
+        && globalThis.document.nativeInputs.send_textarea) {
+        globalThis.document.nativeInputs.send_textarea.value = '';
+    }
     chatFetchCalls = [];
     chatFetchHandler = null;
     ctx.maxContext = 4096;
@@ -2674,6 +2679,28 @@ test('context metering panel renders the local/official/actual view without ST t
     await mod.estimateContextMeter();
     await settle();
     assert.equal(stCounterCalls, 0, 'ST getTokenCountAsync is never called');
+});
+
+test('draft focusout refreshes local preview without typing counts or official calibration', async () => {
+    await prepareMemoryContext();
+    const input = globalThis.document.nativeInputs.send_textarea;
+    const meter = mod.contextMeter;
+    const before = meter.getView();
+    assert.equal(before.breakdown.draftTokens, 512);
+
+    input.value = 'draft text typed before blur '.repeat(4);
+    await settle();
+    assert.equal(meter.getView().breakdown.draftTokens, 512, 'typing alone is ignored');
+
+    for (const handler of input.listeners.focusout || []) {
+        handler({ target: input, type: 'focusout' });
+    }
+    await waitFor(() => meter.getView().breakdown.draftTokens !== 512);
+    const after = meter.getView();
+    assert.ok(after.breakdown.draftTokens > 0 && after.breakdown.draftTokens < 512);
+    assert.notEqual(after.total, before.total);
+    const draftRow = after.components.find((component) => component.id === 'draft_reserve');
+    assert.equal(draftRow.tokens, after.breakdown.draftTokens);
 });
 
 test('UI fetch observer installs, bypasses plugin requests, and records real generation usage', async () => {

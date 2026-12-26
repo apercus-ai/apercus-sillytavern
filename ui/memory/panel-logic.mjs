@@ -754,9 +754,10 @@ function contextMeterTokenView(input) {
     const remainingText = remaining !== null
         ? (remaining < 0 ? `超出 ${formatNumber(Math.abs(remaining))}` : formatNumber(remaining))
         : '未知';
+    const summaryLabel = status === 'actual' && input.basis === 'actual_anchor' ? '预计' : '当前';
     const summaryText = hasValue
-        ? `当前 ${totalText} / 预算 ${budgetText} · 剩余 ${remainingText}`
-        : `当前 ${totalText} / 预算 ${budgetText}`;
+        ? `${summaryLabel} ${totalText} / 预算 ${budgetText} · 剩余 ${remainingText}`
+        : `${summaryLabel} ${totalText} / 预算 ${budgetText}`;
 
     return {
         ok: hasValue,

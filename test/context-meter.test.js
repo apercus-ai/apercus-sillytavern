@@ -429,6 +429,18 @@ test('actual usage anchors snapshot and calibration; chat/model/catalog switches
         assert.equal(snapshot.fixedTokens, 485);
         assert.equal(snapshot.historyTokens, 10);
         assert.equal(snapshot.recallTokens, 5, 'capture uses the request snapshot, not live zero');
+        // 锚点基线不含 capture 的 512 空草稿预留；下一轮空草稿预留应计入
+        // 锚定后的预计总数，草稿非空时也不能把它抵消成负数/0。
+        assert.equal(view.anchor.anchorLocal, 34);
+        assert.equal(view.local.total, 541);
+        assert.equal(view.anchor.deltaLocal, 507);
+        assert.equal(view.total, 1007);
+        env.state.draft = 'a typed draft';
+        await env.meter.refreshLocalNow({ calibrate: false });
+        const withDraft = env.meter.getView();
+        assert.equal(withDraft.local.total, 37);
+        assert.equal(withDraft.anchor.deltaLocal, 3);
+        assert.equal(withDraft.total, 503);
 
         // Unknown model cannot anchor even if the observer metadata passed shape.
         const bad = await env.meter.recordActualUsage({

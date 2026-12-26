@@ -927,7 +927,10 @@ export function createContextMeter(deps) {
                     fullStructureHash: entry.fullStructureHash,
                     historyTokens: composition.breakdown.historyTokens,
                     recallTokens: composition.breakdown.recallReserve,
-                    localTokens: composition.breakdown.totalTokens,
+                    // 锚点基线对应已经发出的请求，不包含下一轮草稿预留；
+                    // 若把 capture 的 512 空草稿预留算进来，后续带草稿的
+                    // 本地增量会把它抵消成负数，锚定总数会跌到 0。
+                    localTokens: composition.breakdown.totalTokens - composition.breakdown.draftTokens,
                 };
             } catch {
                 return null;

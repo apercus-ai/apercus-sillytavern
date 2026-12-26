@@ -1318,6 +1318,22 @@ function ensureContextMeter() {
             renderContextMeter(view);
         },
     });
+    // 打字不逐键计数；失焦时只重建本地预览，不触发官方预检校准。
+    const onDraftFocusOut = () => {
+        if (!contextMeter) return;
+        void contextMeter.refreshLocalNow({ calibrate: false }).catch(() => undefined);
+    };
+    const draftInput = typeof document !== 'undefined' && typeof document.getElementById === 'function'
+        ? document.getElementById('send_textarea')
+        : null;
+    if (draftInput && typeof draftInput.addEventListener === 'function') {
+        draftInput.addEventListener('focusout', onDraftFocusOut);
+    } else if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
+        document.addEventListener('focusout', (event) => {
+            const target = event && event.target;
+            if (target && target.id === 'send_textarea') onDraftFocusOut();
+        });
+    }
     const identity = contextIdentity();
     lastContextIdentityKey = identity ? JSON.stringify(identity) : '';
     void contextMeter.refreshLocalNow({ calibrate: false }).catch(() => undefined);

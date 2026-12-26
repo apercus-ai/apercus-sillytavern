@@ -216,6 +216,7 @@ test('token view renders context-meter states, badges and collapsed breakdown da
     });
     assert.equal(actual.badgeLabel, '实际 usage');
     assert.equal(actual.accuracyLabel, '近似');
+    assert.ok(actual.summaryText.startsWith('预计 1,234 / 预算 63,000'));
     assert.ok(actual.stateText.includes('真实 usage 为锚点'));
     assert.equal(actual.tokenizerId, null);
 
