@@ -8,6 +8,7 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 
 const { createSecretBindingAdapter } = require('../server/secrets-binding.js');
+const { RELAY_BASE_BY_FACE } = require('../server/relay-config.js');
 
 const DIRS = { root: '/u/alice' };
 const RECORD = {
@@ -89,10 +90,26 @@ function makeManager(store, options) {
     return { Manager, events };
 }
 
-function makeAdapter(manager) {
+function makeAdapter(manager, options) {
+    const config = options || {};
+    const settingsStateReader = config.realSettings === true
+        ? undefined
+        : async () => ({
+            readable: true,
+            customUrl: 'https://api.apercus.ai/v1',
+            customModel: '',
+            customPromptPostProcessing: 'NONE',
+            postProcessingNone: true,
+            customInjectionEmpty: true,
+        });
+    const settingsUrlClearer = config.realSettings === true
+        ? undefined
+        : async () => ({ ok: true, changed: false, matched: false, readable: true });
     return createSecretBindingAdapter({
         stRoot: 'irrelevant',
         secretManagerLoader: async () => manager,
+        ...(settingsStateReader ? { settingsStateReader } : {}),
+        ...(settingsUrlClearer ? { settingsUrlClearer } : {}),
     });
 }
 
@@ -152,6 +169,9 @@ test('readBinding parses the enveloped record (old records default customKeys to
         customKeys: [],
         // 老信封没有 auth_generation：解析给空串（合法），不拒绝。
         authGeneration: '',
+        attemptId: '',
+        releasedAttempts: [],
+        relayOwnership: null,
     });
 
     store.apercus_gateway = envelope('key2', 'alice', 'cred', ['old-a', 'old-b']);
@@ -401,7 +421,8 @@ test('clearCustomSourceKey enumerates all entries (including inactive) and keeps
     const adapter = makeAdapter(Manager);
     assert.deepEqual(await adapter.clearCustomSourceKey(DIRS, ['plugin-key']), { ok: true, cleared: true });
     assert.deepEqual(store.api_key_custom.map((entry) => entry.value), ['user-own-key', 'user-own-key']);
-    assert.deepEqual(events.deleteIds, [2, 3]);
+    // inactive 先删、active 最后，避免删 active 时重新激活插件历史条目。
+    assert.deepEqual(events.deleteIds, [3, 2]);
     // ST 重新激活第一条（用户自有值），插件值不再生效且不再残留。
     assert.equal(store.api_key_custom.find((entry) => entry.active).value, 'user-own-key');
 
@@ -512,6 +533,97 @@ test('W10: an absent envelope with remaining Custom entries is reported uncertai
     assert.equal(store.api_key_custom.length, 1);
 });
 
+test('clearBinding retains envelope when plugin relay URL clear fails or settings are unreadable', async () => {
+    const relay = 'R'.repeat(43);
+    const failingResults = [
+        { ok: false, changed: false, matched: true, readable: true },
+        { ok: false, changed: false, matched: false, readable: false },
+        { ok: true, changed: false, matched: false, readable: false },
+    ];
+    for (const failingResult of failingResults) {
+        const failingClearer = async () => failingResult;
+        const relayEnvelope = JSON.stringify({
+            version: 1,
+            login_credential: 'cred',
+            key: 'old-key',
+            username: 'alice',
+            custom_keys: ['old-key'],
+            relay_ownership: {
+                base_url: RELAY_BASE_BY_FACE.anthropic,
+                face: 'anthropic',
+                active: 'a'.repeat(64),
+                history: [],
+            },
+        });
+        const store = {
+            apercus_gateway: relayEnvelope,
+            api_key_custom: customList({ id: 1, value: 'old-key', active: true }),
+        };
+        const { Manager } = makeManager(store);
+        const adapter = createSecretBindingAdapter({
+            stRoot: 'irrelevant',
+            secretManagerLoader: async () => Manager,
+            settingsUrlClearer: failingClearer,
+        });
+        const result = await adapter.clearBinding(DIRS);
+        assert.deepEqual(result, { envelope: false, custom: true, customUncertain: true });
+        assert.equal(Object.hasOwn(store, 'apercus_gateway'), true,
+            'envelope/relay_ownership retained for restart retry');
+        assert.equal(JSON.parse(store.apercus_gateway).relay_ownership.face, 'anthropic');
+        assert.equal(store.api_key_custom, undefined);
+    }
+
+    // 空信封同样重试固定 relay URL 清理：settings 可读但写失败时不得报已确认清干净；
+    // settings 不可读时没有归属证据，不把从未用过 relay 的退出判成不确定。
+    const emptyStore = {};
+    const emptyAdapter = createSecretBindingAdapter({
+        stRoot: 'irrelevant',
+        secretManagerLoader: async () => makeManager(emptyStore).Manager,
+        settingsUrlClearer: async () => ({ ok: false, changed: false, matched: true, readable: true }),
+    });
+    assert.deepEqual(await emptyAdapter.clearBinding(DIRS),
+        { envelope: true, custom: true, customUncertain: true });
+
+    const unreadableAdapter = createSecretBindingAdapter({
+        stRoot: 'irrelevant',
+        secretManagerLoader: async () => makeManager({}).Manager,
+        settingsUrlClearer: async () => ({ ok: false, changed: false, matched: false, readable: false }),
+    });
+    assert.deepEqual(await unreadableAdapter.clearBinding(DIRS),
+        { envelope: true, custom: true });
+});
+
+test('writeBinding fails closed when old relay URL clear is unresolved (settings unreadable)', async () => {
+    const store = {
+        apercus_gateway: JSON.stringify({
+            version: 1,
+            login_credential: 'cred-a',
+            key: 'key-a',
+            username: 'alice',
+            relay_ownership: {
+                base_url: RELAY_BASE_BY_FACE.anthropic,
+                face: 'anthropic',
+                active: 'b'.repeat(64),
+                history: [],
+            },
+        }),
+        api_key_custom: customList({ id: 1, value: 'key-a', active: true }),
+    };
+    const { Manager } = makeManager(store);
+    const adapter = createSecretBindingAdapter({
+        stRoot: 'irrelevant',
+        secretManagerLoader: async () => Manager,
+        settingsUrlClearer: async () => ({
+            ok: false, changed: false, matched: false, readable: false,
+        }),
+    });
+    assert.equal(await adapter.writeBinding(DIRS, {
+        loginCredential: 'cred-b', key: 'key-b', username: 'bob',
+    }), false);
+    assert.equal(JSON.parse(store.apercus_gateway).key, 'key-a');
+    assert.notEqual(JSON.parse(store.apercus_gateway).relay_ownership, undefined);
+});
+
 test('H6: clearBinding refuses a corrupt/unreadable envelope without deleting or claiming success', async () => {
     const store = {
         apercus_gateway: '{bad',
@@ -603,6 +715,28 @@ test('refreshKey updates envelope/custom_keys and syncs a plugin-owned Custom ke
     assert.deepEqual(parsed.custom_keys, ['old-key', 'new-key']);
     assert.equal(store.api_key_custom.find((entry) => entry.active).value, 'new-key');
     assert.deepEqual(events.writes.map((item) => item.name), ['apercus_gateway', 'api_key_custom']);
+});
+
+test('refreshKey and retryCustomSync write the gateway key when chat Custom active is empty', async () => {
+    const store = {
+        apercus_gateway: envelope('new-key', 'alice', 'cred_keep'),
+        api_key_custom: [],
+    };
+    const { Manager } = makeManager(store);
+    const adapter = makeAdapter(Manager);
+    const result = await adapter.refreshKey(DIRS, 'new-key', 'alice', {
+        expectedLoginCredential: 'cred_keep',
+    });
+    assert.deepEqual(result, { envelope: true, custom: true, conflict: false });
+    assert.equal(store.api_key_custom.find((entry) => entry.active).value, 'new-key');
+
+    const retryStore = {
+        apercus_gateway: envelope('new-key', 'alice', 'cred_keep'),
+        api_key_custom: [],
+    };
+    const retryAdapter = makeAdapter(makeManager(retryStore).Manager);
+    assert.deepEqual(await retryAdapter.retryCustomSync(DIRS), { pending: false, synced: true });
+    assert.equal(retryStore.api_key_custom.find((entry) => entry.active).value, 'new-key');
 });
 
 test('refreshKey never overwrites a user-owned Custom key, and keeps the envelope on custom failure', async () => {
@@ -987,6 +1121,9 @@ test('G8: readBindingState distinguishes empty, invalid, ok, and read errors', a
         customKeys: [],
         // 老信封没有 auth_generation：解析给空串，既不拒绝也不返回 null。
         authGeneration: '',
+        attemptId: '',
+        releasedAttempts: [],
+        relayOwnership: null,
     });
 
     store.apercus_gateway = '{bad';
@@ -1008,6 +1145,50 @@ test('writeBinding mints a fresh generation on every rebind', async () => {
     await adapter.writeBinding(DIRS, { loginCredential: 'cred', key: 'agw_key_2', username: 'alice' });
     const second = assertHasGeneration(store.apercus_gateway);
     assert.notEqual(first, second, '每次重绑必须铸新代际');
+});
+
+test('writeBinding preserves released_attempts tombstones across account/key rebind', async () => {
+    const store = {
+        apercus_gateway: JSON.stringify({
+            version: 1,
+            login_credential: 'cred-old',
+            key: 'agw_key_old',
+            username: 'alice',
+            auth_generation: 'a'.repeat(32),
+            attempt_id: 'attempt_current',
+            released_attempts: ['attempt_old', 'attempt_A'],
+        }),
+    };
+    const { Manager } = makeManager(store);
+    const adapter = makeAdapter(Manager);
+    const ok = await adapter.writeBinding(DIRS, {
+        loginCredential: 'cred-b', key: 'agw_key_new', username: 'bob',
+    });
+    assert.equal(ok, true);
+    const parsed = JSON.parse(store.apercus_gateway);
+    assert.deepEqual(parsed.released_attempts, ['attempt_old', 'attempt_A']);
+    assert.equal(parsed.attempt_id, undefined, '换账号/换 key 仍清空当前 attempt_id');
+    assert.equal(parsed.relay_ownership, undefined);
+});
+
+test('writeBinding preserves auth_generation for same-key same-user reconnect and mints otherwise', async () => {
+    const store = {};
+    const { Manager } = makeManager(store);
+    const adapter = makeAdapter(Manager);
+    await adapter.writeBinding(DIRS, { loginCredential: 'cred', key: 'agw_key_1', username: 'alice' });
+    const first = assertHasGeneration(store.apercus_gateway);
+
+    await adapter.writeBinding(DIRS, { loginCredential: 'cred-new', key: 'agw_key_1', username: 'alice' });
+    const sameBinding = assertHasGeneration(store.apercus_gateway);
+    assert.equal(sameBinding, first, '同账号同 key 重连保留代际，旧 attempt 仍可核对同一绑定');
+
+    await adapter.writeBinding(DIRS, { loginCredential: 'cred-new', key: 'agw_key_1', username: 'bob' });
+    const switchedUser = assertHasGeneration(store.apercus_gateway);
+    assert.notEqual(switchedUser, first, '换账号必须铸新代际');
+
+    await adapter.writeBinding(DIRS, { loginCredential: 'cred-new', key: 'agw_key_2', username: 'bob' });
+    const switchedKey = assertHasGeneration(store.apercus_gateway);
+    assert.notEqual(switchedKey, switchedUser, '换 key 必须铸新代际');
 });
 
 test('non-rebind writes preserve the generation instead of silently dropping it', async () => {
@@ -1150,7 +1331,7 @@ test('retryCustomSync does not write the key back while Custom URL points elsewh
         api_key_custom: customList({ id: 1, value: 'old-key', active: true }),
     };
     const { Manager, events } = makeManager(store);
-    const adapter = makeAdapter(Manager);
+    const adapter = makeAdapter(Manager, { realSettings: true });
     const root = await fs.mkdtemp(nodePath.join(os.tmpdir(), 'agw-retry-sync-'));
     try {
         await fs.writeFile(nodePath.join(root, 'settings.json'),
@@ -1176,7 +1357,7 @@ test('refreshKey does not write the rotated key into a Custom source pointed els
         api_key_custom: customList({ id: 1, value: 'old-key', active: true }),
     };
     const { Manager, events } = makeManager(store);
-    const adapter = makeAdapter(Manager);
+    const adapter = makeAdapter(Manager, { realSettings: true });
     const root = await fs.mkdtemp(nodePath.join(os.tmpdir(), 'agw-refresh-sync-'));
     try {
         await fs.writeFile(nodePath.join(root, 'settings.json'),
@@ -1201,4 +1382,38 @@ test('refreshKey does not write the rotated key into a Custom source pointed els
     } finally {
         await fs.rm(root, { recursive: true, force: true });
     }
+});
+
+test('attempt_id survives same-key reconnect and non-rebind writes, and is cleared on rebind', async () => {
+    const store = {
+        apercus_gateway: JSON.stringify({
+            version: 1,
+            login_credential: 'cred',
+            key: 'agw_key_1',
+            username: 'alice',
+            auth_generation: 'a'.repeat(32),
+            attempt_id: 'attempt_A-1',
+        }),
+    };
+    const { Manager } = makeManager(store);
+    const adapter = makeAdapter(Manager);
+    await adapter.writeBinding(DIRS, { loginCredential: 'cred-new', key: 'agw_key_1', username: 'alice' });
+    assert.equal(JSON.parse(store.apercus_gateway).attempt_id, 'attempt_A-1',
+        '同账号同 key 重连保留当前接入令牌');
+
+    const refreshed = await adapter.refreshKey(DIRS, 'agw_key_2', 'alice', { expectedLoginCredential: 'cred-new' });
+    assert.equal(refreshed.envelope, true);
+    assert.equal(JSON.parse(store.apercus_gateway).attempt_id, 'attempt_A-1');
+
+    const applied = await adapter.writeCustomSourceKey(DIRS, 'agw_key_2', {
+        expectedLoginCredential: 'cred-new',
+        attemptId: 'chat_attempt_B-2',
+    });
+    assert.equal(applied.ok, true);
+    assert.equal(JSON.parse(store.apercus_gateway).attempt_id, 'chat_attempt_B-2',
+        '即使 key 已在 custom_keys 中，chat apply 也必须持久化新 attempt_id');
+
+    await adapter.writeBinding(DIRS, { loginCredential: 'cred-new', key: 'agw_key_3', username: 'alice' });
+    assert.equal(JSON.parse(store.apercus_gateway).attempt_id, undefined,
+        '换 key 重绑清空旧接入令牌');
 });

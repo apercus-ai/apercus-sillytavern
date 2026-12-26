@@ -481,11 +481,11 @@ test('POST /apply-model writes api_key_custom only after validation and same-ori
     const ok = await call(h.core.handlers.applyModel, postReq('/apply-model', { model: 'model-a', switchSource: true }));
     assert.equal(ok.statusCode, 200);
     assert.deepEqual(ok.json(), { status: 'applied', model: 'model-a' });
-    assert.deepEqual(h.writes.custom, [{
-        directories: { root: '/u/alice' },
-        key: BINDING_KEY,
-        options: { expectedLoginCredential: LOGIN_CREDENTIAL },
-    }]);
+    assert.equal(h.writes.custom.length, 1);
+    assert.deepEqual(h.writes.custom[0].directories, { root: '/u/alice' });
+    assert.equal(h.writes.custom[0].key, BINDING_KEY);
+    assert.equal(h.writes.custom[0].options.expectedLoginCredential, LOGIN_CREDENTIAL);
+    assert.match(h.writes.custom[0].options.attemptId, /^[A-Za-z0-9_-]{1,128}$/);
     assert.equal(ok.body.includes(BINDING_KEY), false);
     assertNoStore(ok);
 });
@@ -634,11 +634,11 @@ test('users stay isolated on the query surface and apply-model writes the caller
     assert.deepEqual(h.gateway.calls.keys, [LOGIN_CREDENTIAL, 'cred-bob']);
 
     await call(h.core.handlers.applyModel, postReq('/apply-model', { model: 'model-a', switchSource: false }, { root: '/u/bob' }));
-    assert.deepEqual(h.writes.custom[0], {
-        directories: { root: '/u/bob' },
-        key: 'key-bob',
-        options: { expectedLoginCredential: 'cred-bob' },
-    });
+    assert.equal(h.writes.custom.length, 1);
+    assert.deepEqual(h.writes.custom[0].directories, { root: '/u/bob' });
+    assert.equal(h.writes.custom[0].key, 'key-bob');
+    assert.equal(h.writes.custom[0].options.expectedLoginCredential, 'cred-bob');
+    assert.match(h.writes.custom[0].options.attemptId, /^[A-Za-z0-9_-]{1,128}$/);
 });
 
 test('B3 routes never write to the console or leak credentials', async () => {
