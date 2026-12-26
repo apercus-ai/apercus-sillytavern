@@ -44,6 +44,7 @@ let planCalls = [];
 let planQueue = [];
 let planSignals = [];
 let applyCalls = [];
+let relaySyncCalls = [];
 let releaseCalls = [];
 let queryFixtures = null;
 // 宿主窗口的监听器：focus 回调需要能被测试主动触发（真实浏览器由用户切窗触发）。
@@ -259,6 +260,32 @@ function statusPayload() {
     };
 }
 
+function relayStatus(faces, listening = true) {
+    return {
+        ...statusPayload(),
+        relay: { base_url: 'http://127.0.0.1:17861', faces, listening },
+    };
+}
+
+function withPreparedSettingsSnapshot(body) {
+    if (!body || typeof body !== 'object' || body.status !== 'prepared') return body;
+    if (Object.hasOwn(body, 'settings_snapshot')) return body;
+    if (queryFixtures.applySettingsSnapshot) {
+        return { ...body, settings_snapshot: queryFixtures.applySettingsSnapshot };
+    }
+    const settings = ctx && ctx.chatCompletionSettings ? ctx.chatCompletionSettings : {};
+    return {
+        ...body,
+        settings_snapshot: {
+            custom_url: typeof settings.custom_url === 'string' ? settings.custom_url : '',
+            custom_model: typeof settings.custom_model === 'string' ? settings.custom_model : '',
+        },
+    };
+}
+
+const RESPONSES_RELAY_BASE = 'http://127.0.0.1:17861/responses/v1';
+const ANTHROPIC_RELAY_BASE = 'http://127.0.0.1:17861/anthropic/v1';
+
 // 摘要面的两个代际常量：A 是默认绑定，B 模拟「另一个标签用同名账号重绑」。
 const TEST_GENERATION_A = 'a'.repeat(32);
 const TEST_GENERATION_B = 'b'.repeat(32);
@@ -462,19 +489,49 @@ async function fetchImpl(url, options) {
         if (queryFixtures.applyNetworkError) {
             throw new TypeError('network down');
         }
-        applyCalls.push(JSON.parse(options.body));
+        const requested = JSON.parse(options.body);
+        applyCalls.push(requested);
         // I3：测试可在响应前挂起（模拟“等待服务端期间用户切预设”）。
         // W4：多次 apply 需要各自闸门时用队列，先发者可以后回。
         if (queryFixtures.applyGateQueue && queryFixtures.applyGateQueue.length > 0) {
             await queryFixtures.applyGateQueue.shift().promise;
         } else if (queryFixtures.applyDeferred) await queryFixtures.applyDeferred;
-        return jsonResponse(queryFixtures.applyStatus, queryFixtures.apply);
+        if (typeof queryFixtures.applyHandler === 'function') {
+            const handled = queryFixtures.applyHandler(requested, applyCalls.length);
+            if (handled) {
+                return jsonResponse(handled.status || 200, withPreparedSettingsSnapshot(handled.body));
+            }
+        }
+        let responseBody = queryFixtures.apply;
+        if (queryFixtures.applyStatus === 200 && responseBody
+            && responseBody.status === 'prepared'
+            && typeof requested.attempt_id === 'string') {
+            responseBody = { ...responseBody, attempt_id: requested.attempt_id };
+        }
+        return jsonResponse(queryFixtures.applyStatus, withPreparedSettingsSnapshot(responseBody));
+    }
+    if (target === `${ROUTE}/relay-sync`) {
+        orderLog.push('/relay-sync');
+        fetchEvents.push('/relay-sync');
+        if (queryFixtures.relaySyncNetworkError) throw new TypeError('network down');
+        if (queryFixtures.relaySyncDeferred) await queryFixtures.relaySyncDeferred;
+        relaySyncCalls.push(options.body ? JSON.parse(options.body) : null);
+        return jsonResponse(queryFixtures.relaySyncStatus || 200,
+            queryFixtures.relaySync || {
+                status: 'synced',
+                face: 'responses',
+                base_url: 'http://127.0.0.1:17861/responses/v1',
+            });
     }
     if (target === `${ROUTE}/release-custom-key`) {
         orderLog.push('/release-start');
         if (queryFixtures.releaseDeferred) await queryFixtures.releaseDeferred;
         releaseCalls.push(JSON.parse(options.body));
         orderLog.push('/release-done');
+        if (queryFixtures.releaseQueue && queryFixtures.releaseQueue.length > 0) {
+            const next = queryFixtures.releaseQueue.shift();
+            return jsonResponse(next.status || 200, next.body);
+        }
         return jsonResponse(queryFixtures.releaseStatus || 200, queryFixtures.release || { cleared: true });
     }
     if (target === `${ROUTE}/logout`) {
@@ -490,6 +547,7 @@ async function fetchImpl(url, options) {
         if (!next) {
             return jsonResponse(500, { error: { code: 'no_plan_script', message: '测试未预置 plan 响应' } });
         }
+        if (next.deferred) await next.deferred;
         if (next.fail) {
             return jsonResponse(next.status || 502, {
                 error: { code: next.code || 'upstream_unavailable', message: next.message || '失败' },
@@ -590,7 +648,7 @@ async function loadUiModule() {
         + 'refreshAccountSummary, renderAccountSummary, describeSummaryError, '
         + 'statusRefreshIntervalMs, ensureStatusRefresh, '
         + 'renderContextMeter, estimateContextMeter, onGenerateAfterData, openModelDialog, '
-        + 'applyModelSelection, modelDialog, modelDialogLine, modelDialogSourceLine, '
+        + 'applyModelSelection, modelDialog, modelDialogLine, modelDialogSourceLine, modelDialogRelayLine, '
         + 'modelDialogConfirm, modelDialogCancel, renderStatus, doLogout, doConnect, '
         + 'readContextLimit, switchToCustomSource, refreshStatus, persistSettings, '
         + 'cleanupCustomKey, stopStatusRefresh, stopConnectPolling, startConnectPolling, openPanel, '
@@ -608,6 +666,19 @@ function tick() {
 async function settle() {
     for (let index = 0; index < 6; index += 1) {
         await tick();
+    }
+}
+
+function assertApplyCall(call, model, switchSource) {
+    assert.equal(call.model, model);
+    assert.equal(call.switchSource, switchSource);
+    assert.match(call.attempt_id, /^[A-Za-z0-9_-]{1,128}$/);
+}
+
+function assertApplyCalls(calls, expected) {
+    assert.equal(calls.length, expected.length);
+    for (let index = 0; index < expected.length; index += 1) {
+        assertApplyCall(calls[index], expected[index].model, expected[index].switchSource);
     }
 }
 
@@ -636,6 +707,7 @@ function resetAll() {
     planQueue = [];
     planSignals = [];
     applyCalls = [];
+    relaySyncCalls = [];
     releaseCalls = [];
     queryFixtures = defaultQueryFixtures();
     saveCount = 0;
@@ -659,6 +731,8 @@ function resetAll() {
     globalThis.__AG_TEST_NATIVE_SAVE_SETTINGS__ = defaultNativeSave;
     delete queryFixtures.applyDeferred;
     delete queryFixtures.applyGateQueue;
+    delete queryFixtures.relaySyncDeferred;
+    delete queryFixtures.relaySyncNetworkError;
     delete queryFixtures.saveGate;
     delete queryFixtures.balanceDeferred;
     delete queryFixtures.statusDeferred;
@@ -1848,7 +1922,7 @@ test('generating with an unreadable preset makes no model call and reports the e
     resetAll();
     await enableAntitrunc();
     // 活动设置与保存副本都取不到 prompts / prompt_order。
-    ctx.chatCompletionSettings = { custom_model: 'model-a', custom_url: 'https://api.apercus.ai/v1' };
+    ctx.chatCompletionSettings = { chat_completion_source: 'custom', custom_model: 'model-a', custom_url: 'https://api.apercus.ai/v1' };
     savedPreset = { custom_model: 'model-a' };
     await mod.generateSections();
     await settle();
@@ -1973,13 +2047,104 @@ test('model confirm dialog: cancel writes nothing, confirm calls apply-model the
     mod.modelDialogConfirm.click();
     await settle();
 
-    assert.deepEqual(applyCalls, [{ model: 'model-a', switchSource: true }]);
+    assertApplyCalls(applyCalls, [{ model: 'model-a', switchSource: true }]);
     assert.equal(ctx.chatCompletionSettings.custom_url, 'https://api.apercus.ai/v1');
     assert.equal(ctx.chatCompletionSettings.custom_model, 'model-a');
     assert.equal(ctx.chatCompletionSettings.chat_completion_source, 'custom');
     assert.ok(saveCount > beforeSave);
     assert.equal(mod.modelDialog.open, false);
     assert.equal(textOf(mod.els.modelsList).includes('当前模型'), true);
+});
+
+test('chat apply rejects a prepared response, cleans pending and restores the previous settings', async () => {
+    resetAll();
+    queryFixtures.applyStatus = 200;
+    queryFixtures.apply = {
+        status: 'prepared',
+        model: 'model-a',
+        face: 'responses',
+        base_url: RESPONSES_RELAY_BASE,
+    };
+    queryFixtures.release = { cleared: true };
+    ctx.chatCompletionSettings.chat_completion_source = 'custom';
+    ctx.chatCompletionSettings.custom_url = 'https://third-party.example/v1';
+    ctx.chatCompletionSettings.custom_model = 'model-old';
+    await mod.refreshStatus();
+    await mod.refreshModels();
+    await settle();
+
+    chooseModel('model-a');
+    mod.modelDialogConfirm.click();
+    await settle();
+
+    assert.equal(applyCalls.length, 1);
+    assert.match(applyCalls[0].attempt_id, /^[A-Za-z0-9_-]{1,128}$/);
+    assert.deepEqual(releaseCalls, [{
+        attempt_id: applyCalls[0].attempt_id,
+        auth_generation: TEST_GENERATION_A,
+    }]);
+    assert.equal(ctx.chatCompletionSettings.custom_url, 'https://third-party.example/v1');
+    assert.equal(ctx.chatCompletionSettings.custom_model, 'model-old');
+    assert.equal(ctx.chatCompletionSettings.chat_completion_source, 'custom');
+    assert.ok(lastToast('error').message.includes('改为非 chat 接入'));
+    assert.equal(mod.modelDialogConfirm.disabled, false);
+});
+
+test('chat apply prepared response restores the previous gateway key configuration', async () => {
+    resetAll();
+    ctx.chatCompletionSettings.chat_completion_source = 'custom';
+    ctx.chatCompletionSettings.custom_url = 'https://api.apercus.ai/v1';
+    ctx.chatCompletionSettings.custom_model = 'model-a';
+    queryFixtures.applyHandler = (requested, count) => (count === 1
+        ? { body: { status: 'prepared', model: 'model-a', face: 'responses', base_url: RESPONSES_RELAY_BASE } }
+        : { body: { status: 'applied', model: requested.model } });
+    queryFixtures.release = { cleared: true };
+    await mod.refreshStatus();
+    await mod.refreshModels();
+    await settle();
+
+    chooseModel('model-a');
+    mod.modelDialogConfirm.click();
+    await settle();
+
+    assert.equal(applyCalls.length, 2);
+    assert.match(applyCalls[0].attempt_id, /^[A-Za-z0-9_-]{1,128}$/);
+    assert.equal(applyCalls[1].model, 'model-a');
+    assert.equal(releaseCalls.length, 1);
+    assert.equal(releaseCalls[0].attempt_id, applyCalls[0].attempt_id);
+    assert.equal(ctx.chatCompletionSettings.custom_url, 'https://api.apercus.ai/v1');
+    assert.equal(ctx.chatCompletionSettings.custom_model, 'model-a');
+    assert.ok(lastToast('error').message.includes('改为非 chat 接入'));
+});
+
+test('chat apply prepared response restores the previous relay configuration', async () => {
+    resetAll();
+    queryFixtures.status = relayStatus(['responses']);
+    ctx.chatCompletionSettings.chat_completion_source = 'custom';
+    ctx.chatCompletionSettings.custom_url = RESPONSES_RELAY_BASE;
+    ctx.chatCompletionSettings.custom_model = 'model-b';
+    queryFixtures.applyHandler = (requested) => (requested.model === 'model-a'
+        ? { body: { status: 'prepared', model: 'model-a', face: 'responses', base_url: RESPONSES_RELAY_BASE, attempt_id: requested.attempt_id } }
+        : { body: { status: 'prepared', model: 'model-b', face: 'responses', base_url: RESPONSES_RELAY_BASE, attempt_id: requested.attempt_id } });
+    queryFixtures.release = { cleared: true };
+    await mod.refreshStatus();
+    await mod.refreshModels();
+    await settle();
+    const syncsBefore = relaySyncCalls.length;
+
+    chooseModel('model-a');
+    mod.modelDialogConfirm.click();
+    await settle();
+
+    assert.equal(applyCalls.length, 2);
+    assert.equal(applyCalls[0].model, 'model-a');
+    assert.equal(applyCalls[1].model, 'model-b');
+    assert.equal(releaseCalls.length, 1);
+    assert.equal(releaseCalls[0].attempt_id, applyCalls[0].attempt_id);
+    assert.ok(relaySyncCalls.length > syncsBefore, 'relay credential must be re-synced');
+    assert.equal(ctx.chatCompletionSettings.custom_url, RESPONSES_RELAY_BASE);
+    assert.equal(ctx.chatCompletionSettings.custom_model, 'model-b');
+    assert.ok(lastToast('error').message.includes('改为非 chat 接入'));
 });
 
 test('already-custom source never asks to switch and never rewrites the source', async () => {
@@ -1994,7 +2159,7 @@ test('already-custom source never asks to switch and never rewrites the source',
     mod.modelDialogConfirm.click();
     await settle();
 
-    assert.deepEqual(applyCalls, [{ model: 'model-a', switchSource: false }]);
+    assertApplyCalls(applyCalls, [{ model: 'model-a', switchSource: false }]);
     assert.equal(ctx.chatCompletionSettings.chat_completion_source, 'custom');
     assert.equal(ctx.chatCompletionSettings.custom_url, 'https://api.apercus.ai/v1');
     assert.equal(ctx.chatCompletionSettings.custom_model, 'model-a');
@@ -2029,7 +2194,7 @@ test('confirm switches the source through the ST native entry when jQuery is ava
         globalThis.window.jQuery = previousJQuery;
     }
 
-    assert.deepEqual(applyCalls, [{ model: 'model-a', switchSource: true }]);
+    assertApplyCalls(applyCalls, [{ model: 'model-a', switchSource: true }]);
     const sourceCalls = calls.filter((call) => call.selector === '#chat_completion_source');
     assert.deepEqual(sourceCalls, [{
         selector: '#chat_completion_source',
@@ -2062,6 +2227,1104 @@ test('non-chat model options stay disabled and cannot open the confirm dialog', 
     chooseModel('model-b');
     assert.equal(mod.modelDialog.open, false);
     assert.equal(applyCalls.length, 0);
+});
+
+test('relay face discovery enables non-chat selection and dialog carries P0 warnings', async () => {
+    resetAll();
+    queryFixtures.status = relayStatus(['responses']);
+    await mod.refreshStatus();
+    await mod.refreshModels();
+    await settle();
+    assert.deepEqual(mod.state.status.value.relay, {
+        base_url: 'http://127.0.0.1:17861',
+        faces: ['responses'],
+        listening: true,
+    });
+    const option = modelOption('model-b');
+    assert.ok(option);
+    assert.equal(option.disabled, false);
+    assert.ok(textOf(option).includes('协议面 responses'));
+    assert.equal(modelOption('model-a').disabled, false, 'chat stays selectable');
+
+    chooseModel('model-b');
+    assert.equal(mod.modelDialog.open, true);
+    assert.ok(mod.modelDialogLine.textContent.includes('model-b'));
+    assert.ok(mod.modelDialogLine.textContent.includes('responses'));
+    assert.equal(mod.modelDialogRelayLine.hidden, false);
+    const warning = mod.modelDialogRelayLine.textContent;
+    for (const phrase of [
+        RESPONSES_RELAY_BASE,
+        'relay credential',
+        '不是网关 key',
+        '旧网关 key',
+        '工具/图片/reasoning/memory',
+        'system 注入会 400',
+        'custom_prompt_post_processing 必须为 NONE',
+        'seed',
+        'reasoning_effort',
+        'verbosity',
+        'logprobs',
+        '第三方 Custom URL',
+    ]) {
+        assert.ok(warning.includes(phrase), `warning should mention ${phrase}`);
+    }
+    assert.equal(warning.includes('agw_'), false);
+    mod.modelDialogCancel.click();
+    assert.equal(applyCalls.length, 0);
+    assert.equal(relaySyncCalls.length, 0);
+    assert.equal(saveCount, 0);
+});
+
+test('non-chat confirm runs prepare, persist, relay-sync in order and writes fixed relay URL', async () => {
+    resetAll();
+    queryFixtures.status = relayStatus(['responses']);
+    queryFixtures.apply = {
+        status: 'prepared',
+        model: 'model-b',
+        face: 'responses',
+        base_url: RESPONSES_RELAY_BASE,
+    };
+    ctx.chatCompletionSettings.chat_completion_source = 'openai';
+    ctx.chatCompletionSettings.custom_url = 'https://api.apercus.ai/v1';
+    await mod.refreshStatus();
+    await mod.refreshModels();
+    await settle();
+    orderLog = [];
+    chooseModel('model-b');
+    mod.modelDialogConfirm.click();
+    await settle();
+
+    assert.equal(applyCalls.length, 1);
+    assert.equal(applyCalls[0].model, 'model-b');
+    assert.equal(applyCalls[0].switchSource, true);
+    assert.match(applyCalls[0].attempt_id, /^[A-Za-z0-9_-]{1,128}$/);
+    assert.deepEqual(relaySyncCalls, [{ attempt_id: applyCalls[0].attempt_id }]);
+    const prepareIndex = orderLog.indexOf('/apply-model');
+    const saveIndex = orderLog.indexOf('/save-settings');
+    const syncIndex = orderLog.indexOf('/relay-sync');
+    assert.ok(prepareIndex >= 0 && saveIndex >= 0 && syncIndex >= 0, JSON.stringify(orderLog));
+    assert.ok(prepareIndex < saveIndex, 'prepare before persist');
+    assert.ok(saveIndex < syncIndex, 'relay-sync after persist');
+    assert.equal(ctx.chatCompletionSettings.custom_url, RESPONSES_RELAY_BASE);
+    assert.equal(ctx.chatCompletionSettings.custom_model, 'model-b');
+    assert.equal(ctx.chatCompletionSettings.chat_completion_source, 'custom');
+    assert.equal(globalThis.document.nativeInputs.custom_api_url_text.value, RESPONSES_RELAY_BASE);
+    assert.equal(globalThis.document.nativeInputs.custom_model_id.value, 'model-b');
+    assert.equal(mod.modelDialog.open, false);
+    assert.ok(lastToast('success').message.includes('协议面：responses'));
+    // 浏览器状态里只出现固定 relay URL 与模型名，不出现凭据。
+    const serialized = JSON.stringify({
+        relay: mod.state.status.value.relay,
+        models: mod.state.models,
+        settings: ctx.chatCompletionSettings,
+    });
+    assert.equal(/relay_[A-Za-z0-9_-]{20,}/.test(serialized), false);
+});
+
+test('status refresh triggers relay-sync only when Custom URL is a relay target and faces are usable', async () => {
+    resetAll();
+    queryFixtures.status = relayStatus([]);
+    ctx.chatCompletionSettings.custom_url = RESPONSES_RELAY_BASE;
+    await mod.refreshStatus();
+    await settle();
+    assert.equal(relaySyncCalls.length, 0, 'no usable face must not trigger sync');
+
+    resetAll();
+    queryFixtures.status = relayStatus(['responses']);
+    ctx.chatCompletionSettings.custom_url = RESPONSES_RELAY_BASE;
+    await mod.refreshStatus();
+    await settle();
+    assert.equal(relaySyncCalls.length, 1);
+    assert.deepEqual(relaySyncCalls[0], {});
+    assert.equal(mod.state.statusError, null);
+});
+
+test('non-chat prepare rejection leaves Custom settings untouched and never calls relay-sync', async () => {
+    resetAll();
+    queryFixtures.status = relayStatus(['responses']);
+    queryFixtures.applyStatus = 422;
+    queryFixtures.apply = { error: { code: 'invalid_request', message: '存在第三方 Custom 配置，请先清空' } };
+    ctx.chatCompletionSettings.chat_completion_source = 'openai';
+    ctx.chatCompletionSettings.custom_url = 'https://third-party.example/v1';
+    ctx.chatCompletionSettings.custom_model = 'old-model';
+    await mod.refreshStatus();
+    await mod.refreshModels();
+    await settle();
+    const beforeSave = saveCount;
+    chooseModel('model-b');
+    mod.modelDialogConfirm.click();
+    await settle();
+
+    assert.equal(ctx.chatCompletionSettings.custom_url, 'https://third-party.example/v1');
+    assert.equal(ctx.chatCompletionSettings.custom_model, 'old-model');
+    assert.equal(ctx.chatCompletionSettings.chat_completion_source, 'openai');
+    assert.equal(saveCount, beforeSave, 'no settings write on prepare rejection');
+    assert.equal(relaySyncCalls.length, 0);
+    assert.ok(lastToast('error').message.includes('未修改 Custom 设置'));
+    assert.equal(mod.modelDialogConfirm.disabled, false);
+});
+
+test('non-chat prepare uncertainty cleans pending and restores the chat gateway key', async () => {
+    resetAll();
+    queryFixtures.status = relayStatus(['responses']);
+    queryFixtures.applyStatus = 502;
+    queryFixtures.apply = { error: { code: 'custom_source_write_partial', message: '部分写入' } };
+    queryFixtures.applyHandler = (requested) => (requested.model === 'model-a'
+        ? { body: { status: 'applied', model: 'model-a' } }
+        : null);
+    ctx.chatCompletionSettings.chat_completion_source = 'custom';
+    ctx.chatCompletionSettings.custom_url = 'https://api.apercus.ai/v1';
+    ctx.chatCompletionSettings.custom_model = 'model-a';
+    await mod.refreshStatus();
+    await mod.refreshModels();
+    await settle();
+    chooseModel('model-b');
+    mod.modelDialogConfirm.click();
+    await settle();
+
+    assert.equal(releaseCalls.length, 1, 'uncertain prepare cleans pending');
+    assert.equal(applyCalls.length, 2);
+    assert.equal(applyCalls[0].model, 'model-b');
+    assert.equal(applyCalls[0].switchSource, false);
+    assert.match(applyCalls[0].attempt_id, /^[A-Za-z0-9_-]{1,128}$/);
+    assert.deepEqual(releaseCalls, [{
+        attempt_id: applyCalls[0].attempt_id,
+        auth_generation: TEST_GENERATION_A,
+    }]);
+    assertApplyCall(applyCalls[1], 'model-a', false);
+    assert.equal(ctx.chatCompletionSettings.custom_url, 'https://api.apercus.ai/v1');
+    assert.equal(ctx.chatCompletionSettings.custom_model, 'model-a');
+    assert.ok(lastToast('warning').message.includes('已清理并恢复原 Custom 设置'));
+});
+
+test('cancelling while non-chat prepare is in flight cleans pending and restores the chat gateway key', async () => {
+    resetAll();
+    queryFixtures.status = relayStatus(['responses']);
+    queryFixtures.apply = {
+        status: 'prepared',
+        model: 'model-b',
+        face: 'responses',
+        base_url: RESPONSES_RELAY_BASE,
+    };
+    queryFixtures.applyHandler = (requested) => (requested.model === 'model-a'
+        ? { body: { status: 'applied', model: 'model-a' } }
+        : null);
+    const gate = {};
+    gate.promise = new Promise((resolve) => { gate.resolve = resolve; });
+    queryFixtures.applyDeferred = gate.promise;
+    ctx.chatCompletionSettings.chat_completion_source = 'custom';
+    ctx.chatCompletionSettings.custom_url = 'https://api.apercus.ai/v1';
+    ctx.chatCompletionSettings.custom_model = 'model-a';
+    await mod.refreshStatus();
+    await mod.refreshModels();
+    await settle();
+    chooseModel('model-b');
+    mod.modelDialogConfirm.click();
+    await settle();
+    mod.modelDialogCancel.click();
+    gate.resolve();
+    await settle();
+    await settle();
+
+    assert.equal(releaseCalls.length, 1, 'cancelled prepare cleans pending');
+    assert.equal(applyCalls.length, 2);
+    assert.equal(applyCalls[0].model, 'model-b');
+    assert.equal(applyCalls[0].switchSource, false);
+    assert.match(applyCalls[0].attempt_id, /^[A-Za-z0-9_-]{1,128}$/);
+    assert.deepEqual(releaseCalls, [{
+        attempt_id: applyCalls[0].attempt_id,
+        auth_generation: TEST_GENERATION_A,
+    }]);
+    assertApplyCall(applyCalls[1], 'model-a', false);
+    assert.equal(ctx.chatCompletionSettings.custom_url, 'https://api.apercus.ai/v1');
+    assert.equal(ctx.chatCompletionSettings.custom_model, 'model-a');
+    assert.ok(lastToast('warning').message.includes('已清理本次 pending 并恢复原 Custom 设置'));
+});
+
+test('cancelled non-chat prepare still restores snapshot when preset change does not own custom_url', async () => {
+    resetAll();
+    queryFixtures.status = relayStatus(['responses']);
+    queryFixtures.apply = {
+        status: 'prepared',
+        model: 'model-b',
+        face: 'responses',
+        base_url: RESPONSES_RELAY_BASE,
+    };
+    queryFixtures.applyHandler = (requested) => (requested.model === 'model-a'
+        ? { body: { status: 'applied', model: 'model-a' } }
+        : null);
+    const gate = {};
+    gate.promise = new Promise((resolve) => { gate.resolve = resolve; });
+    queryFixtures.applyDeferred = gate.promise;
+    ctx.chatCompletionSettings.chat_completion_source = 'custom';
+    ctx.chatCompletionSettings.custom_url = 'https://api.apercus.ai/v1';
+    ctx.chatCompletionSettings.custom_model = 'model-a';
+    await mod.refreshStatus();
+    await mod.refreshModels();
+    await settle();
+    chooseModel('model-b');
+    mod.modelDialogConfirm.click();
+    await settle();
+    mod.onPresetChanged({
+        apiId: 'openai',
+        name: 'Preset B',
+        preset: { temperature: 1 },
+        settings: { bind_preset_to_connection: true },
+    });
+    mod.modelDialogCancel.click();
+    gate.resolve();
+    await settle();
+    await settle();
+
+    assert.equal(applyCalls.length, 2);
+    assert.equal(applyCalls[0].model, 'model-b');
+    assert.match(applyCalls[0].attempt_id, /^[A-Za-z0-9_-]{1,128}$/);
+    assert.deepEqual(releaseCalls, [{
+        attempt_id: applyCalls[0].attempt_id,
+        auth_generation: TEST_GENERATION_A,
+    }]);
+    assertApplyCall(applyCalls[1], 'model-a', false);
+    assert.equal(ctx.chatCompletionSettings.custom_url, 'https://api.apercus.ai/v1');
+    assert.equal(ctx.chatCompletionSettings.custom_model, 'model-a');
+    assert.ok(lastToast('warning').message.includes('已清理本次 pending 并恢复原 Custom 设置'));
+});
+
+test('relay snapshot restoration completes when a non-URL-owning preset changes during restore persist', async () => {
+    resetAll();
+    queryFixtures.status = relayStatus(['anthropic', 'responses']);
+    queryFixtures.models = {
+        items: [
+            { name: 'model-b', protocol_faces: ['responses'] },
+            { name: 'model-c', protocol_faces: ['anthropic'] },
+        ],
+    };
+    ctx.chatCompletionSettings.chat_completion_source = 'custom';
+    ctx.chatCompletionSettings.custom_url = RESPONSES_RELAY_BASE;
+    ctx.chatCompletionSettings.custom_model = 'model-b';
+    await mod.refreshStatus();
+    await mod.refreshModels();
+    await settle();
+    relaySyncCalls.length = 0;
+    queryFixtures.applyHandler = (requested) => {
+        if (requested.model === 'model-c') {
+            return {
+                status: 200,
+                body: {
+                    status: 'prepared',
+                    model: 'model-c',
+                    face: 'anthropic',
+                    base_url: ANTHROPIC_RELAY_BASE,
+                    attempt_id: requested.attempt_id,
+                },
+            };
+        }
+        assert.equal(requested.model, 'model-b');
+        return {
+            status: 200,
+            body: {
+                status: 'prepared',
+                model: 'model-b',
+                face: 'responses',
+                base_url: RESPONSES_RELAY_BASE,
+                attempt_id: requested.attempt_id,
+            },
+        };
+    };
+    const applyGate = makeDeferred();
+    queryFixtures.applyGateQueue = [applyGate];
+    const restoreSaveGate = makeDeferred();
+    queryFixtures.saveGate = restoreSaveGate.promise;
+    chooseModel('model-c');
+    mod.modelDialogConfirm.click();
+    await settle();
+    assert.equal(applyCalls.length, 1);
+    mod.modelDialogCancel.click();
+    applyGate.resolve();
+    await settle();
+    assert.deepEqual(applyCalls.map((item) => item.model), ['model-c', 'model-b']);
+    assert.equal(saveCount, 1, 'restore persist is in flight');
+
+    mod.onPresetChanged({
+        apiId: 'openai',
+        name: 'Preset B',
+        preset: { temperature: 1 },
+        settings: { bind_preset_to_connection: true },
+    });
+    restoreSaveGate.resolve();
+    await settle();
+    await settle();
+
+    assert.equal(ctx.chatCompletionSettings.custom_url, RESPONSES_RELAY_BASE);
+    assert.equal(ctx.chatCompletionSettings.custom_model, 'model-b');
+    assert.equal(relaySyncCalls.length, 1);
+    assert.equal(globalThis.document.nativeInputs.custom_api_url_text.value, RESPONSES_RELAY_BASE);
+    assert.ok(lastToast('warning').message.includes('已清理本次 pending 并恢复原 Custom 设置'),
+        lastToast('warning').message);
+});
+
+test('cancelled non-chat prepare reports failed relay restoration instead of claiming success', async () => {
+    resetAll();
+    queryFixtures.status = relayStatus(['anthropic', 'responses']);
+    queryFixtures.models = {
+        items: [
+            { name: 'model-b', protocol_faces: ['responses'] },
+            { name: 'model-c', protocol_faces: ['anthropic'] },
+        ],
+    };
+    ctx.chatCompletionSettings.chat_completion_source = 'custom';
+    ctx.chatCompletionSettings.custom_url = RESPONSES_RELAY_BASE;
+    ctx.chatCompletionSettings.custom_model = 'model-b';
+    await mod.refreshStatus();
+    await mod.refreshModels();
+    await settle();
+    relaySyncCalls.length = 0;
+    queryFixtures.release = { cleared: true };
+    queryFixtures.applyHandler = (requested) => {
+        if (requested.model === 'model-c') {
+            return {
+                status: 200,
+                body: {
+                    status: 'prepared',
+                    model: 'model-c',
+                    face: 'anthropic',
+                    base_url: ANTHROPIC_RELAY_BASE,
+                    attempt_id: requested.attempt_id,
+                },
+            };
+        }
+        return {
+            status: 422,
+            body: { error: { code: 'invalid_request', message: '恢复 prepare 被拒绝' } },
+        };
+    };
+    const applyGate = makeDeferred();
+    queryFixtures.applyGateQueue = [applyGate];
+    chooseModel('model-c');
+    mod.modelDialogConfirm.click();
+    await settle();
+    mod.modelDialogCancel.click();
+    applyGate.resolve();
+    await settle();
+    await settle();
+
+    assert.deepEqual(applyCalls.map((item) => item.model), ['model-c', 'model-b']);
+    assert.ok(lastToast('warning').message.includes('未能完全恢复'),
+        'must not claim restoration succeeded when relay restore prepare fails');
+    assert.equal(lastToast('warning').message.includes('并恢复原 Custom 设置'), false);
+});
+
+test('cancelled relay apply with superseded release does not overwrite newer settings', async () => {
+    resetAll();
+    queryFixtures.status = relayStatus(['responses']);
+    queryFixtures.apply = {
+        status: 'prepared',
+        model: 'model-b',
+        face: 'responses',
+        base_url: RESPONSES_RELAY_BASE,
+    };
+    queryFixtures.release = { cleared: false, reason: 'superseded' };
+    ctx.chatCompletionSettings.chat_completion_source = 'custom';
+    ctx.chatCompletionSettings.custom_url = 'https://api.apercus.ai/v1';
+    ctx.chatCompletionSettings.custom_model = 'model-a';
+    await mod.refreshStatus();
+    await mod.refreshModels();
+    await settle();
+    const gate = {};
+    gate.promise = new Promise((resolve) => { gate.resolve = resolve; });
+    queryFixtures.saveGate = gate.promise;
+    chooseModel('model-b');
+    mod.modelDialogConfirm.click();
+    await settle();
+    mod.modelDialogCancel.click();
+    gate.resolve();
+    await settle();
+    await settle();
+
+    assert.equal(applyCalls.length, 1);
+    assert.match(applyCalls[0].attempt_id, /^[A-Za-z0-9_-]{1,128}$/);
+    assert.deepEqual(releaseCalls, [{
+        attempt_id: applyCalls[0].attempt_id,
+        auth_generation: TEST_GENERATION_A,
+    }]);
+    assert.equal(ctx.chatCompletionSettings.custom_url, RESPONSES_RELAY_BASE);
+    assert.equal(ctx.chatCompletionSettings.custom_model, 'model-b');
+    assert.ok(lastToast('warning').message.includes('已被新的接入接管'));
+    assert.ok(lastToast('warning').message.includes('保留当前凭据'));
+});
+
+test('non-chat relay-sync rejection releases and restores the previous settings when cleanup succeeds', async () => {
+    resetAll();
+    queryFixtures.status = relayStatus(['responses']);
+    queryFixtures.apply = {
+        status: 'prepared',
+        model: 'model-b',
+        face: 'responses',
+        base_url: RESPONSES_RELAY_BASE,
+    };
+    queryFixtures.relaySyncStatus = 422;
+    queryFixtures.relaySync = { error: { code: 'invalid_request', message: '模型已不可见' } };
+    queryFixtures.release = { cleared: true };
+    queryFixtures.applyHandler = (requested) => (requested.model === 'model-a'
+        ? { body: { status: 'applied', model: 'model-a' } }
+        : null);
+    ctx.chatCompletionSettings.chat_completion_source = 'custom';
+    ctx.chatCompletionSettings.custom_url = 'https://api.apercus.ai/v1';
+    ctx.chatCompletionSettings.custom_model = 'model-a';
+    await mod.refreshStatus();
+    await mod.refreshModels();
+    await settle();
+    chooseModel('model-b');
+    mod.modelDialogConfirm.click();
+    await settle();
+
+    assert.equal(releaseCalls.length, 1, 'release called to clear pending/relay artifacts');
+    assert.equal(applyCalls.length, 2);
+    assert.equal(applyCalls[0].model, 'model-b');
+    assert.equal(applyCalls[0].switchSource, false);
+    assert.match(applyCalls[0].attempt_id, /^[A-Za-z0-9_-]{1,128}$/);
+    assert.deepEqual(releaseCalls, [{
+        attempt_id: applyCalls[0].attempt_id,
+        auth_generation: TEST_GENERATION_A,
+    }]);
+    assertApplyCall(applyCalls[1], 'model-a', false);
+    assert.equal(ctx.chatCompletionSettings.custom_url, 'https://api.apercus.ai/v1');
+    assert.equal(ctx.chatCompletionSettings.custom_model, 'model-a');
+    assert.equal(ctx.chatCompletionSettings.chat_completion_source, 'custom');
+    assert.ok(lastToast('error').message.includes('已清理并回滚'));
+    assert.equal(mod.modelDialogConfirm.disabled, false);
+});
+
+test('relay-sync settings drift error skips snapshot restore over newer persisted settings', async () => {
+    resetAll();
+    queryFixtures.status = relayStatus(['responses']);
+    queryFixtures.apply = {
+        status: 'prepared',
+        model: 'model-b',
+        face: 'responses',
+        base_url: RESPONSES_RELAY_BASE,
+    };
+    queryFixtures.relaySyncStatus = 422;
+    queryFixtures.relaySync = {
+        error: {
+            code: 'invalid_request',
+            message: '持久化设置已变更',
+            settings_changed: true,
+        },
+    };
+    queryFixtures.release = { cleared: true };
+    queryFixtures.applyHandler = (requested) => (requested.model === 'model-a'
+        ? { body: { status: 'applied', model: 'model-a' } }
+        : null);
+    ctx.chatCompletionSettings.chat_completion_source = 'custom';
+    ctx.chatCompletionSettings.custom_url = 'https://api.apercus.ai/v1';
+    ctx.chatCompletionSettings.custom_model = 'model-a';
+    await mod.refreshStatus();
+    await mod.refreshModels();
+    await settle();
+    chooseModel('model-b');
+    mod.modelDialogConfirm.click();
+    await settle();
+
+    assert.equal(releaseCalls.length, 1);
+    assert.equal(applyCalls.length, 1, 'must not restore the old snapshot over drifted disk settings');
+    assert.equal(ctx.chatCompletionSettings.custom_url, RESPONSES_RELAY_BASE);
+    assert.equal(ctx.chatCompletionSettings.custom_model, 'model-b');
+    assert.ok(lastToast('error').message.includes('服务器 settings 已变更'));
+});
+
+test('relay-sync settings drift error aligns memory with the server settings snapshot', async () => {
+    resetAll();
+    queryFixtures.status = relayStatus(['responses']);
+    queryFixtures.apply = {
+        status: 'prepared',
+        model: 'model-b',
+        face: 'responses',
+        base_url: RESPONSES_RELAY_BASE,
+    };
+    queryFixtures.relaySyncStatus = 422;
+    queryFixtures.relaySync = {
+        error: {
+            code: 'invalid_request',
+            message: '持久化设置已变更',
+            settings_changed: true,
+            current_custom_url: 'https://third-party.example/v1',
+            current_custom_model: 'model-other',
+        },
+    };
+    queryFixtures.release = { cleared: true };
+    queryFixtures.applyHandler = (requested) => (requested.model === 'model-a'
+        ? { body: { status: 'applied', model: 'model-a' } }
+        : null);
+    ctx.chatCompletionSettings.chat_completion_source = 'custom';
+    ctx.chatCompletionSettings.custom_url = 'https://api.apercus.ai/v1';
+    ctx.chatCompletionSettings.custom_model = 'model-a';
+    await mod.refreshStatus();
+    await mod.refreshModels();
+    await settle();
+    chooseModel('model-b');
+    mod.modelDialogConfirm.click();
+    await settle();
+
+    assert.equal(releaseCalls.length, 1);
+    assert.equal(applyCalls.length, 1, 'must not restore the old snapshot over drifted disk settings');
+    assert.equal(ctx.chatCompletionSettings.custom_url, 'https://third-party.example/v1');
+    assert.equal(ctx.chatCompletionSettings.custom_model, 'model-other');
+    assert.equal(globalThis.document.nativeInputs.custom_api_url_text.value, 'https://third-party.example/v1');
+    assert.equal(globalThis.document.nativeInputs.custom_model_id.value, 'model-other');
+    assert.ok(lastToast('error').message.includes('服务器 settings 已变更'));
+});
+
+test('relay-sync binding_changed error skips restore and aligns memory with the server snapshot', async () => {
+    resetAll();
+    queryFixtures.status = relayStatus(['responses']);
+    queryFixtures.apply = {
+        status: 'prepared',
+        model: 'model-b',
+        face: 'responses',
+        base_url: RESPONSES_RELAY_BASE,
+    };
+    queryFixtures.relaySyncStatus = 409;
+    queryFixtures.relaySync = {
+        error: {
+            code: 'not_connected',
+            message: '登录状态已变更，请稍后重试',
+            binding_changed: true,
+            current_custom_url: 'https://third-party.example/v1',
+            current_custom_model: 'model-other',
+        },
+    };
+    queryFixtures.release = { cleared: true };
+    queryFixtures.applyHandler = (requested) => (requested.model === 'model-a'
+        ? { body: { status: 'applied', model: 'model-a' } }
+        : null);
+    ctx.chatCompletionSettings.chat_completion_source = 'custom';
+    ctx.chatCompletionSettings.custom_url = 'https://api.apercus.ai/v1';
+    ctx.chatCompletionSettings.custom_model = 'model-a';
+    await mod.refreshStatus();
+    await mod.refreshModels();
+    await settle();
+    chooseModel('model-b');
+    mod.modelDialogConfirm.click();
+    await settle();
+
+    assert.equal(releaseCalls.length, 1);
+    assert.equal(applyCalls.length, 1, 'must not restore the old snapshot after binding changed');
+    assert.equal(ctx.chatCompletionSettings.custom_url, 'https://third-party.example/v1');
+    assert.equal(ctx.chatCompletionSettings.custom_model, 'model-other');
+    assert.ok(lastToast('error').message.includes('登录或绑定状态已变更'));
+});
+
+test('relay-sync binding_changed error still aligns memory when cleanup is superseded', async () => {
+    resetAll();
+    queryFixtures.status = relayStatus(['responses']);
+    queryFixtures.apply = {
+        status: 'prepared',
+        model: 'model-b',
+        face: 'responses',
+        base_url: RESPONSES_RELAY_BASE,
+    };
+    queryFixtures.relaySyncStatus = 409;
+    queryFixtures.relaySync = {
+        error: {
+            code: 'not_connected',
+            message: '登录状态已变更，请稍后重试',
+            binding_changed: true,
+            current_custom_url: 'https://third-party.example/v1',
+            current_custom_model: 'model-other',
+        },
+    };
+    queryFixtures.release = { cleared: false, reason: 'superseded' };
+    ctx.chatCompletionSettings.chat_completion_source = 'custom';
+    ctx.chatCompletionSettings.custom_url = 'https://api.apercus.ai/v1';
+    ctx.chatCompletionSettings.custom_model = 'model-a';
+    await mod.refreshStatus();
+    await mod.refreshModels();
+    await settle();
+    chooseModel('model-b');
+    mod.modelDialogConfirm.click();
+    await settle();
+
+    assert.equal(releaseCalls.length, 1);
+    assert.equal(applyCalls.length, 1, 'must not restore the old snapshot');
+    assert.equal(ctx.chatCompletionSettings.custom_url, 'https://third-party.example/v1');
+    assert.equal(ctx.chatCompletionSettings.custom_model, 'model-other');
+    assert.ok(lastToast('error').message.includes('已被新的接入接管'));
+});
+
+test('relay apply cancellation does not restore snapshot over a URL changed during save', async () => {
+    resetAll();
+    queryFixtures.status = relayStatus(['responses']);
+    queryFixtures.apply = {
+        status: 'prepared',
+        model: 'model-b',
+        face: 'responses',
+        base_url: RESPONSES_RELAY_BASE,
+    };
+    queryFixtures.release = { cleared: true };
+    ctx.chatCompletionSettings.chat_completion_source = 'custom';
+    ctx.chatCompletionSettings.custom_url = 'https://api.apercus.ai/v1';
+    ctx.chatCompletionSettings.custom_model = 'model-a';
+    await mod.refreshStatus();
+    await mod.refreshModels();
+    await settle();
+    const gate = {};
+    gate.promise = new Promise((resolve) => { gate.resolve = resolve; });
+    queryFixtures.saveGate = gate.promise;
+    chooseModel('model-b');
+    mod.modelDialogConfirm.click();
+    await settle();
+    // 落盘等待期间用户改到第三方目标：旧快照不得覆盖当前设置。
+    ctx.chatCompletionSettings.custom_url = 'https://third-party.example/v1';
+    ctx.chatCompletionSettings.custom_model = 'user-new-model';
+    gate.resolve();
+    await settle();
+    await settle();
+
+    assert.equal(releaseCalls.length, 1, 'release still clears plugin artifacts');
+    assert.equal(relaySyncCalls.length, 0);
+    assert.equal(applyCalls.length, 1);
+    assert.equal(applyCalls[0].model, 'model-b');
+    assert.equal(applyCalls[0].switchSource, false);
+    assert.match(applyCalls[0].attempt_id, /^[A-Za-z0-9_-]{1,128}$/);
+    assert.equal(ctx.chatCompletionSettings.custom_url, 'https://third-party.example/v1');
+    assert.equal(ctx.chatCompletionSettings.custom_model, 'user-new-model');
+});
+
+test('relay apply cancellation after save restores previous settings inside cross-tab lock', async () => {
+    resetAll();
+    queryFixtures.status = relayStatus(['responses']);
+    queryFixtures.apply = {
+        status: 'prepared',
+        model: 'model-b',
+        face: 'responses',
+        base_url: RESPONSES_RELAY_BASE,
+    };
+    queryFixtures.release = { cleared: true };
+    queryFixtures.applyHandler = (requested) => (requested.model === 'model-a'
+        ? { body: { status: 'applied', model: 'model-a' } }
+        : null);
+    ctx.chatCompletionSettings.chat_completion_source = 'custom';
+    ctx.chatCompletionSettings.custom_url = 'https://api.apercus.ai/v1';
+    ctx.chatCompletionSettings.custom_model = 'model-a';
+    await mod.refreshStatus();
+    await mod.refreshModels();
+    await settle();
+    const gate = {};
+    gate.promise = new Promise((resolve) => { gate.resolve = resolve; });
+    queryFixtures.saveGate = gate.promise;
+    const originalNavigator = Object.getOwnPropertyDescriptor(globalThis, 'navigator');
+    let lockCalls = 0;
+    Object.defineProperty(globalThis, 'navigator', {
+        configurable: true,
+        value: {
+            locks: {
+                request(name, fn) {
+                    lockCalls += 1;
+                    assert.equal(name, 'apercus-gateway-apply');
+                    return fn();
+                },
+            },
+        },
+    });
+    try {
+        chooseModel('model-b');
+        mod.modelDialogConfirm.click();
+        await settle();
+        mod.modelDialogCancel.click();
+        gate.resolve();
+        await settle();
+        await settle();
+    } finally {
+        if (originalNavigator) Object.defineProperty(globalThis, 'navigator', originalNavigator);
+        else delete globalThis.navigator;
+    }
+
+    assert.equal(lockCalls, 1);
+    assert.equal(applyCalls.length, 2);
+    assert.equal(applyCalls[0].model, 'model-b');
+    assert.match(applyCalls[0].attempt_id, /^[A-Za-z0-9_-]{1,128}$/);
+    assert.deepEqual(releaseCalls, [{
+        attempt_id: applyCalls[0].attempt_id,
+        auth_generation: TEST_GENERATION_A,
+    }]);
+    assertApplyCall(applyCalls[1], 'model-a', false);
+    assert.equal(ctx.chatCompletionSettings.custom_url, 'https://api.apercus.ai/v1');
+    assert.equal(ctx.chatCompletionSettings.custom_model, 'model-a');
+    assert.ok(lastToast('warning').message.includes('已恢复原 Custom 设置'));
+});
+
+test('chat snapshot key restoration still runs when preset changes during restore persist', async () => {
+    resetAll();
+    queryFixtures.status = relayStatus(['responses']);
+    queryFixtures.apply = {
+        status: 'prepared',
+        model: 'model-b',
+        face: 'responses',
+        base_url: RESPONSES_RELAY_BASE,
+    };
+    queryFixtures.applyHandler = (requested) => (requested.model === 'model-a'
+        ? { body: { status: 'applied', model: 'model-a' } }
+        : null);
+    queryFixtures.release = { cleared: true };
+    const syncGate = {};
+    syncGate.promise = new Promise((resolve) => { syncGate.resolve = resolve; });
+    queryFixtures.relaySyncDeferred = syncGate.promise;
+    ctx.chatCompletionSettings.chat_completion_source = 'custom';
+    ctx.chatCompletionSettings.custom_url = 'https://api.apercus.ai/v1';
+    ctx.chatCompletionSettings.custom_model = 'model-a';
+    await mod.refreshStatus();
+    await mod.refreshModels();
+    await settle();
+    chooseModel('model-b');
+    mod.modelDialogConfirm.click();
+    await settle();
+    assert.equal(relaySyncCalls.length, 0, 'relay-sync in flight');
+
+    const restoreGate = {};
+    restoreGate.promise = new Promise((resolve) => { restoreGate.resolve = resolve; });
+    queryFixtures.saveGate = restoreGate.promise;
+    mod.modelDialogCancel.click();
+    syncGate.resolve();
+    await settle();
+    mod.onPresetChanged({
+        apiId: 'openai',
+        name: 'Preset B',
+        preset: { temperature: 1 },
+        settings: { bind_preset_to_connection: true },
+    });
+    restoreGate.resolve();
+    await settle();
+    await settle();
+
+    assert.equal(releaseCalls.length, 1);
+    assert.equal(applyCalls.length, 2);
+    assertApplyCall(applyCalls[0], 'model-b', false);
+    assertApplyCall(applyCalls[1], 'model-a', false);
+    assert.equal(ctx.chatCompletionSettings.custom_url, 'https://api.apercus.ai/v1');
+    assert.equal(ctx.chatCompletionSettings.custom_model, 'model-a');
+});
+
+test('non-chat relay-sync uncertainty keeps relay URL when cleanup cannot be confirmed', async () => {
+    resetAll();
+    queryFixtures.status = relayStatus(['responses']);
+    queryFixtures.apply = {
+        status: 'prepared',
+        model: 'model-b',
+        face: 'responses',
+        base_url: RESPONSES_RELAY_BASE,
+    };
+    queryFixtures.relaySyncStatus = 502;
+    queryFixtures.relaySync = { error: { code: 'custom_source_write_partial', message: '部分写入' } };
+    queryFixtures.release = { cleared: false };
+    ctx.chatCompletionSettings.chat_completion_source = 'custom';
+    ctx.chatCompletionSettings.custom_url = 'https://third-party.example/v1';
+    ctx.chatCompletionSettings.custom_model = 'old-model';
+    await mod.refreshStatus();
+    await mod.refreshModels();
+    await settle();
+    chooseModel('model-b');
+    mod.modelDialogConfirm.click();
+    await settle();
+
+    assert.equal(releaseCalls.length, 1);
+    assert.equal(ctx.chatCompletionSettings.custom_url, RESPONSES_RELAY_BASE,
+        'uncertain cleanup must not roll back to a third-party URL');
+    assert.equal(ctx.chatCompletionSettings.custom_model, 'model-b');
+    assert.ok(lastToast('error').message.includes('已保留中继 URL'));
+    assert.equal(mod.modelDialogConfirm.disabled, false);
+});
+
+test('cancelling while relay-sync is in flight releases the relay credential and keeps source unchanged', async () => {
+    resetAll();
+    queryFixtures.status = relayStatus(['responses']);
+    queryFixtures.apply = {
+        status: 'prepared',
+        model: 'model-b',
+        face: 'responses',
+        base_url: RESPONSES_RELAY_BASE,
+    };
+    queryFixtures.applyHandler = (requested) => (requested.model === 'model-a'
+        ? { body: { status: 'applied', model: 'model-a' } }
+        : null);
+    const gate = {};
+    gate.promise = new Promise((resolve) => { gate.resolve = resolve; });
+    queryFixtures.relaySyncDeferred = gate.promise;
+    ctx.chatCompletionSettings.chat_completion_source = 'openai';
+    await mod.refreshStatus();
+    await mod.refreshModels();
+    await settle();
+    chooseModel('model-b');
+    mod.modelDialogConfirm.click();
+    await settle();
+    assert.equal(relaySyncCalls.length, 0, 'relay-sync still in flight');
+    mod.modelDialogCancel.click();
+    gate.resolve();
+    await settle();
+    await settle();
+
+    assert.equal(releaseCalls.length, 1);
+    assert.equal(applyCalls.length, 2);
+    assert.equal(applyCalls[0].model, 'model-b');
+    assert.match(applyCalls[0].attempt_id, /^[A-Za-z0-9_-]{1,128}$/);
+    assert.deepEqual(releaseCalls, [{
+        attempt_id: applyCalls[0].attempt_id,
+        auth_generation: TEST_GENERATION_A,
+    }]);
+    assertApplyCall(applyCalls[1], 'model-a', false);
+    assert.equal(ctx.chatCompletionSettings.chat_completion_source, 'openai');
+    assert.equal(ctx.chatCompletionSettings.custom_url, 'https://api.apercus.ai/v1');
+    assert.equal(ctx.chatCompletionSettings.custom_model, 'model-a');
+    assert.equal(mod.modelDialog.open, false);
+    assert.ok(lastToast('warning').message.includes('已清理本次写入的 relay credential'));
+});
+
+test('relay-sync cancellation does not restore the old snapshot over newer cross-tab settings', async () => {
+    resetAll();
+    queryFixtures.status = relayStatus(['responses']);
+    queryFixtures.apply = {
+        status: 'prepared',
+        model: 'model-b',
+        face: 'responses',
+        base_url: RESPONSES_RELAY_BASE,
+    };
+    queryFixtures.release = {
+        cleared: true,
+        url_cleared: false,
+        current_custom_url: 'https://third-party.example/v1',
+        current_custom_model: 'model-other',
+    };
+    const gate = {};
+    gate.promise = new Promise((resolve) => { gate.resolve = resolve; });
+    queryFixtures.relaySyncDeferred = gate.promise;
+    ctx.chatCompletionSettings.chat_completion_source = 'custom';
+    ctx.chatCompletionSettings.custom_url = 'https://api.apercus.ai/v1';
+    ctx.chatCompletionSettings.custom_model = 'model-a';
+    await mod.refreshStatus();
+    await mod.refreshModels();
+    await settle();
+    chooseModel('model-b');
+    mod.modelDialogConfirm.click();
+    await settle();
+    mod.modelDialogCancel.click();
+    gate.resolve();
+    await settle();
+    await settle();
+
+    assert.equal(releaseCalls.length, 1);
+    assert.equal(applyCalls.length, 1, 'must not re-apply the old chat key over newer disk settings');
+    assert.equal(ctx.chatCompletionSettings.custom_url, 'https://third-party.example/v1');
+    assert.equal(ctx.chatCompletionSettings.custom_model, 'model-other');
+    assert.equal(globalThis.document.nativeInputs.custom_api_url_text.value, 'https://third-party.example/v1');
+    assert.equal(globalThis.document.nativeInputs.custom_model_id.value, 'model-other');
+    assert.ok(lastToast('warning').message.includes('其他页面已修改 Custom 设置'));
+});
+
+test('chat apply binding_changed conflict skips restoring an old relay snapshot', async () => {
+    resetAll();
+    queryFixtures.applyStatus = 409;
+    queryFixtures.apply = {
+        error: {
+            code: 'not_connected',
+            message: '登录状态已变更，本次操作已取消，请重试。',
+            binding_changed: true,
+        },
+    };
+    ctx.chatCompletionSettings.chat_completion_source = 'custom';
+    ctx.chatCompletionSettings.custom_url = RESPONSES_RELAY_BASE;
+    ctx.chatCompletionSettings.custom_model = 'model-b';
+    await mod.refreshStatus();
+    await mod.refreshModels();
+    await settle();
+    chooseModel('model-a');
+    mod.modelDialogConfirm.click();
+    await settle();
+
+    assert.equal(applyCalls.length, 1);
+    assert.equal(releaseCalls.length, 0, 'must not issue restore prepare/release on the new binding');
+    assert.equal(relaySyncCalls.length, 0, 'must not provision a relay credential on the new binding');
+    assert.equal(ctx.chatCompletionSettings.custom_url, 'https://api.apercus.ai/v1');
+    assert.equal(ctx.chatCompletionSettings.custom_model, 'model-a');
+    assert.ok(lastToast('error').message.includes('登录或绑定状态已变更'));
+});
+
+test('relay-sync success delayed does not release a newer chat apply key', async () => {
+    resetAll();
+    queryFixtures.status = relayStatus(['responses']);
+    queryFixtures.apply = {
+        status: 'prepared',
+        model: 'model-b',
+        face: 'responses',
+        base_url: RESPONSES_RELAY_BASE,
+    };
+    const gate = {};
+    gate.promise = new Promise((resolve) => { gate.resolve = resolve; });
+    queryFixtures.relaySyncDeferred = gate.promise;
+    ctx.chatCompletionSettings.chat_completion_source = 'custom';
+    ctx.chatCompletionSettings.custom_url = 'https://api.apercus.ai/v1';
+    ctx.chatCompletionSettings.custom_model = 'model-a';
+    await mod.refreshStatus();
+    await mod.refreshModels();
+    await settle();
+    chooseModel('model-b');
+    mod.modelDialogConfirm.click();
+    await settle();
+    // 另一标签页切回 chat 网关并写入新的网关 key。
+    ctx.chatCompletionSettings.custom_url = 'https://api.apercus.ai/v1';
+    ctx.chatCompletionSettings.custom_model = 'model-a';
+    gate.resolve();
+    await settle();
+    await settle();
+
+    assert.equal(releaseCalls.length, 0, 'must not release a newer chat apply key');
+    assert.ok(lastToast('warning').message.includes('保留当前 Custom 设置与凭据'));
+});
+
+test('relay-sync failure does not release a newer chat apply key', async () => {
+    resetAll();
+    queryFixtures.status = relayStatus(['responses']);
+    queryFixtures.apply = {
+        status: 'prepared',
+        model: 'model-b',
+        face: 'responses',
+        base_url: RESPONSES_RELAY_BASE,
+    };
+    queryFixtures.relaySyncStatus = 502;
+    queryFixtures.relaySync = { error: { code: 'custom_source_write_partial', message: '部分写入' } };
+    const gate = {};
+    gate.promise = new Promise((resolve) => { gate.resolve = resolve; });
+    queryFixtures.relaySyncDeferred = gate.promise;
+    ctx.chatCompletionSettings.chat_completion_source = 'custom';
+    ctx.chatCompletionSettings.custom_url = 'https://api.apercus.ai/v1';
+    ctx.chatCompletionSettings.custom_model = 'model-a';
+    await mod.refreshStatus();
+    await mod.refreshModels();
+    await settle();
+    chooseModel('model-b');
+    mod.modelDialogConfirm.click();
+    await settle();
+    ctx.chatCompletionSettings.custom_url = 'https://api.apercus.ai/v1';
+    ctx.chatCompletionSettings.custom_model = 'model-a';
+    gate.resolve();
+    await settle();
+    await settle();
+
+    assert.equal(releaseCalls.length, 0, 'must not release a newer chat apply key');
+    assert.ok(lastToast('error').message.includes('保留当前凭据'));
+});
+
+test('relay-sync failure passes attempt_id and preserves settings when release is superseded', async () => {
+    resetAll();
+    queryFixtures.status = relayStatus(['responses']);
+    queryFixtures.apply = {
+        status: 'prepared',
+        model: 'model-b',
+        face: 'responses',
+        base_url: RESPONSES_RELAY_BASE,
+    };
+    queryFixtures.relaySyncStatus = 502;
+    queryFixtures.relaySync = { error: { code: 'custom_source_write_partial', message: '部分写入' } };
+    queryFixtures.release = { cleared: false, reason: 'superseded' };
+    ctx.chatCompletionSettings.chat_completion_source = 'custom';
+    ctx.chatCompletionSettings.custom_url = 'https://api.apercus.ai/v1';
+    ctx.chatCompletionSettings.custom_model = 'model-a';
+    await mod.refreshStatus();
+    await mod.refreshModels();
+    await settle();
+    chooseModel('model-b');
+    mod.modelDialogConfirm.click();
+    await settle();
+
+    assert.equal(applyCalls.length, 1);
+    assert.match(applyCalls[0].attempt_id, /^[A-Za-z0-9_-]{1,128}$/);
+    assert.deepEqual(releaseCalls, [{
+        attempt_id: applyCalls[0].attempt_id,
+        auth_generation: TEST_GENERATION_A,
+    }]);
+    assert.equal(ctx.chatCompletionSettings.custom_url, RESPONSES_RELAY_BASE);
+    assert.equal(ctx.chatCompletionSettings.custom_model, 'model-b');
+    assert.ok(lastToast('error').message.includes('保留当前凭据'));
+    assert.ok(lastToast('error').message.includes('未清理'));
+});
+
+test('relay-sync cancellation still releases plugin credentials when URL moves to third party', async () => {
+    resetAll();
+    queryFixtures.status = relayStatus(['responses']);
+    queryFixtures.apply = {
+        status: 'prepared',
+        model: 'model-b',
+        face: 'responses',
+        base_url: RESPONSES_RELAY_BASE,
+    };
+    queryFixtures.release = { cleared: true };
+    const gate = {};
+    gate.promise = new Promise((resolve) => { gate.resolve = resolve; });
+    queryFixtures.relaySyncDeferred = gate.promise;
+    ctx.chatCompletionSettings.chat_completion_source = 'custom';
+    ctx.chatCompletionSettings.custom_url = 'https://api.apercus.ai/v1';
+    ctx.chatCompletionSettings.custom_model = 'model-a';
+    await mod.refreshStatus();
+    await mod.refreshModels();
+    await settle();
+    chooseModel('model-b');
+    mod.modelDialogConfirm.click();
+    await settle();
+    ctx.chatCompletionSettings.custom_url = 'https://third-party.example/v1';
+    gate.resolve();
+    await settle();
+    await settle();
+
+    assert.equal(releaseCalls.length, 1);
+    assert.equal(ctx.chatCompletionSettings.custom_url, 'https://third-party.example/v1');
+    assert.ok(lastToast('warning').message.includes('已清理本次写入的 relay credential'));
+});
+
+test('preset-before hook releases relay ownership even when the saved URL is still relay', async () => {
+    resetAll();
+    const listeners = ctx._listeners.oai_preset_changed_before || [];
+    assert.ok(listeners.length >= 1);
+    ctx.chatCompletionSettings.custom_url = RESPONSES_RELAY_BASE;
+    ctx.chatCompletionSettings.custom_model = 'model-b';
+    // 预设即将切到第三方 URL，而保存的 URL 仍是旧 relay 目标。
+    await listeners[listeners.length - 1]({
+        preset: { custom_url: 'https://third-before.example/v1' },
+        settings: { bind_preset_to_connection: true },
+        settingsToUpdate: { custom_url: ['#custom_api_url_text', 'custom_url', false, true] },
+        presetName: 'Preset C',
+    });
+    assert.equal(releaseCalls.length, 1);
+    assert.equal(ctx.chatCompletionSettings.custom_url, RESPONSES_RELAY_BASE,
+        'hook itself does not rewrite settings; ST applies preset afterwards');
+
+    // 预设即将切回网关 base（离开 relay 目标）同样释放。
+    releaseCalls.length = 0;
+    await listeners[listeners.length - 1]({
+        preset: { custom_url: 'https://api.apercus.ai/v1' },
+        settings: { bind_preset_to_connection: true },
+        settingsToUpdate: { custom_url: ['#custom_api_url_text', 'custom_url', false, true] },
+        presetName: 'Preset D',
+    });
+    assert.equal(releaseCalls.length, 1);
+
+    // 预设不改 custom_url（仍是同一 relay 目标）时不清理。
+    releaseCalls.length = 0;
+    await listeners[listeners.length - 1]({
+        preset: { temperature: 1 },
+        settings: { bind_preset_to_connection: true },
+        settingsToUpdate: {},
+        presetName: 'Preset E',
+    });
+    assert.equal(releaseCalls.length, 0);
+});
+
+test('generation pre-check does not treat the plugin relay URL as non-gateway and skips B2', async () => {
+    resetAll();
+    ctx.chatCompletionSettings.custom_url = RESPONSES_RELAY_BASE;
+    ctx.chatCompletionSettings.custom_model = 'model-b';
+    const data = makeGenerateData({ custom_url: RESPONSES_RELAY_BASE, custom_include_body: '' });
+    await mod.onChatCompletionSettingsReady(data);
+    await settle();
+    assert.equal(releaseCalls.length, 0, 'relay credential must not be cleaned before generation');
+    assert.equal(data.custom_include_body, '', 'B2 must not inject on non-chat relay target');
 });
 
 test('model health renders option rates, nullable text rows and a collapsed block after the model list', async () => {
@@ -2465,6 +3728,124 @@ test('B2 plan model only comes from custom_model; missing model disables generat
     await settle();
     assert.equal(planCalls.length, 0);
     assert.ok(lastToast('warning').message.includes('尚未选择模型'));
+});
+
+test('non-chat relay mode disables B2 antitrunc controls and blocks /plan', async () => {
+    resetAll();
+    await enableAntitrunc();
+    ctx.chatCompletionSettings.custom_url = RESPONSES_RELAY_BASE;
+    mod.renderStatus();
+    assert.equal(mod.antitrunc.enabled, false);
+    assert.equal(mod.els.antitruncToggle.disabled, true);
+    assert.equal(mod.els.antitruncButton.disabled, true);
+    assert.ok(mod.els.antitruncCost.textContent.includes('不是 chat 网关模式'));
+
+    // 直接改勾选也被拒绝，不触发评估或 /plan。
+    mod.els.antitruncToggle.checked = true;
+    mod.onAntitruncToggleChange();
+    await settle();
+    assert.equal(mod.antitrunc.enabled, false);
+    assert.equal(planCalls.length, 0);
+
+    // 强行置 enabled 后直接调用生成/评估同样被门控拦住。
+    mod.antitrunc.enabled = true;
+    planQueue.push({ text: PLAN_TEXT });
+    await mod.generateSections();
+    await settle();
+    assert.equal(planCalls.length, 0);
+    assert.ok(lastToast('warning').message.includes('不是 chat 网关模式'));
+    await mod.evaluateAntitrunc();
+    await settle();
+    assert.equal(planCalls.length, 0);
+    assert.equal(mod.antitrunc.enabled, false);
+
+    // 保留网关 URL 但活动补全源不是 Custom 时仍不算 chat 网关模式。
+    ctx.chatCompletionSettings.custom_url = 'https://api.apercus.ai/v1';
+    ctx.chatCompletionSettings.chat_completion_source = 'openai';
+    mod.renderStatus();
+    assert.equal(mod.els.antitruncToggle.disabled, true);
+    planQueue.push({ text: PLAN_TEXT });
+    await mod.generateSections();
+    await settle();
+    assert.equal(planCalls.length, 0);
+
+    // 切回 chat 网关模式后恢复可用。
+    ctx.chatCompletionSettings.chat_completion_source = 'custom';
+    mod.renderStatus();
+    assert.equal(mod.els.antitruncToggle.disabled, false);
+});
+
+test('B2 generation stops without caching if Custom URL leaves chat mode mid-flight', async () => {
+    resetAll();
+    await enableAntitrunc();
+    let release;
+    const gate = new Promise((resolve) => { release = resolve; });
+    planQueue.push({ text: PLAN_TEXT, deferred: gate });
+    const pending = mod.generateSections();
+    await settle();
+    assert.equal(planCalls.length, 1);
+    ctx.chatCompletionSettings.custom_url = RESPONSES_RELAY_BASE;
+    release();
+    await pending;
+    await settle();
+    assert.equal(planCalls.length, 1, 'must not issue classification /plan after mode switch');
+    assert.equal(cachedEntries(), null);
+    assert.ok(lastToast('warning').message.includes('不是 chat 网关模式'));
+    assert.equal(mod.antitrunc.generating, false);
+});
+
+test('B2 injection revalidates the gateway target after awaited fingerprints', async () => {
+    resetAll();
+    await enableAntitrunc();
+    await generate();
+    const data = makeGenerateData();
+    const pending = mod.injectAntitrunc(data);
+    // 同步切到 relay 目标：layeredFingerprint 的 await 之后必须重新核对目标。
+    ctx.chatCompletionSettings.custom_url = RESPONSES_RELAY_BASE;
+    await pending;
+    await settle();
+    assert.equal(data.custom_include_body, '');
+});
+
+test('chat apply failure with a relay snapshot restores relay mode via prepare and relay-sync', async () => {
+    resetAll();
+    queryFixtures.status = relayStatus(['responses']);
+    ctx.chatCompletionSettings.chat_completion_source = 'custom';
+    ctx.chatCompletionSettings.custom_url = RESPONSES_RELAY_BASE;
+    ctx.chatCompletionSettings.custom_model = 'model-b';
+    await mod.refreshStatus();
+    await mod.refreshModels();
+    await settle();
+    queryFixtures.applyHandler = (requested, count) => {
+        if (count === 1) {
+            assert.equal(requested.model, 'model-a');
+            return {
+                status: 502,
+                body: { error: { code: 'custom_source_write_failed', message: '写网关 key 失败' } },
+            };
+        }
+        assert.equal(requested.model, 'model-b');
+        return {
+            status: 200,
+            body: {
+                status: 'prepared',
+                model: 'model-b',
+                face: 'responses',
+                base_url: RESPONSES_RELAY_BASE,
+                attempt_id: requested.attempt_id,
+            },
+        };
+    };
+    chooseModel('model-a');
+    mod.modelDialogConfirm.click();
+    await settle();
+
+    assert.equal(applyCalls.length, 2);
+    assert.deepEqual(applyCalls.map((item) => item.model), ['model-a', 'model-b']);
+    assert.equal(relaySyncCalls.length, 1);
+    assert.equal(ctx.chatCompletionSettings.custom_url, RESPONSES_RELAY_BASE);
+    assert.equal(ctx.chatCompletionSettings.custom_model, 'model-b');
+    assert.ok(lastToast('error').message.includes('已清理并恢复原 relay 配置'));
 });
 
 test('context meter uses openai_max_context - openai_max_tokens as the budget (U2)', async () => {
@@ -4048,6 +5429,9 @@ test('W4: a canceled older apply cannot release the key of a newer successful ap
     const gateA = makeDeferred();
     const gateB = makeDeferred();
     queryFixtures.applyGateQueue = [gateA, gateB];
+    queryFixtures.applyHandler = (requested) => ({
+        body: { status: 'applied', model: requested.model },
+    });
     await mod.refreshModels();
     await settle();
 
@@ -4095,6 +5479,9 @@ test('W6: an obsolete apply response does not close or reset a newer confirmatio
     const gateA = makeDeferred();
     const gateB = makeDeferred();
     queryFixtures.applyGateQueue = [gateA, gateB];
+    queryFixtures.applyHandler = (requested) => ({
+        body: { status: 'applied', model: requested.model },
+    });
     await mod.refreshModels();
     await settle();
 
@@ -4237,6 +5624,27 @@ test('W9b: logout without a baseline clears the gateway Custom URL instead of le
     assert.equal(globalThis.document.nativeInputs.custom_model_id.value, '');
 });
 
+test('W9c: logout clears a fixed relay Custom URL after server cleanup', async () => {
+    resetAll();
+    ctx.chatCompletionSettings.chat_completion_source = 'custom';
+    ctx.chatCompletionSettings.custom_url = RESPONSES_RELAY_BASE;
+    ctx.chatCompletionSettings.custom_model = 'model-b';
+    await mod.refreshStatus();
+    await settle();
+    queryFixtures.logout = { status: 'logged_out', remote_revoked: true, local_cleared: true };
+    queryFixtures.status = { ...statusPayload(), state: 'not_connected' };
+    delete queryFixtures.status.username;
+    await mod.doLogout();
+    await settle();
+
+    // 服务端 logout 已清磁盘上的 relay URL/凭据；浏览器内存不能保留旧 relay URL，
+    // 否则后续 settings 保存会把它写回成一个没有凭据的固定回环地址。
+    assert.equal(ctx.chatCompletionSettings.custom_url, '');
+    assert.equal(ctx.chatCompletionSettings.custom_model, '');
+    assert.equal(globalThis.document.nativeInputs.custom_api_url_text.value, '');
+    assert.equal(globalThis.document.nativeInputs.custom_model_id.value, '');
+});
+
 test('W10: login_invalidated clears Custom settings based on custom_cleared and gateway URL variants', async () => {
     resetAll();
     ctx.chatCompletionSettings.chat_completion_source = 'custom';
@@ -4280,6 +5688,14 @@ test('W10: login_invalidated clears Custom settings based on custom_cleared and 
     await settle();
     assert.equal(ctx.chatCompletionSettings.custom_url, 'https://third-party.example/v1');
     assert.equal(ctx.chatCompletionSettings.custom_model, 'user-model');
+
+    // Custom 已清 + 固定 relay URL：服务端已清 relay 配置，浏览器同样清空。
+    ctx.chatCompletionSettings.custom_url = RESPONSES_RELAY_BASE;
+    ctx.chatCompletionSettings.custom_model = 'model-b';
+    await mod.refreshStatus();
+    await settle();
+    assert.equal(ctx.chatCompletionSettings.custom_url, '');
+    assert.equal(ctx.chatCompletionSettings.custom_model, '');
 
     // 非规范网关变体（http + 非默认端口）也必须清空。
     ctx.chatCompletionSettings.custom_url = 'http://api.apercus.ai:8080/v1';
@@ -4570,7 +5986,7 @@ test('popover model selection goes through the confirm dialog and /apply-model',
     mod.modelDialogConfirm.click();
     await settle();
     assert.equal(applyCalls.length, before + 1, '确认后请求 /apply-model');
-    assert.deepEqual(applyCalls[applyCalls.length - 1], { model: 'model-a', switchSource: true });
+    assertApplyCall(applyCalls[applyCalls.length - 1], 'model-a', true);
     assert.equal(ctx.chatCompletionSettings.custom_model, 'model-a');
     assert.equal(mod.els.popover.root.hidden, false, '确认后浮层保持打开');
     assert.equal(select.value, 'model-a', '浮层下拉同步到新模型');
@@ -5698,4 +7114,2365 @@ test('a query response is not trusted while the confirmed generation is still un
     await mod.refreshKeys();
     await settle();
     assert.ok(textOf(mod.els.keysList).includes('默认 key'));
+});
+
+test('cancelled non-chat prepare restores chat key when release reports unchanged gateway snapshot', async () => {
+    resetAll();
+    queryFixtures.status = relayStatus(['responses']);
+    queryFixtures.apply = {
+        status: 'prepared',
+        model: 'model-b',
+        face: 'responses',
+        base_url: RESPONSES_RELAY_BASE,
+    };
+    queryFixtures.applyHandler = (requested) => (requested.model === 'model-a'
+        ? { body: { status: 'applied', model: 'model-a' } }
+        : null);
+    queryFixtures.release = {
+        cleared: true,
+        url_cleared: false,
+        current_custom_url: 'https://api.apercus.ai/v1',
+        current_custom_model: 'model-a',
+    };
+    const gate = {};
+    gate.promise = new Promise((resolve) => { gate.resolve = resolve; });
+    queryFixtures.applyDeferred = gate.promise;
+    ctx.chatCompletionSettings.chat_completion_source = 'custom';
+    ctx.chatCompletionSettings.custom_url = 'https://api.apercus.ai/v1';
+    ctx.chatCompletionSettings.custom_model = 'model-a';
+    await mod.refreshStatus();
+    await mod.refreshModels();
+    await settle();
+    chooseModel('model-b');
+    mod.modelDialogConfirm.click();
+    await settle();
+    mod.modelDialogCancel.click();
+    gate.resolve();
+    await settle();
+    await settle();
+
+    assert.equal(releaseCalls.length, 1);
+    assert.equal(applyCalls.length, 2, 'chat gateway key must be restored when disk still matches snapshot');
+    assertApplyCall(applyCalls[1], 'model-a', false);
+    assert.equal(ctx.chatCompletionSettings.custom_url, 'https://api.apercus.ai/v1');
+    assert.equal(ctx.chatCompletionSettings.custom_model, 'model-a');
+    assert.ok(lastToast('warning').message.includes('已清理本次 pending 并恢复原 Custom 设置'));
+});
+
+test('restore chat key releases the new attempt when another tab changes custom_url to third-party', async () => {
+    resetAll();
+    queryFixtures.status = relayStatus(['responses']);
+    queryFixtures.apply = {
+        status: 'prepared',
+        model: 'model-b',
+        face: 'responses',
+        base_url: RESPONSES_RELAY_BASE,
+    };
+    queryFixtures.applyHandler = (requested) => {
+        if (requested.model === 'model-a') {
+            ctx.chatCompletionSettings.custom_url = 'https://third-party.example/v1';
+            return { body: { status: 'applied', model: 'model-a' } };
+        }
+        return null;
+    };
+    const gate = {};
+    gate.promise = new Promise((resolve) => { gate.resolve = resolve; });
+    queryFixtures.applyDeferred = gate.promise;
+    ctx.chatCompletionSettings.chat_completion_source = 'custom';
+    ctx.chatCompletionSettings.custom_url = 'https://api.apercus.ai/v1';
+    ctx.chatCompletionSettings.custom_model = 'model-a';
+    await mod.refreshStatus();
+    await mod.refreshModels();
+    await settle();
+    chooseModel('model-b');
+    mod.modelDialogConfirm.click();
+    await settle();
+    mod.modelDialogCancel.click();
+    gate.resolve();
+    await settle();
+    await settle();
+    await settle();
+
+    assert.equal(applyCalls.length, 2);
+    assert.equal(releaseCalls.length, 2, 'drifted URL must release the newly written chat key attempt');
+    assert.equal(releaseCalls[1].attempt_id, applyCalls[1].attempt_id);
+    assert.equal(ctx.chatCompletionSettings.custom_url, 'https://third-party.example/v1');
+});
+
+test('relay prepare login-invalid honors release snapshot instead of overwriting third-party settings', async () => {
+    resetAll();
+    queryFixtures.status = relayStatus(['responses']);
+    queryFixtures.applyStatus = 409;
+    queryFixtures.apply = {
+        error: { code: 'not_connected', message: '登录已失效，请重新连接。' },
+    };
+    queryFixtures.release = {
+        cleared: true,
+        url_cleared: false,
+        current_custom_url: 'https://third-party.example/v1',
+        current_custom_model: 'model-other',
+    };
+    ctx.chatCompletionSettings.chat_completion_source = 'custom';
+    ctx.chatCompletionSettings.custom_url = 'https://api.apercus.ai/v1';
+    ctx.chatCompletionSettings.custom_model = 'model-a';
+    await mod.refreshStatus();
+    await mod.refreshModels();
+    await settle();
+    chooseModel('model-b');
+    mod.modelDialogConfirm.click();
+    await settle();
+    await settle();
+
+    assert.equal(applyCalls.length, 1);
+    assert.equal(releaseCalls.length, 1);
+    assert.equal(ctx.chatCompletionSettings.custom_url, 'https://third-party.example/v1');
+    assert.equal(ctx.chatCompletionSettings.custom_model, 'model-other');
+    assert.equal(globalThis.document.nativeInputs.custom_api_url_text.value, 'https://third-party.example/v1');
+    assert.equal(globalThis.document.nativeInputs.custom_model_id.value, 'model-other');
+    assert.ok(lastToast('error').message.includes('已保留当前 Custom 设置'));
+});
+
+test('relay-sync login-invalid honors release snapshot instead of overwriting third-party settings', async () => {
+    resetAll();
+    queryFixtures.status = relayStatus(['responses']);
+    queryFixtures.apply = {
+        status: 'prepared',
+        model: 'model-b',
+        face: 'responses',
+        base_url: RESPONSES_RELAY_BASE,
+    };
+    queryFixtures.relaySyncStatus = 409;
+    queryFixtures.relaySync = {
+        error: {
+            code: 'not_connected',
+            message: '登录已失效，请重新连接。',
+            binding_changed: true,
+        },
+    };
+    queryFixtures.release = {
+        cleared: true,
+        url_cleared: false,
+        current_custom_url: 'https://third-party.example/v1',
+        current_custom_model: 'model-other',
+    };
+    ctx.chatCompletionSettings.chat_completion_source = 'custom';
+    ctx.chatCompletionSettings.custom_url = 'https://api.apercus.ai/v1';
+    ctx.chatCompletionSettings.custom_model = 'model-a';
+    await mod.refreshStatus();
+    await mod.refreshModels();
+    await settle();
+    chooseModel('model-b');
+    mod.modelDialogConfirm.click();
+    await settle();
+    await settle();
+
+    assert.equal(applyCalls.length, 1);
+    assert.equal(relaySyncCalls.length, 1);
+    assert.equal(releaseCalls.length, 1);
+    assert.equal(ctx.chatCompletionSettings.custom_url, 'https://third-party.example/v1');
+    assert.equal(ctx.chatCompletionSettings.custom_model, 'model-other');
+    assert.equal(globalThis.document.nativeInputs.custom_api_url_text.value, 'https://third-party.example/v1');
+    assert.equal(globalThis.document.nativeInputs.custom_model_id.value, 'model-other');
+    assert.ok(lastToast('error').message.includes('已保留当前 Custom 设置'));
+});
+
+test('status-triggered relay-sync conflict aligns memory to server snapshot', async () => {
+    resetAll();
+    if (mod.modelDialog.open) mod.modelDialog.close();
+    queryFixtures.status = relayStatus(['responses']);
+    queryFixtures.relaySyncStatus = 422;
+    queryFixtures.relaySync = {
+        error: {
+            code: 'invalid_request',
+            message: 'settings changed',
+            settings_changed: true,
+            current_custom_url: 'https://third-party.example/v1',
+            current_custom_model: 'model-other',
+        },
+    };
+    ctx.chatCompletionSettings.custom_url = RESPONSES_RELAY_BASE;
+    ctx.chatCompletionSettings.custom_model = 'model-b';
+    await mod.refreshStatus();
+    await settle();
+    await settle();
+
+    assert.equal(relaySyncCalls.length, 1);
+    assert.equal(ctx.chatCompletionSettings.custom_url, 'https://third-party.example/v1');
+    assert.equal(ctx.chatCompletionSettings.custom_model, 'model-other');
+    assert.equal(globalThis.document.nativeInputs.custom_api_url_text.value, 'https://third-party.example/v1');
+    assert.equal(globalThis.document.nativeInputs.custom_model_id.value, 'model-other');
+});
+
+test('status-triggered relay-sync drops a stale settings snapshot when the user changed settings in flight', async () => {
+    resetAll();
+    if (mod.modelDialog.open) mod.modelDialog.close();
+    const syncGate = makeDeferred();
+    queryFixtures.status = relayStatus(['responses']);
+    queryFixtures.relaySyncStatus = 422;
+    queryFixtures.relaySyncDeferred = syncGate.promise;
+    queryFixtures.relaySync = {
+        error: {
+            code: 'invalid_request',
+            message: 'settings changed',
+            settings_changed: true,
+            current_custom_url: 'https://third-party.example/v1',
+            current_custom_model: 'model-other',
+        },
+    };
+    ctx.chatCompletionSettings.custom_url = RESPONSES_RELAY_BASE;
+    ctx.chatCompletionSettings.custom_model = 'model-b';
+    await mod.refreshStatus();
+    await settle();
+    assert.equal(fetchEvents.includes('/relay-sync'), true);
+    const statusCallsBefore = statusCalls;
+
+    // 用户在请求在途时改成了更新的设置。
+    ctx.chatCompletionSettings.custom_url = 'https://newer.example/v1';
+    ctx.chatCompletionSettings.custom_model = 'model-newer';
+    globalThis.document.nativeInputs.custom_api_url_text.value = 'https://newer.example/v1';
+    globalThis.document.nativeInputs.custom_model_id.value = 'model-newer';
+    syncGate.resolve();
+    await settle();
+    await settle();
+
+    assert.equal(ctx.chatCompletionSettings.custom_url, 'https://newer.example/v1',
+        'stale snapshot must not overwrite the newer in-memory URL');
+    assert.equal(ctx.chatCompletionSettings.custom_model, 'model-newer',
+        'stale snapshot must not overwrite the newer in-memory model');
+    assert.equal(globalThis.document.nativeInputs.custom_api_url_text.value, 'https://newer.example/v1');
+    assert.equal(globalThis.document.nativeInputs.custom_model_id.value, 'model-newer');
+    assert.ok(statusCalls > statusCallsBefore, 'stale snapshot triggers a fresh status refresh');
+});
+
+test('relay-sync settings_changed prefers post-release snapshot over stale sync error snapshot', async () => {
+    resetAll();
+    queryFixtures.status = relayStatus(['responses']);
+    queryFixtures.apply = {
+        status: 'prepared',
+        model: 'model-b',
+        face: 'responses',
+        base_url: RESPONSES_RELAY_BASE,
+    };
+    queryFixtures.relaySyncStatus = 422;
+    queryFixtures.relaySync = {
+        error: {
+            code: 'invalid_request',
+            message: 'settings changed',
+            settings_changed: true,
+            current_custom_url: RESPONSES_RELAY_BASE,
+            current_custom_model: 'model-b',
+        },
+    };
+    queryFixtures.release = {
+        cleared: true,
+        url_cleared: true,
+        current_custom_url: '',
+        current_custom_model: 'model-b',
+    };
+    ctx.chatCompletionSettings.chat_completion_source = 'custom';
+    ctx.chatCompletionSettings.custom_url = 'https://api.apercus.ai/v1';
+    ctx.chatCompletionSettings.custom_model = 'model-a';
+    await mod.refreshStatus();
+    await mod.refreshModels();
+    await settle();
+    chooseModel('model-b');
+    mod.modelDialogConfirm.click();
+    await settle();
+    await settle();
+
+    assert.equal(relaySyncCalls.length, 1);
+    assert.equal(releaseCalls.length, 1);
+    assert.equal(ctx.chatCompletionSettings.custom_url, '',
+        'release post-cleanup snapshot must win over the earlier sync error snapshot');
+    assert.equal(ctx.chatCompletionSettings.custom_model, 'model-b');
+});
+
+test('chat apply settings_changed aligns to disk snapshot and skips stale rollback', async () => {
+    resetAll();
+    queryFixtures.applyStatus = 422;
+    queryFixtures.apply = {
+        error: {
+            code: 'invalid_request',
+            message: '酒馆 Custom 设置已被其他页面修改，本次模型接入未应用。',
+            settings_changed: true,
+            current_custom_url: 'https://third-party.example/v1',
+            current_custom_model: 'model-other',
+        },
+    };
+    ctx.chatCompletionSettings.chat_completion_source = 'custom';
+    ctx.chatCompletionSettings.custom_url = 'https://api.apercus.ai/v1';
+    ctx.chatCompletionSettings.custom_model = 'model-a';
+    await mod.refreshStatus();
+    await mod.refreshModels();
+    await settle();
+    chooseModel('model-a');
+    mod.modelDialogConfirm.click();
+    await settle();
+    await settle();
+
+    assert.equal(applyCalls.length, 1);
+    assert.equal(ctx.chatCompletionSettings.custom_url, 'https://third-party.example/v1');
+    assert.equal(ctx.chatCompletionSettings.custom_model, 'model-other');
+    assert.equal(globalThis.document.nativeInputs.custom_api_url_text.value, 'https://third-party.example/v1');
+    assert.ok(lastToast('error').message.includes('服务器检测到 Custom 设置已变更'));
+});
+
+test('chat apply settings_changed drops a stale snapshot when settings changed in flight', async () => {
+    resetAll();
+    const gate = makeDeferred();
+    queryFixtures.applyDeferred = gate.promise;
+    queryFixtures.applyStatus = 422;
+    queryFixtures.apply = {
+        error: {
+            code: 'invalid_request',
+            message: '酒馆 Custom 设置已被其他页面修改，本次模型接入未应用。',
+            settings_changed: true,
+            current_custom_url: 'https://third-party.example/v1',
+            current_custom_model: 'model-other',
+        },
+    };
+    ctx.chatCompletionSettings.chat_completion_source = 'custom';
+    ctx.chatCompletionSettings.custom_url = 'https://api.apercus.ai/v1';
+    ctx.chatCompletionSettings.custom_model = 'model-a';
+    await mod.refreshStatus();
+    await mod.refreshModels();
+    await settle();
+    const statusBefore = statusCalls;
+    chooseModel('model-a');
+    mod.modelDialogConfirm.click();
+    await settle();
+    assert.equal(applyCalls.length, 1);
+    ctx.chatCompletionSettings.custom_url = 'https://newer.example/v1';
+    ctx.chatCompletionSettings.custom_model = 'model-newer';
+    gate.resolve();
+    await settle();
+    await settle();
+
+    assert.equal(ctx.chatCompletionSettings.custom_url, 'https://newer.example/v1');
+    assert.equal(ctx.chatCompletionSettings.custom_model, 'model-newer');
+    assert.ok(statusCalls > statusBefore, 'stale apply snapshot triggers a fresh status refresh');
+});
+
+test('non-chat prepare settings_changed drops a stale snapshot when settings changed in flight', async () => {
+    resetAll();
+    const gate = makeDeferred();
+    queryFixtures.status = relayStatus(['responses']);
+    queryFixtures.applyDeferred = gate.promise;
+    queryFixtures.applyStatus = 422;
+    queryFixtures.apply = {
+        error: {
+            code: 'invalid_request',
+            message: 'settings changed',
+            settings_changed: true,
+            current_custom_url: 'https://third-party.example/v1',
+            current_custom_model: 'model-other',
+        },
+    };
+    ctx.chatCompletionSettings.chat_completion_source = 'custom';
+    ctx.chatCompletionSettings.custom_url = 'https://api.apercus.ai/v1';
+    ctx.chatCompletionSettings.custom_model = 'model-a';
+    await mod.refreshStatus();
+    await mod.refreshModels();
+    await settle();
+    const statusBefore = statusCalls;
+    chooseModel('model-b');
+    mod.modelDialogConfirm.click();
+    await settle();
+    assert.equal(applyCalls.length, 1);
+    ctx.chatCompletionSettings.custom_url = 'https://newer.example/v1';
+    ctx.chatCompletionSettings.custom_model = 'model-newer';
+    gate.resolve();
+    await settle();
+    await settle();
+
+    assert.equal(ctx.chatCompletionSettings.custom_url, 'https://newer.example/v1');
+    assert.equal(ctx.chatCompletionSettings.custom_model, 'model-newer');
+    assert.equal(relaySyncCalls.length, 0);
+    assert.ok(statusCalls > statusBefore, 'stale prepare snapshot triggers a fresh status refresh');
+});
+
+test('relay-sync settings_changed drops stale sync and release snapshots when settings changed in flight', async () => {
+    resetAll();
+    const gate = makeDeferred();
+    queryFixtures.status = relayStatus(['responses']);
+    queryFixtures.apply = {
+        status: 'prepared',
+        model: 'model-b',
+        face: 'responses',
+        base_url: RESPONSES_RELAY_BASE,
+    };
+    queryFixtures.relaySyncDeferred = gate.promise;
+    queryFixtures.relaySyncStatus = 422;
+    queryFixtures.relaySync = {
+        error: {
+            code: 'invalid_request',
+            message: 'settings changed',
+            settings_changed: true,
+            current_custom_url: 'https://third-party.example/v1',
+            current_custom_model: 'model-other',
+        },
+    };
+    queryFixtures.release = {
+        cleared: true,
+        url_cleared: true,
+        current_custom_url: 'https://old-disk.example/v1',
+        current_custom_model: 'old-model',
+    };
+    ctx.chatCompletionSettings.chat_completion_source = 'custom';
+    ctx.chatCompletionSettings.custom_url = 'https://api.apercus.ai/v1';
+    ctx.chatCompletionSettings.custom_model = 'model-a';
+    await mod.refreshStatus();
+    await mod.refreshModels();
+    await settle();
+    const statusBefore = statusCalls;
+    chooseModel('model-b');
+    mod.modelDialogConfirm.click();
+    await settle();
+    assert.equal(fetchEvents.includes('/relay-sync'), true);
+    ctx.chatCompletionSettings.custom_url = 'https://newer.example/v1';
+    ctx.chatCompletionSettings.custom_model = 'model-newer';
+    globalThis.document.nativeInputs.custom_api_url_text.value = 'https://newer.example/v1';
+    globalThis.document.nativeInputs.custom_model_id.value = 'model-newer';
+    gate.resolve();
+    await settle();
+    await settle();
+
+    assert.equal(releaseCalls.length, 1);
+    assert.equal(ctx.chatCompletionSettings.custom_url, 'https://newer.example/v1');
+    assert.equal(ctx.chatCompletionSettings.custom_model, 'model-newer');
+    assert.equal(globalThis.document.nativeInputs.custom_api_url_text.value, 'https://newer.example/v1');
+    assert.equal(globalThis.document.nativeInputs.custom_model_id.value, 'model-newer');
+    assert.ok(statusCalls > statusBefore, 'stale sync snapshot triggers a fresh status refresh');
+});
+
+test('cancelled prepare detects post-clear drift when release returns non-empty URL after url_cleared', async () => {
+    resetAll();
+    queryFixtures.status = relayStatus(['responses']);
+    queryFixtures.apply = {
+        status: 'prepared',
+        model: 'model-b',
+        face: 'responses',
+        base_url: RESPONSES_RELAY_BASE,
+    };
+    queryFixtures.applyHandler = (requested) => (requested.model === 'model-a'
+        ? { body: { status: 'applied', model: 'model-a' } }
+        : null);
+    queryFixtures.release = {
+        cleared: true,
+        url_cleared: true,
+        current_custom_url: 'https://third-party.example/v1',
+        current_custom_model: 'model-other',
+    };
+    const gate = {};
+    gate.promise = new Promise((resolve) => { gate.resolve = resolve; });
+    queryFixtures.applyDeferred = gate.promise;
+    ctx.chatCompletionSettings.chat_completion_source = 'custom';
+    ctx.chatCompletionSettings.custom_url = 'https://api.apercus.ai/v1';
+    ctx.chatCompletionSettings.custom_model = 'model-a';
+    await mod.refreshStatus();
+    await mod.refreshModels();
+    await settle();
+    chooseModel('model-b');
+    mod.modelDialogConfirm.click();
+    await settle();
+    mod.modelDialogCancel.click();
+    gate.resolve();
+    await settle();
+    await settle();
+
+    assert.equal(releaseCalls.length, 1);
+    assert.equal(applyCalls.length, 1, 'must not restore old snapshot over post-clear third-party settings');
+    assert.equal(ctx.chatCompletionSettings.custom_url, 'https://third-party.example/v1');
+    assert.equal(ctx.chatCompletionSettings.custom_model, 'model-other');
+    assert.ok(lastToast('warning').message.includes('其他页面已修改 Custom 设置'));
+});
+
+test('relay login-invalid honors post-clear third-party release snapshot', async () => {
+    resetAll();
+    queryFixtures.status = relayStatus(['responses']);
+    queryFixtures.applyStatus = 409;
+    queryFixtures.apply = {
+        error: { code: 'not_connected', message: '登录已失效，请重新连接。' },
+    };
+    queryFixtures.release = {
+        cleared: true,
+        url_cleared: true,
+        current_custom_url: 'https://third-party.example/v1',
+        current_custom_model: 'model-other',
+    };
+    ctx.chatCompletionSettings.chat_completion_source = 'custom';
+    ctx.chatCompletionSettings.custom_url = 'https://api.apercus.ai/v1';
+    ctx.chatCompletionSettings.custom_model = 'model-a';
+    await mod.refreshStatus();
+    await mod.refreshModels();
+    await settle();
+    chooseModel('model-b');
+    mod.modelDialogConfirm.click();
+    await settle();
+    await settle();
+
+    assert.equal(releaseCalls.length, 1);
+    assert.equal(ctx.chatCompletionSettings.custom_url, 'https://third-party.example/v1');
+    assert.equal(ctx.chatCompletionSettings.custom_model, 'model-other');
+});
+
+test('non-chat prepare snapshot mismatch refuses to persist stale settings', async () => {
+    resetAll();
+    queryFixtures.status = relayStatus(['responses']);
+    queryFixtures.apply = {
+        status: 'prepared',
+        model: 'model-b',
+        face: 'responses',
+        base_url: RESPONSES_RELAY_BASE,
+    };
+    queryFixtures.applySettingsSnapshot = { custom_url: '', custom_model: 'model-other' };
+    ctx.chatCompletionSettings.chat_completion_source = 'custom';
+    ctx.chatCompletionSettings.custom_url = 'https://api.apercus.ai/v1';
+    ctx.chatCompletionSettings.custom_model = 'model-a';
+    await mod.refreshStatus();
+    await mod.refreshModels();
+    await settle();
+    chooseModel('model-b');
+    mod.modelDialogConfirm.click();
+    await settle();
+    await settle();
+
+    assert.equal(applyCalls.length, 1);
+    assert.equal(releaseCalls.length, 1, 'mismatched prepare snapshot cleans pending');
+    assert.equal(releaseCalls[0].pending_only, true);
+    assert.equal(releaseCalls[0].attempt_id, applyCalls[0].attempt_id);
+    assert.equal(relaySyncCalls.length, 0, 'must not persist or sync stale relay settings');
+    // release 响应没有新鲜快照时保留当前内存设置，不写回 prepare 旧快照。
+    assert.equal(ctx.chatCompletionSettings.custom_url, 'https://api.apercus.ai/v1');
+    assert.equal(ctx.chatCompletionSettings.custom_model, 'model-a');
+    assert.ok(lastToast('warning').message.includes('服务器检测到 Custom 设置已被其他页面修改'));
+});
+
+test('non-chat prepare settings_changed error aligns disk snapshot without writing pending', async () => {
+    resetAll();
+    queryFixtures.status = relayStatus(['responses']);
+    queryFixtures.applyStatus = 422;
+    queryFixtures.apply = {
+        error: {
+            code: 'invalid_request',
+            message: '酒馆 Custom 设置已被其他页面修改，本次模型接入未应用。',
+            settings_changed: true,
+            current_custom_url: 'https://third-party.example/v1',
+            current_custom_model: 'model-other',
+        },
+    };
+    ctx.chatCompletionSettings.chat_completion_source = 'custom';
+    ctx.chatCompletionSettings.custom_url = 'https://api.apercus.ai/v1';
+    ctx.chatCompletionSettings.custom_model = 'model-a';
+    await mod.refreshStatus();
+    await mod.refreshModels();
+    await settle();
+    chooseModel('model-b');
+    mod.modelDialogConfirm.click();
+    await settle();
+    await settle();
+
+    assert.equal(applyCalls.length, 1);
+    assert.equal(releaseCalls.length, 0);
+    assert.equal(ctx.chatCompletionSettings.custom_url, 'https://third-party.example/v1');
+    assert.equal(ctx.chatCompletionSettings.custom_model, 'model-other');
+    assert.ok(lastToast('warning').message.includes('服务器检测到 Custom 设置已变更'));
+});
+
+test('preset-before hook releases chat key when switching from gateway base to a relay target', async () => {
+    resetAll();
+    const listeners = ctx._listeners.oai_preset_changed_before || [];
+    assert.ok(listeners.length >= 1);
+    ctx.chatCompletionSettings.custom_url = 'https://api.apercus.ai/v1';
+    ctx.chatCompletionSettings.custom_model = 'model-a';
+    await listeners[listeners.length - 1]({
+        preset: { custom_url: RESPONSES_RELAY_BASE },
+        settings: { bind_preset_to_connection: true },
+        settingsToUpdate: { custom_url: ['#custom_api_url_text', 'custom_url', false, true] },
+        presetName: 'Preset Relay',
+    });
+    assert.equal(releaseCalls.length, 1);
+    assert.deepEqual(releaseCalls[0], {});
+
+    releaseCalls.length = 0;
+    ctx.chatCompletionSettings.custom_url = RESPONSES_RELAY_BASE;
+    await listeners[listeners.length - 1]({
+        preset: { custom_url: RESPONSES_RELAY_BASE },
+        settings: { bind_preset_to_connection: true },
+        settingsToUpdate: { custom_url: ['#custom_api_url_text', 'custom_url', false, true] },
+        presetName: 'Preset Relay Same',
+    });
+    assert.equal(releaseCalls.length, 0, 'same relay target does not clean the active credential');
+});
+
+test('generation pre-check cleans stale relay credential only when relay runtime is not listening', async () => {
+    resetAll();
+    queryFixtures.status = relayStatus([], false);
+    await mod.refreshStatus();
+    await settle();
+    ctx.chatCompletionSettings.custom_url = RESPONSES_RELAY_BASE;
+    ctx.chatCompletionSettings.custom_model = 'model-b';
+    const data = makeGenerateData({ custom_url: RESPONSES_RELAY_BASE });
+    await inject(data);
+    assert.equal(releaseCalls.length, 1);
+    assert.equal(data.custom_include_body, '');
+
+    // eligibility 过滤（例如存在非插件 Custom 条目）也会让 faces 为空，但运行时
+    // 仍在监听，活跃 relay 凭据不得被生成前检查删除。
+    resetAll();
+    queryFixtures.status = relayStatus([], true);
+    await mod.refreshStatus();
+    await settle();
+    ctx.chatCompletionSettings.custom_url = RESPONSES_RELAY_BASE;
+    ctx.chatCompletionSettings.custom_model = 'model-b';
+    const filteredData = makeGenerateData({ custom_url: RESPONSES_RELAY_BASE });
+    await inject(filteredData);
+    assert.equal(releaseCalls.length, 0, 'eligibility-filtered faces must not delete active credential');
+
+    resetAll();
+    queryFixtures.status = relayStatus(['responses']);
+    await mod.refreshStatus();
+    await settle();
+    ctx.chatCompletionSettings.custom_url = RESPONSES_RELAY_BASE;
+    ctx.chatCompletionSettings.custom_model = 'model-b';
+    const activeData = makeGenerateData({ custom_url: RESPONSES_RELAY_BASE });
+    await inject(activeData);
+    assert.equal(releaseCalls.length, 0, 'active relay target keeps its credential');
+});
+
+test('chat apply invalid response honors post-clear release drift instead of restoring old snapshot', async () => {
+    resetAll();
+    queryFixtures.applyStatus = 200;
+    queryFixtures.apply = {
+        status: 'prepared',
+        model: 'model-a',
+        face: 'responses',
+        base_url: RESPONSES_RELAY_BASE,
+    };
+    queryFixtures.release = {
+        cleared: true,
+        url_cleared: true,
+        current_custom_url: 'https://third-party.example/v1',
+        current_custom_model: 'model-other',
+    };
+    ctx.chatCompletionSettings.chat_completion_source = 'custom';
+    ctx.chatCompletionSettings.custom_url = 'https://api.apercus.ai/v1';
+    ctx.chatCompletionSettings.custom_model = 'model-a';
+    await mod.refreshStatus();
+    await mod.refreshModels();
+    await settle();
+
+    chooseModel('model-a');
+    mod.modelDialogConfirm.click();
+    await settle();
+    await settle();
+
+    assert.equal(applyCalls.length, 1, 'must not restore the old chat snapshot over drifted disk settings');
+    assert.equal(releaseCalls.length, 1);
+    assert.equal(ctx.chatCompletionSettings.custom_url, 'https://third-party.example/v1');
+    assert.equal(ctx.chatCompletionSettings.custom_model, 'model-other');
+    assert.equal(globalThis.document.nativeInputs.custom_api_url_text.value, 'https://third-party.example/v1');
+    assert.ok(lastToast('error').message.includes('其他页面已修改 Custom 设置'));
+});
+
+test('relay-sync failure honors post-clear release drift instead of restoring old snapshot', async () => {
+    resetAll();
+    queryFixtures.status = relayStatus(['responses']);
+    queryFixtures.apply = {
+        status: 'prepared',
+        model: 'model-b',
+        face: 'responses',
+        base_url: RESPONSES_RELAY_BASE,
+    };
+    queryFixtures.relaySyncStatus = 502;
+    queryFixtures.relaySync = {
+        error: { code: 'upstream_unavailable', message: 'sync failed' },
+    };
+    queryFixtures.release = {
+        cleared: true,
+        url_cleared: true,
+        current_custom_url: 'https://third-party.example/v1',
+        current_custom_model: 'model-other',
+    };
+    ctx.chatCompletionSettings.chat_completion_source = 'custom';
+    ctx.chatCompletionSettings.custom_url = 'https://api.apercus.ai/v1';
+    ctx.chatCompletionSettings.custom_model = 'model-a';
+    await mod.refreshStatus();
+    await mod.refreshModels();
+    await settle();
+
+    chooseModel('model-b');
+    mod.modelDialogConfirm.click();
+    await settle();
+    await settle();
+
+    assert.equal(relaySyncCalls.length, 1);
+    assert.equal(releaseCalls.length, 1);
+    assert.equal(applyCalls.length, 1, 'must not restore the old snapshot over drifted disk settings');
+    assert.equal(ctx.chatCompletionSettings.custom_url, 'https://third-party.example/v1');
+    assert.equal(ctx.chatCompletionSettings.custom_model, 'model-other');
+    assert.equal(globalThis.document.nativeInputs.custom_api_url_text.value, 'https://third-party.example/v1');
+    assert.ok(lastToast('error').message.includes('其他页面已修改 Custom 设置'));
+});
+
+test('chat key restoration applies release snapshot on post-clear drift', async () => {
+    resetAll();
+    queryFixtures.status = relayStatus(['responses']);
+    queryFixtures.apply = {
+        status: 'prepared',
+        model: 'model-b',
+        face: 'responses',
+        base_url: RESPONSES_RELAY_BASE,
+    };
+    queryFixtures.applyHandler = (requested) => {
+        if (requested.model === 'model-a') {
+            ctx.chatCompletionSettings.custom_url = 'https://third-party.example/v1';
+            queryFixtures.release = {
+                cleared: true,
+                url_cleared: true,
+                current_custom_url: 'https://third-party.example/v2',
+                current_custom_model: 'model-x',
+            };
+            return { body: { status: 'applied', model: 'model-a' } };
+        }
+        return null;
+    };
+    queryFixtures.release = {
+        cleared: true,
+        url_cleared: false,
+        current_custom_url: 'https://api.apercus.ai/v1',
+        current_custom_model: 'model-a',
+    };
+    const gate = {};
+    gate.promise = new Promise((resolve) => { gate.resolve = resolve; });
+    queryFixtures.applyDeferred = gate.promise;
+    ctx.chatCompletionSettings.chat_completion_source = 'custom';
+    ctx.chatCompletionSettings.custom_url = 'https://api.apercus.ai/v1';
+    ctx.chatCompletionSettings.custom_model = 'model-a';
+    await mod.refreshStatus();
+    await mod.refreshModels();
+    await settle();
+    chooseModel('model-b');
+    mod.modelDialogConfirm.click();
+    await settle();
+    mod.modelDialogCancel.click();
+    gate.resolve();
+    await settle();
+    await settle();
+    await settle();
+
+    assert.equal(applyCalls.length, 2);
+    assert.equal(releaseCalls.length, 2);
+    assert.equal(releaseCalls[1].attempt_id, applyCalls[1].attempt_id);
+    assert.equal(ctx.chatCompletionSettings.custom_url, 'https://third-party.example/v2');
+    assert.equal(ctx.chatCompletionSettings.custom_model, 'model-x');
+    assert.equal(globalThis.document.nativeInputs.custom_api_url_text.value, 'https://third-party.example/v2');
+    assert.equal(globalThis.document.nativeInputs.custom_model_id.value, 'model-x');
+});
+
+test('non-chat prepare snapshot mismatch uses pending-only cleanup and prefers release snapshot', async () => {
+    resetAll();
+    queryFixtures.status = relayStatus(['responses']);
+    queryFixtures.apply = {
+        status: 'prepared',
+        model: 'model-b',
+        face: 'responses',
+        base_url: RESPONSES_RELAY_BASE,
+    };
+    queryFixtures.applySettingsSnapshot = { custom_url: '', custom_model: 'model-other' };
+    queryFixtures.release = {
+        cleared: true,
+        pending_only: true,
+        current_custom_url: '',
+        current_custom_model: 'model-latest',
+    };
+    ctx.chatCompletionSettings.chat_completion_source = 'custom';
+    ctx.chatCompletionSettings.custom_url = 'https://api.apercus.ai/v1';
+    ctx.chatCompletionSettings.custom_model = 'model-a';
+    await mod.refreshStatus();
+    await mod.refreshModels();
+    await settle();
+    chooseModel('model-b');
+    mod.modelDialogConfirm.click();
+    await settle();
+    await settle();
+
+    assert.equal(applyCalls.length, 1);
+    assert.equal(releaseCalls.length, 1);
+    assert.equal(releaseCalls[0].pending_only, true);
+    assert.equal(releaseCalls[0].attempt_id, applyCalls[0].attempt_id);
+    assert.equal(relaySyncCalls.length, 0);
+    assert.equal(ctx.chatCompletionSettings.custom_url, '');
+    assert.equal(ctx.chatCompletionSettings.custom_model, 'model-latest');
+    assert.equal(globalThis.document.nativeInputs.custom_model_id.value, 'model-latest');
+});
+
+test('non-chat prepare snapshot mismatch falls back to full cleanup when pending-only fails', async () => {
+    resetAll();
+    queryFixtures.status = relayStatus(['responses']);
+    queryFixtures.apply = {
+        status: 'prepared',
+        model: 'model-b',
+        face: 'responses',
+        base_url: RESPONSES_RELAY_BASE,
+    };
+    queryFixtures.applySettingsSnapshot = { custom_url: '', custom_model: 'model-other' };
+    queryFixtures.releaseQueue = [
+        { status: 200, body: { cleared: false, reason: 'pending_has_credential' } },
+        {
+            status: 200,
+            body: {
+                cleared: true,
+                current_custom_url: '',
+                current_custom_model: 'model-latest',
+            },
+        },
+    ];
+    ctx.chatCompletionSettings.chat_completion_source = 'custom';
+    ctx.chatCompletionSettings.custom_url = 'https://api.apercus.ai/v1';
+    ctx.chatCompletionSettings.custom_model = 'model-a';
+    await mod.refreshStatus();
+    await mod.refreshModels();
+    await settle();
+    chooseModel('model-b');
+    mod.modelDialogConfirm.click();
+    await settle();
+    await settle();
+
+    assert.equal(applyCalls.length, 1);
+    assert.equal(releaseCalls.length, 2);
+    assert.equal(releaseCalls[0].pending_only, true);
+    assert.equal(releaseCalls[0].attempt_id, applyCalls[0].attempt_id);
+    assert.equal(releaseCalls[1].pending_only, undefined);
+    assert.equal(releaseCalls[1].attempt_id, applyCalls[0].attempt_id);
+    assert.equal(relaySyncCalls.length, 0);
+    assert.equal(ctx.chatCompletionSettings.custom_url, '');
+    assert.equal(ctx.chatCompletionSettings.custom_model, 'model-latest');
+});
+
+test('relay prepare login-invalid is fenced by attempt_id and skips cleanup when superseded', async () => {
+    resetAll();
+    queryFixtures.status = relayStatus(['responses']);
+    queryFixtures.applyStatus = 409;
+    queryFixtures.apply = {
+        error: { code: 'not_connected', message: '登录已失效，请重新连接。' },
+    };
+    queryFixtures.release = { cleared: false, reason: 'superseded' };
+    ctx.chatCompletionSettings.chat_completion_source = 'custom';
+    ctx.chatCompletionSettings.custom_url = 'https://third-party.example/v1';
+    ctx.chatCompletionSettings.custom_model = 'model-other';
+    await mod.refreshStatus();
+    await mod.refreshModels();
+    await settle();
+    chooseModel('model-b');
+    mod.modelDialogConfirm.click();
+    await settle();
+    await settle();
+
+    assert.equal(applyCalls.length, 1);
+    assert.equal(releaseCalls.length, 1);
+    assert.equal(releaseCalls[0].attempt_id, applyCalls[0].attempt_id);
+    assert.equal(releaseCalls[0].auth_generation, TEST_GENERATION_A);
+    assert.equal(ctx.chatCompletionSettings.custom_url, 'https://third-party.example/v1');
+    assert.equal(ctx.chatCompletionSettings.custom_model, 'model-other');
+    assert.ok(lastToast('error').message.includes('已被新的接入接管'));
+});
+
+test('chat apply login-invalid is fenced by attempt_id and skips cleanup when superseded', async () => {
+    resetAll();
+    queryFixtures.applyStatus = 409;
+    queryFixtures.apply = {
+        error: { code: 'not_connected', message: '登录已失效，请重新连接。' },
+    };
+    queryFixtures.release = { cleared: false, reason: 'superseded' };
+    ctx.chatCompletionSettings.chat_completion_source = 'custom';
+    ctx.chatCompletionSettings.custom_url = 'https://api.apercus.ai/v1';
+    ctx.chatCompletionSettings.custom_model = 'model-a';
+    await mod.refreshStatus();
+    await mod.refreshModels();
+    await settle();
+    chooseModel('model-a');
+    mod.modelDialogConfirm.click();
+    await settle();
+    await settle();
+
+    assert.equal(applyCalls.length, 1);
+    assert.equal(releaseCalls.length, 1);
+    assert.equal(releaseCalls[0].attempt_id, applyCalls[0].attempt_id);
+    assert.equal(ctx.chatCompletionSettings.custom_url, 'https://api.apercus.ai/v1');
+    assert.equal(ctx.chatCompletionSettings.custom_model, 'model-a');
+    assert.ok(lastToast('error').message.includes('已被新的接入接管'));
+});
+
+test('relay mode restore after chat apply failure honors release drift instead of blanking newer settings', async () => {
+    resetAll();
+    queryFixtures.status = relayStatus(['responses']);
+    ctx.chatCompletionSettings.chat_completion_source = 'custom';
+    ctx.chatCompletionSettings.custom_url = RESPONSES_RELAY_BASE;
+    ctx.chatCompletionSettings.custom_model = 'model-b';
+    await mod.refreshStatus();
+    await mod.refreshModels();
+    await settle();
+    queryFixtures.applyHandler = (requested, count) => {
+        if (count === 1) {
+            assert.equal(requested.model, 'model-a');
+            return {
+                status: 502,
+                body: { error: { code: 'custom_source_write_failed', message: '写网关 key 失败' } },
+            };
+        }
+        assert.equal(requested.model, 'model-b');
+        return {
+            status: 200,
+            body: {
+                status: 'prepared',
+                model: 'model-b',
+                face: 'responses',
+                base_url: RESPONSES_RELAY_BASE,
+                attempt_id: requested.attempt_id,
+            },
+        };
+    };
+    queryFixtures.relaySyncStatus = 502;
+    queryFixtures.relaySync = {
+        error: { code: 'upstream_unavailable', message: 'sync failed' },
+    };
+    queryFixtures.release = {
+        cleared: true,
+        url_cleared: false,
+        current_custom_url: 'https://third-party.example/v1',
+        current_custom_model: 'model-other',
+    };
+    chooseModel('model-a');
+    mod.modelDialogConfirm.click();
+    await settle();
+    await settle();
+
+    assert.equal(applyCalls.length, 2);
+    assert.equal(relaySyncCalls.length, 1);
+    assert.equal(releaseCalls.length, 1);
+    assert.equal(ctx.chatCompletionSettings.custom_url, 'https://third-party.example/v1');
+    assert.equal(ctx.chatCompletionSettings.custom_model, 'model-other');
+    assert.ok(lastToast('error').message.includes('其他页面已修改 Custom 设置'));
+});
+
+test('status-driven relay-sync is suppressed while an apply flow is in flight', async () => {
+    resetAll();
+    if (mod.modelDialog.open) mod.modelDialog.close();
+    queryFixtures.status = relayStatus(['responses']);
+    queryFixtures.apply = {
+        status: 'prepared',
+        model: 'model-b',
+        face: 'responses',
+        base_url: RESPONSES_RELAY_BASE,
+    };
+    ctx.chatCompletionSettings.custom_url = RESPONSES_RELAY_BASE;
+    ctx.chatCompletionSettings.custom_model = 'model-b';
+    await mod.refreshStatus();
+    await mod.refreshModels();
+    await settle();
+    assert.equal(relaySyncCalls.length, 1);
+    relaySyncCalls.length = 0;
+
+    const gate = {};
+    gate.promise = new Promise((resolve) => { gate.resolve = resolve; });
+    queryFixtures.applyDeferred = gate.promise;
+    chooseModel('model-b');
+    mod.modelDialogConfirm.click();
+    await settle();
+    assert.equal(applyCalls.length, 1, 'apply prepare is in flight');
+
+    await mod.refreshStatus();
+    await settle();
+    assert.equal(relaySyncCalls.length, 0, 'status refresh must not steal the in-flight apply attempt');
+
+    gate.resolve();
+    await settle();
+    await settle();
+    assert.equal(relaySyncCalls.length, 1);
+    assert.equal(relaySyncCalls[0].attempt_id, applyCalls[0].attempt_id);
+    assert.equal(ctx.chatCompletionSettings.custom_url, RESPONSES_RELAY_BASE);
+    assert.equal(ctx.chatCompletionSettings.custom_model, 'model-b');
+});
+
+test('apply waits for an in-flight status-driven relay-sync before preparing', async () => {
+    resetAll();
+    if (mod.modelDialog.open) mod.modelDialog.close();
+    queryFixtures.status = relayStatus(['responses']);
+    queryFixtures.apply = {
+        status: 'prepared',
+        model: 'model-b',
+        face: 'responses',
+        base_url: RESPONSES_RELAY_BASE,
+    };
+    ctx.chatCompletionSettings.custom_url = RESPONSES_RELAY_BASE;
+    ctx.chatCompletionSettings.custom_model = 'model-b';
+    const gate = {};
+    gate.promise = new Promise((resolve) => { gate.resolve = resolve; });
+    queryFixtures.relaySyncDeferred = gate.promise;
+    await mod.refreshStatus();
+    await mod.refreshModels();
+    await settle();
+    assert.equal(relaySyncCalls.length, 0, 'status relay-sync is in flight');
+
+    chooseModel('model-b');
+    mod.modelDialogConfirm.click();
+    await settle();
+    assert.equal(applyCalls.length, 0, 'apply must wait for in-flight status relay-sync');
+
+    gate.resolve();
+    await settle();
+    await settle();
+    await settle();
+    assert.equal(relaySyncCalls.length, 2);
+    assert.deepEqual(relaySyncCalls[0], {});
+    assert.equal(relaySyncCalls[1].attempt_id, applyCalls[0].attempt_id);
+    assert.equal(ctx.chatCompletionSettings.custom_model, 'model-b');
+});
+
+test('relay apply model drift after persist releases the attempt and aligns to disk snapshot', async () => {
+    resetAll();
+    if (mod.modelDialog.open) mod.modelDialog.close();
+    queryFixtures.status = relayStatus(['responses']);
+    queryFixtures.apply = {
+        status: 'prepared',
+        model: 'model-b',
+        face: 'responses',
+        base_url: RESPONSES_RELAY_BASE,
+    };
+    queryFixtures.release = {
+        cleared: true,
+        url_cleared: true,
+        current_custom_url: '',
+        current_custom_model: 'model-other',
+    };
+    await mod.refreshStatus();
+    await mod.refreshModels();
+    await settle();
+    const gate = {};
+    gate.promise = new Promise((resolve) => { gate.resolve = resolve; });
+    queryFixtures.saveGate = gate.promise;
+    chooseModel('model-b');
+    mod.modelDialogConfirm.click();
+    await settle();
+    assert.ok(saveEvents.includes('save'), 'persist must be in flight');
+    ctx.chatCompletionSettings.custom_model = 'model-other';
+    gate.resolve();
+    await settle();
+    await settle();
+    await settle();
+
+    assert.equal(applyCalls.length, 1);
+    assert.equal(relaySyncCalls.length, 0, 'must not sync after model drift');
+    assert.equal(releaseCalls.length, 1);
+    assert.equal(releaseCalls[0].attempt_id, applyCalls[0].attempt_id);
+    assert.equal(ctx.chatCompletionSettings.custom_url, '');
+    assert.equal(ctx.chatCompletionSettings.custom_model, 'model-other');
+    assert.ok(lastToast('warning').message.includes('其他页面已修改 Custom 设置'));
+});
+
+test('relay apply model drift during relay-sync releases the attempt and aligns to disk snapshot', async () => {
+    resetAll();
+    if (mod.modelDialog.open) mod.modelDialog.close();
+    queryFixtures.status = relayStatus(['responses']);
+    queryFixtures.apply = {
+        status: 'prepared',
+        model: 'model-b',
+        face: 'responses',
+        base_url: RESPONSES_RELAY_BASE,
+    };
+    queryFixtures.release = {
+        cleared: true,
+        url_cleared: true,
+        current_custom_url: '',
+        current_custom_model: 'model-other',
+    };
+    await mod.refreshStatus();
+    await mod.refreshModels();
+    await settle();
+    const gate = {};
+    gate.promise = new Promise((resolve) => { gate.resolve = resolve; });
+    queryFixtures.relaySyncDeferred = gate.promise;
+    chooseModel('model-b');
+    mod.modelDialogConfirm.click();
+    await settle();
+    assert.equal(applyCalls.length, 1);
+    assert.equal(relaySyncCalls.length, 0, 'relay-sync is in flight');
+    ctx.chatCompletionSettings.custom_model = 'model-other';
+    gate.resolve();
+    await settle();
+    await settle();
+    await settle();
+
+    assert.equal(relaySyncCalls.length, 1);
+    assert.equal(releaseCalls.length, 1);
+    assert.equal(releaseCalls[0].attempt_id, applyCalls[0].attempt_id);
+    assert.equal(ctx.chatCompletionSettings.custom_url, '');
+    assert.equal(ctx.chatCompletionSettings.custom_model, 'model-other');
+    assert.ok(lastToast('warning').message.includes('其他页面已修改 Custom 设置'));
+});
+
+test('restore prepare settings_snapshot mismatch cancels pending only and aligns to disk', async () => {
+    resetAll();
+    if (mod.modelDialog.open) mod.modelDialog.close();
+    queryFixtures.status = relayStatus(['responses']);
+    ctx.chatCompletionSettings.chat_completion_source = 'custom';
+    ctx.chatCompletionSettings.custom_url = RESPONSES_RELAY_BASE;
+    ctx.chatCompletionSettings.custom_model = 'model-b';
+    await mod.refreshStatus();
+    await mod.refreshModels();
+    await settle();
+    relaySyncCalls.length = 0;
+    queryFixtures.applyHandler = (requested, count) => {
+        if (count === 1) {
+            assert.equal(requested.model, 'model-a');
+            return {
+                status: 502,
+                body: { error: { code: 'custom_source_write_failed', message: '写网关 key 失败' } },
+            };
+        }
+        assert.equal(requested.model, 'model-b');
+        return {
+            status: 200,
+            body: {
+                status: 'prepared',
+                model: 'model-b',
+                face: 'responses',
+                base_url: RESPONSES_RELAY_BASE,
+                attempt_id: requested.attempt_id,
+                settings_snapshot: {
+                    custom_url: 'https://api.apercus.ai/v1',
+                    custom_model: 'model-other',
+                },
+            },
+        };
+    };
+    queryFixtures.release = {
+        cleared: true,
+        pending_only: true,
+        current_custom_url: 'https://api.apercus.ai/v1',
+        current_custom_model: 'model-other',
+    };
+    chooseModel('model-a');
+    mod.modelDialogConfirm.click();
+    await settle();
+    await settle();
+    await settle();
+
+    assert.equal(applyCalls.length, 2);
+    assert.equal(releaseCalls.length, 1);
+    assert.equal(releaseCalls[0].pending_only, true);
+    assert.equal(releaseCalls[0].attempt_id, applyCalls[1].attempt_id);
+    assert.equal(relaySyncCalls.length, 0, 'must not persist/sync stale restore settings');
+    assert.equal(ctx.chatCompletionSettings.custom_url, 'https://api.apercus.ai/v1');
+    assert.equal(ctx.chatCompletionSettings.custom_model, 'model-other');
+    assert.ok(lastToast('error').message.includes('其他页面已修改 Custom 设置'));
+});
+
+test('status-triggered relay-sync applies fresh URL field independently when only model changed in flight', async () => {
+    resetAll();
+    if (mod.modelDialog.open) mod.modelDialog.close();
+    const syncGate = makeDeferred();
+    queryFixtures.status = relayStatus(['responses']);
+    queryFixtures.relaySyncStatus = 422;
+    queryFixtures.relaySyncDeferred = syncGate.promise;
+    queryFixtures.relaySync = {
+        error: {
+            code: 'invalid_request',
+            message: 'settings changed',
+            settings_changed: true,
+            current_custom_url: 'https://third-party.example/v1',
+            current_custom_model: 'model-other',
+        },
+    };
+    ctx.chatCompletionSettings.custom_url = RESPONSES_RELAY_BASE;
+    ctx.chatCompletionSettings.custom_model = 'model-b';
+    await mod.refreshStatus();
+    await settle();
+    assert.equal(fetchEvents.includes('/relay-sync'), true);
+    const statusCallsBefore = statusCalls;
+
+    // 用户只改了 model，URL 仍是发起请求时的值：URL 应对齐到服务器快照，
+    // 用户改过的 model 必须保留。
+    ctx.chatCompletionSettings.custom_model = 'model-newer';
+    globalThis.document.nativeInputs.custom_model_id.value = 'model-newer';
+    syncGate.resolve();
+    await settle();
+    await settle();
+
+    assert.equal(ctx.chatCompletionSettings.custom_url, 'https://third-party.example/v1');
+    assert.equal(ctx.chatCompletionSettings.custom_model, 'model-newer');
+    assert.equal(globalThis.document.nativeInputs.custom_api_url_text.value,
+        'https://third-party.example/v1');
+    assert.equal(globalThis.document.nativeInputs.custom_model_id.value, 'model-newer');
+    assert.ok(statusCalls > statusCallsBefore, 'partial stale snapshot refreshes status');
+});
+
+test('restore prepare mismatch without release snapshot keeps newer memory settings', async () => {
+    resetAll();
+    if (mod.modelDialog.open) mod.modelDialog.close();
+    queryFixtures.status = relayStatus(['responses']);
+    ctx.chatCompletionSettings.chat_completion_source = 'custom';
+    ctx.chatCompletionSettings.custom_url = RESPONSES_RELAY_BASE;
+    ctx.chatCompletionSettings.custom_model = 'model-b';
+    await mod.refreshStatus();
+    await mod.refreshModels();
+    await settle();
+    const releaseGate = makeDeferred();
+    queryFixtures.releaseDeferred = releaseGate.promise;
+    queryFixtures.release = { cleared: true, pending_only: true };
+    queryFixtures.applyHandler = (requested, count) => {
+        if (count === 1) {
+            return {
+                status: 502,
+                body: { error: { code: 'custom_source_write_failed', message: '写网关 key 失败' } },
+            };
+        }
+        return {
+            status: 200,
+            body: {
+                status: 'prepared',
+                model: 'model-b',
+                face: 'responses',
+                base_url: RESPONSES_RELAY_BASE,
+                attempt_id: requested.attempt_id,
+                settings_snapshot: {
+                    custom_url: 'https://third-party.example/v1',
+                    custom_model: 'model-other',
+                },
+            },
+        };
+    };
+    chooseModel('model-a');
+    mod.modelDialogConfirm.click();
+    await settle();
+    await settle();
+    assert.equal(orderLog.includes('/release-start'), true, 'restore cleanup is in flight');
+    ctx.chatCompletionSettings.custom_url = 'https://newer.example/v1';
+    ctx.chatCompletionSettings.custom_model = 'model-newer';
+    globalThis.document.nativeInputs.custom_api_url_text.value = 'https://newer.example/v1';
+    globalThis.document.nativeInputs.custom_model_id.value = 'model-newer';
+    releaseGate.resolve();
+    await settle();
+    await settle();
+    await settle();
+
+    assert.equal(releaseCalls.length, 1);
+    assert.equal(releaseCalls[0].pending_only, true);
+    assert.equal(ctx.chatCompletionSettings.custom_url, 'https://newer.example/v1');
+    assert.equal(ctx.chatCompletionSettings.custom_model, 'model-newer');
+    assert.equal(globalThis.document.nativeInputs.custom_api_url_text.value, 'https://newer.example/v1');
+    assert.equal(globalThis.document.nativeInputs.custom_model_id.value, 'model-newer');
+});
+
+test('login-invalid cleanup does not force-clear a third-party URL changed in flight', async () => {
+    resetAll();
+    if (mod.modelDialog.open) mod.modelDialog.close();
+    queryFixtures.status = relayStatus(['responses']);
+    queryFixtures.applyStatus = 409;
+    queryFixtures.apply = {
+        error: { code: 'not_connected', message: '登录已失效，请重新连接。' },
+    };
+    const releaseGate = makeDeferred();
+    queryFixtures.releaseDeferred = releaseGate.promise;
+    queryFixtures.release = {
+        cleared: true,
+        url_cleared: true,
+        current_custom_url: RESPONSES_RELAY_BASE,
+        current_custom_model: 'model-b',
+    };
+    ctx.chatCompletionSettings.chat_completion_source = 'custom';
+    ctx.chatCompletionSettings.custom_url = 'https://api.apercus.ai/v1';
+    ctx.chatCompletionSettings.custom_model = 'model-a';
+    await mod.refreshStatus();
+    await mod.refreshModels();
+    await settle();
+    chooseModel('model-b');
+    mod.modelDialogConfirm.click();
+    await settle();
+    await settle();
+    assert.equal(orderLog.includes('/release-start'), true, 'login-invalid cleanup is in flight');
+    ctx.chatCompletionSettings.custom_url = 'https://third-party.example/v1';
+    ctx.chatCompletionSettings.custom_model = 'model-user';
+    globalThis.document.nativeInputs.custom_api_url_text.value = 'https://third-party.example/v1';
+    globalThis.document.nativeInputs.custom_model_id.value = 'model-user';
+    releaseGate.resolve();
+    await settle();
+    await settle();
+    await settle();
+
+    assert.equal(releaseCalls.length, 1);
+    assert.equal(releaseCalls[0].attempt_id, applyCalls[0].attempt_id);
+    assert.equal(ctx.chatCompletionSettings.custom_url, 'https://third-party.example/v1');
+    assert.equal(ctx.chatCompletionSettings.custom_model, 'model-user');
+    assert.equal(globalThis.document.nativeInputs.custom_api_url_text.value, 'https://third-party.example/v1');
+    assert.equal(globalThis.document.nativeInputs.custom_model_id.value, 'model-user');
+});
+
+test('relay apply model drift during persist preserves the user model instead of restoring old snapshot', async () => {
+    resetAll();
+    if (mod.modelDialog.open) mod.modelDialog.close();
+    queryFixtures.status = relayStatus(['responses']);
+    queryFixtures.apply = {
+        status: 'prepared',
+        model: 'model-b',
+        face: 'responses',
+        base_url: RESPONSES_RELAY_BASE,
+    };
+    queryFixtures.release = {
+        cleared: true,
+        url_cleared: true,
+        current_custom_url: '',
+        current_custom_model: 'model-b',
+    };
+    await mod.refreshStatus();
+    await mod.refreshModels();
+    await settle();
+    const gate = makeDeferred();
+    queryFixtures.saveGate = gate.promise;
+    chooseModel('model-b');
+    mod.modelDialogConfirm.click();
+    await settle();
+    assert.ok(saveEvents.includes('save'), 'persist must be in flight');
+    ctx.chatCompletionSettings.custom_model = 'model-user';
+    globalThis.document.nativeInputs.custom_model_id.value = 'model-user';
+    gate.resolve();
+    await settle();
+    await settle();
+    await settle();
+
+    assert.equal(applyCalls.length, 1);
+    assert.equal(relaySyncCalls.length, 0, 'must not sync after model drift');
+    assert.equal(releaseCalls.length, 1);
+    assert.equal(releaseCalls[0].attempt_id, applyCalls[0].attempt_id);
+    assert.equal(ctx.chatCompletionSettings.custom_url, '');
+    assert.equal(ctx.chatCompletionSettings.custom_model, 'model-user');
+    assert.equal(globalThis.document.nativeInputs.custom_model_id.value, 'model-user');
+});
+
+test('relay apply model drift during relay-sync preserves the user model', async () => {
+    resetAll();
+    if (mod.modelDialog.open) mod.modelDialog.close();
+    queryFixtures.status = relayStatus(['responses']);
+    queryFixtures.apply = {
+        status: 'prepared',
+        model: 'model-b',
+        face: 'responses',
+        base_url: RESPONSES_RELAY_BASE,
+    };
+    queryFixtures.release = {
+        cleared: true,
+        url_cleared: true,
+        current_custom_url: '',
+        current_custom_model: 'model-b',
+    };
+    await mod.refreshStatus();
+    await mod.refreshModels();
+    await settle();
+    const gate = makeDeferred();
+    queryFixtures.relaySyncDeferred = gate.promise;
+    chooseModel('model-b');
+    mod.modelDialogConfirm.click();
+    await settle();
+    assert.equal(applyCalls.length, 1);
+    assert.equal(relaySyncCalls.length, 0, 'relay-sync is in flight');
+    ctx.chatCompletionSettings.custom_model = 'model-user';
+    globalThis.document.nativeInputs.custom_model_id.value = 'model-user';
+    gate.resolve();
+    await settle();
+    await settle();
+    await settle();
+
+    assert.equal(relaySyncCalls.length, 1);
+    assert.equal(releaseCalls.length, 1);
+    assert.equal(releaseCalls[0].attempt_id, applyCalls[0].attempt_id);
+    assert.equal(ctx.chatCompletionSettings.custom_url, '');
+    assert.equal(ctx.chatCompletionSettings.custom_model, 'model-user');
+    assert.equal(globalThis.document.nativeInputs.custom_model_id.value, 'model-user');
+});
+
+test('non-chat prepare response cannot overwrite settings changed after server snapshot read', async () => {
+    resetAll();
+    if (mod.modelDialog.open) mod.modelDialog.close();
+    queryFixtures.status = relayStatus(['responses']);
+    const gate = makeDeferred();
+    queryFixtures.applyDeferred = gate.promise;
+    queryFixtures.apply = {
+        status: 'prepared',
+        model: 'model-b',
+        face: 'responses',
+        base_url: RESPONSES_RELAY_BASE,
+    };
+    queryFixtures.applySettingsSnapshot = {
+        custom_url: 'https://api.apercus.ai/v1',
+        custom_model: 'model-a',
+    };
+    queryFixtures.release = {
+        cleared: true,
+        pending_only: true,
+        current_custom_url: 'https://api.apercus.ai/v1',
+        current_custom_model: 'model-a',
+    };
+    ctx.chatCompletionSettings.chat_completion_source = 'custom';
+    ctx.chatCompletionSettings.custom_url = 'https://api.apercus.ai/v1';
+    ctx.chatCompletionSettings.custom_model = 'model-a';
+    await mod.refreshStatus();
+    await mod.refreshModels();
+    await settle();
+    chooseModel('model-b');
+    mod.modelDialogConfirm.click();
+    await settle();
+    assert.equal(applyCalls.length, 1);
+    ctx.chatCompletionSettings.custom_url = 'https://newer.example/v1';
+    ctx.chatCompletionSettings.custom_model = 'model-newer';
+    globalThis.document.nativeInputs.custom_api_url_text.value = 'https://newer.example/v1';
+    globalThis.document.nativeInputs.custom_model_id.value = 'model-newer';
+    gate.resolve();
+    await settle();
+    await settle();
+    await settle();
+
+    assert.equal(applyCalls.length, 1);
+    assert.equal(releaseCalls.length, 1);
+    assert.equal(releaseCalls[0].pending_only, true);
+    assert.equal(releaseCalls[0].attempt_id, applyCalls[0].attempt_id);
+    assert.equal(relaySyncCalls.length, 0);
+    assert.equal(ctx.chatCompletionSettings.custom_url, 'https://newer.example/v1');
+    assert.equal(ctx.chatCompletionSettings.custom_model, 'model-newer');
+    assert.equal(globalThis.document.nativeInputs.custom_api_url_text.value, 'https://newer.example/v1');
+    assert.equal(globalThis.document.nativeInputs.custom_model_id.value, 'model-newer');
+    assert.ok(lastToast('warning').message.includes('本页 Custom 设置'));
+    assert.equal(lastToast('warning').message.includes('其他页面'), false);
+});
+
+test('login-invalid cleanup without safe snapshot does not force-clear current settings', async () => {
+    resetAll();
+    if (mod.modelDialog.open) mod.modelDialog.close();
+    queryFixtures.status = relayStatus(['responses']);
+    queryFixtures.applyStatus = 409;
+    queryFixtures.apply = {
+        error: { code: 'not_connected', message: '登录已失效，请重新连接。' },
+    };
+    queryFixtures.release = { cleared: true, url_cleared: true };
+    ctx.chatCompletionSettings.chat_completion_source = 'custom';
+    ctx.chatCompletionSettings.custom_url = 'https://third-party.example/v1?token=user';
+    ctx.chatCompletionSettings.custom_model = 'model-user';
+    await mod.refreshStatus();
+    await mod.refreshModels();
+    await settle();
+    const savesBefore = saveCount;
+    chooseModel('model-b');
+    mod.modelDialogConfirm.click();
+    await settle();
+    await settle();
+
+    assert.equal(releaseCalls.length, 1);
+    assert.equal(releaseCalls[0].attempt_id, applyCalls[0].attempt_id);
+    assert.equal(ctx.chatCompletionSettings.custom_url, 'https://third-party.example/v1?token=user');
+    assert.equal(ctx.chatCompletionSettings.custom_model, 'model-user');
+    assert.equal(saveCount, savesBefore, 'must not persist over an unknown disk URL');
+    assert.ok(lastToast('error').message.includes('已保留当前 Custom 设置'));
+});
+
+test('non-chat prepare snapshot mismatch does not fall back to full cleanup on pending_clear_failed', async () => {
+    resetAll();
+    if (mod.modelDialog.open) mod.modelDialog.close();
+    queryFixtures.status = relayStatus(['responses']);
+    queryFixtures.apply = {
+        status: 'prepared',
+        model: 'model-b',
+        face: 'responses',
+        base_url: RESPONSES_RELAY_BASE,
+    };
+    queryFixtures.applySettingsSnapshot = { custom_url: '', custom_model: 'model-other' };
+    queryFixtures.releaseQueue = [
+        { status: 200, body: { cleared: false, reason: 'pending_clear_failed' } },
+        {
+            status: 200,
+            body: {
+                cleared: true,
+                current_custom_url: '',
+                current_custom_model: 'model-latest',
+            },
+        },
+    ];
+    ctx.chatCompletionSettings.chat_completion_source = 'custom';
+    ctx.chatCompletionSettings.custom_url = 'https://api.apercus.ai/v1';
+    ctx.chatCompletionSettings.custom_model = 'model-a';
+    await mod.refreshStatus();
+    await mod.refreshModels();
+    await settle();
+    chooseModel('model-b');
+    mod.modelDialogConfirm.click();
+    await settle();
+    await settle();
+
+    assert.equal(applyCalls.length, 1);
+    assert.equal(releaseCalls.length, 1, 'transient pending failure must not trigger full cleanup');
+    assert.equal(releaseCalls[0].pending_only, true);
+    assert.equal(releaseCalls[0].attempt_id, applyCalls[0].attempt_id);
+    assert.equal(relaySyncCalls.length, 0);
+    assert.equal(ctx.chatCompletionSettings.custom_url, 'https://api.apercus.ai/v1');
+    assert.equal(ctx.chatCompletionSettings.custom_model, 'model-a');
+    assert.ok(lastToast('error').message.includes('pending 清理未确认'));
+});
+
+test('login-invalid cleanup failure preserves settings changed in flight', async () => {
+    resetAll();
+    if (mod.modelDialog.open) mod.modelDialog.close();
+    queryFixtures.status = relayStatus(['responses']);
+    const gate = makeDeferred();
+    queryFixtures.applyDeferred = gate.promise;
+    queryFixtures.applyStatus = 409;
+    queryFixtures.apply = {
+        error: { code: 'not_connected', message: '登录已失效，请重新连接。' },
+    };
+    queryFixtures.release = { cleared: false };
+    ctx.chatCompletionSettings.chat_completion_source = 'custom';
+    ctx.chatCompletionSettings.custom_url = 'https://api.apercus.ai/v1';
+    ctx.chatCompletionSettings.custom_model = 'model-a';
+    await mod.refreshStatus();
+    await mod.refreshModels();
+    await settle();
+    const savesBefore = saveCount;
+    chooseModel('model-b');
+    mod.modelDialogConfirm.click();
+    await settle();
+    assert.equal(applyCalls.length, 1);
+    ctx.chatCompletionSettings.custom_url = 'https://third-party.example/v1';
+    ctx.chatCompletionSettings.custom_model = 'model-user';
+    globalThis.document.nativeInputs.custom_api_url_text.value = 'https://third-party.example/v1';
+    globalThis.document.nativeInputs.custom_model_id.value = 'model-user';
+    gate.resolve();
+    await settle();
+    await settle();
+    await settle();
+
+    assert.equal(releaseCalls.length, 1);
+    assert.equal(releaseCalls[0].attempt_id, applyCalls[0].attempt_id);
+    assert.equal(ctx.chatCompletionSettings.custom_url, 'https://third-party.example/v1');
+    assert.equal(ctx.chatCompletionSettings.custom_model, 'model-user');
+    assert.equal(saveCount, savesBefore, 'must not persist over settings changed in flight');
+    assert.ok(lastToast('error').message.includes('已保留当前 Custom 设置'));
+});
+
+test('login-invalid cleanup reports unconfirmed when clearing settings fails to save', async () => {
+    resetAll();
+    if (mod.modelDialog.open) mod.modelDialog.close();
+    queryFixtures.status = relayStatus(['responses']);
+    queryFixtures.applyStatus = 409;
+    queryFixtures.apply = {
+        error: { code: 'not_connected', message: '登录已失效，请重新连接。' },
+    };
+    queryFixtures.release = {
+        cleared: true,
+        url_cleared: true,
+        current_custom_url: 'https://api.apercus.ai/v1',
+        current_custom_model: 'model-a',
+    };
+    ctx.chatCompletionSettings.chat_completion_source = 'custom';
+    ctx.chatCompletionSettings.custom_url = 'https://api.apercus.ai/v1';
+    ctx.chatCompletionSettings.custom_model = 'model-a';
+    await mod.refreshStatus();
+    await mod.refreshModels();
+    await settle();
+    saveFail = true;
+    chooseModel('model-b');
+    mod.modelDialogConfirm.click();
+    await settle();
+    await settle();
+
+    const errorToast = lastToast('error');
+    assert.ok(errorToast.message.includes('未确认落盘'));
+    assert.equal(errorToast.message.includes('已清空'), false);
+});
+
+
+test('relay restore after release preserves a model changed while release is in flight', async () => {
+    resetAll();
+    if (mod.modelDialog.open) mod.modelDialog.close();
+    queryFixtures.status = relayStatus(['responses']);
+    ctx.chatCompletionSettings.chat_completion_source = 'custom';
+    ctx.chatCompletionSettings.custom_url = RESPONSES_RELAY_BASE;
+    ctx.chatCompletionSettings.custom_model = 'model-b';
+    await mod.refreshStatus();
+    await mod.refreshModels();
+    await settle();
+    const releaseGate = makeDeferred();
+    queryFixtures.releaseDeferred = releaseGate.promise;
+    queryFixtures.release = { cleared: true };
+    relaySyncCalls.length = 0;
+    queryFixtures.applyHandler = (requested, count) => {
+        if (count === 1) {
+            assert.equal(requested.model, 'model-a');
+            return {
+                status: 200,
+                body: {
+                    status: 'prepared',
+                    model: 'model-a',
+                    face: 'responses',
+                    base_url: RESPONSES_RELAY_BASE,
+                    attempt_id: requested.attempt_id,
+                },
+            };
+        }
+        assert.equal(requested.model, 'model-b');
+        return {
+            status: 200,
+            body: {
+                status: 'prepared',
+                model: 'model-b',
+                face: 'responses',
+                base_url: RESPONSES_RELAY_BASE,
+                attempt_id: requested.attempt_id,
+            },
+        };
+    };
+    chooseModel('model-a');
+    mod.modelDialogConfirm.click();
+    await settle();
+    assert.equal(orderLog.includes('/release-start'), true, 'restore cleanup is in flight');
+    ctx.chatCompletionSettings.custom_model = 'model-c';
+    globalThis.document.nativeInputs.custom_model_id.value = 'model-c';
+    releaseGate.resolve();
+    await settle();
+    await settle();
+    await settle();
+
+    assert.equal(releaseCalls.length, 2);
+    assert.equal(releaseCalls[0].attempt_id, applyCalls[0].attempt_id);
+    assert.equal(releaseCalls[1].pending_only, true);
+    assert.equal(relaySyncCalls.length, 0, 'must not sync stale restore over newer model');
+    assert.equal(ctx.chatCompletionSettings.custom_model, 'model-c');
+});
+
+test('restore prepare mismatch cleanup failure reports cleanup failure instead of settings drift', async () => {
+    resetAll();
+    if (mod.modelDialog.open) mod.modelDialog.close();
+    queryFixtures.status = relayStatus(['responses']);
+    queryFixtures.applyHandler = (requested, count) => {
+        if (count === 1) {
+            assert.equal(requested.model, 'model-a');
+            return {
+                status: 502,
+                body: { error: { code: 'custom_source_write_failed', message: '写网关 key 失败' } },
+            };
+        }
+        assert.equal(requested.model, 'model-b');
+        return {
+            status: 200,
+            body: {
+                status: 'prepared',
+                model: 'model-b',
+                face: 'responses',
+                base_url: RESPONSES_RELAY_BASE,
+                attempt_id: requested.attempt_id,
+                settings_snapshot: {
+                    custom_url: '',
+                    custom_model: 'model-other',
+                },
+            },
+        };
+    };
+    queryFixtures.release = { cleared: false, reason: 'pending_clear_failed' };
+    ctx.chatCompletionSettings.chat_completion_source = 'custom';
+    ctx.chatCompletionSettings.custom_url = RESPONSES_RELAY_BASE;
+    ctx.chatCompletionSettings.custom_model = 'model-b';
+    await mod.refreshStatus();
+    await mod.refreshModels();
+    await settle();
+    relaySyncCalls.length = 0;
+    chooseModel('model-a');
+    mod.modelDialogConfirm.click();
+    await settle();
+    await settle();
+    await settle();
+
+    assert.equal(applyCalls.length, 2);
+    assert.equal(releaseCalls.length, 1);
+    assert.equal(releaseCalls[0].pending_only, true);
+    assert.equal(relaySyncCalls.length, 0);
+    const toast = lastToast('error');
+    assert.ok(toast.message.includes('清理未确认'));
+    assert.equal(toast.message.includes('其他页面已修改'), false);
+});
+
+
+test('restore prepare settings_changed applies server snapshot instead of clearing stale URL', async () => {
+    resetAll();
+    if (mod.modelDialog.open) mod.modelDialog.close();
+    queryFixtures.status = relayStatus(['responses']);
+    queryFixtures.applyHandler = (requested, count) => {
+        if (count === 1) {
+            assert.equal(requested.model, 'model-a');
+            return {
+                status: 502,
+                body: { error: { code: 'custom_source_write_failed', message: '写网关 key 失败' } },
+            };
+        }
+        assert.equal(requested.model, 'model-b');
+        return {
+            status: 422,
+            body: {
+                error: {
+                    code: 'invalid_request',
+                    message: 'Custom 设置已变更',
+                    settings_changed: true,
+                    current_custom_url: 'https://third-party.example/v1',
+                    current_custom_model: 'model-other',
+                },
+            },
+        };
+    };
+    queryFixtures.release = { cleared: false, reason: 'superseded' };
+    ctx.chatCompletionSettings.chat_completion_source = 'custom';
+    ctx.chatCompletionSettings.custom_url = RESPONSES_RELAY_BASE;
+    ctx.chatCompletionSettings.custom_model = 'model-b';
+    await mod.refreshStatus();
+    await mod.refreshModels();
+    await settle();
+    relaySyncCalls.length = 0;
+    chooseModel('model-a');
+    mod.modelDialogConfirm.click();
+    await settle();
+    await settle();
+    await settle();
+
+    assert.equal(applyCalls.length, 2);
+    assert.equal(releaseCalls.length, 0, 'server already cleaned pending/tombstoned attempt');
+    assert.equal(relaySyncCalls.length, 0);
+    assert.equal(ctx.chatCompletionSettings.custom_url, 'https://third-party.example/v1');
+    assert.equal(ctx.chatCompletionSettings.custom_model, 'model-other');
+    assert.equal(globalThis.document.nativeInputs.custom_api_url_text.value, 'https://third-party.example/v1');
+    assert.equal(globalThis.document.nativeInputs.custom_model_id.value, 'model-other');
+    assert.ok(lastToast('error').message.includes('其他页面已修改 Custom 设置'));
+});
+
+
+test('cleanupAndRestoreSnapshot preserves cleanupFailed when restore mismatch pending cleanup fails', async () => {
+    resetAll();
+    if (mod.modelDialog.open) mod.modelDialog.close();
+    queryFixtures.status = relayStatus(['responses']);
+    queryFixtures.applyHandler = (requested, count) => {
+        if (count === 1) {
+            assert.equal(requested.model, 'model-b');
+            return {
+                status: 502,
+                body: { error: { code: 'custom_source_write_partial', message: '写结果未知' } },
+            };
+        }
+        assert.equal(requested.model, 'model-b');
+        return {
+            status: 200,
+            body: {
+                status: 'prepared',
+                model: 'model-b',
+                face: 'responses',
+                base_url: RESPONSES_RELAY_BASE,
+                attempt_id: requested.attempt_id,
+                settings_snapshot: {
+                    custom_url: '',
+                    custom_model: 'model-other',
+                },
+            },
+        };
+    };
+    queryFixtures.releaseQueue = [
+        { status: 200, body: { cleared: true } },
+        { status: 200, body: { cleared: false, reason: 'pending_clear_failed' } },
+    ];
+    ctx.chatCompletionSettings.chat_completion_source = 'custom';
+    ctx.chatCompletionSettings.custom_url = RESPONSES_RELAY_BASE;
+    ctx.chatCompletionSettings.custom_model = 'model-b';
+    await mod.refreshStatus();
+    await mod.refreshModels();
+    await settle();
+    relaySyncCalls.length = 0;
+    chooseModel('model-b');
+    mod.modelDialogConfirm.click();
+    await settle();
+    await settle();
+    await settle();
+
+    assert.equal(applyCalls.length, 2);
+    assert.equal(releaseCalls.length, 2);
+    assert.equal(releaseCalls[1].pending_only, true);
+    const toast = lastToast('error');
+    assert.ok(toast.message.includes('清理未确认'));
+});
+
+test('non-chat prepare settings_changed partial retries pending_only without deleting active relay', async () => {
+    resetAll();
+    if (mod.modelDialog.open) mod.modelDialog.close();
+    queryFixtures.status = relayStatus(['responses']);
+    queryFixtures.applyHandler = (requested, count) => {
+        assert.equal(count, 1);
+        assert.equal(requested.model, 'model-b');
+        return {
+            status: 502,
+            body: {
+                error: {
+                    code: 'custom_source_write_partial',
+                    message: 'pending 清理未确认',
+                    settings_changed: true,
+                    current_custom_url: 'https://third-party.example/v1',
+                    current_custom_model: 'model-other',
+                },
+            },
+        };
+    };
+    queryFixtures.release = { cleared: true, pending_only: true };
+    ctx.chatCompletionSettings.chat_completion_source = 'custom';
+    ctx.chatCompletionSettings.custom_url = RESPONSES_RELAY_BASE;
+    ctx.chatCompletionSettings.custom_model = 'model-b';
+    await mod.refreshStatus();
+    await mod.refreshModels();
+    await settle();
+    relaySyncCalls.length = 0;
+    chooseModel('model-b');
+    mod.modelDialogConfirm.click();
+    await settle();
+    await settle();
+
+    assert.equal(applyCalls.length, 1);
+    assert.equal(releaseCalls.length, 1);
+    assert.equal(releaseCalls[0].pending_only, true);
+    assert.equal(releaseCalls[0].attempt_id, applyCalls[0].attempt_id);
+    assert.equal(ctx.chatCompletionSettings.custom_url, 'https://third-party.example/v1');
+    assert.equal(ctx.chatCompletionSettings.custom_model, 'model-other');
+    assert.ok(lastToast('warning').message.includes('Custom 设置已变更'));
+});
+
+test('non-chat prepare settings_changed active cleanup failure retries full cleanup', async () => {
+    resetAll();
+    if (mod.modelDialog.open) mod.modelDialog.close();
+    queryFixtures.status = relayStatus(['responses']);
+    queryFixtures.applyHandler = () => ({
+        status: 502,
+        body: {
+            error: {
+                code: 'custom_source_write_partial',
+                message: 'active 清理失败',
+                settings_changed: true,
+                active_cleanup_failed: true,
+                current_custom_url: 'https://third-party.example/v1',
+                current_custom_model: 'model-other',
+            },
+        },
+    });
+    queryFixtures.release = {
+        cleared: true,
+        url_cleared: false,
+        current_custom_url: 'https://third-party.example/v1',
+        current_custom_model: 'model-other',
+    };
+    ctx.chatCompletionSettings.chat_completion_source = 'custom';
+    ctx.chatCompletionSettings.custom_url = RESPONSES_RELAY_BASE;
+    ctx.chatCompletionSettings.custom_model = 'model-b';
+    await mod.refreshStatus();
+    await mod.refreshModels();
+    await settle();
+    relaySyncCalls.length = 0;
+    chooseModel('model-b');
+    mod.modelDialogConfirm.click();
+    await settle();
+    await settle();
+
+    assert.equal(releaseCalls.length, 1);
+    assert.equal(releaseCalls[0].pending_only, undefined);
+    assert.equal(releaseCalls[0].attempt_id, undefined);
+    assert.equal(ctx.chatCompletionSettings.custom_url, 'https://third-party.example/v1');
+    assert.equal(ctx.chatCompletionSettings.custom_model, 'model-other');
+    assert.ok(lastToast('warning').message.includes('已重试清理'));
+});
+
+
+test('relay restore sync binding_changed does not persist an empty URL over newer settings', async () => {
+    resetAll();
+    if (mod.modelDialog.open) mod.modelDialog.close();
+    queryFixtures.status = relayStatus(['responses']);
+    queryFixtures.applyHandler = (requested, count) => {
+        if (count === 1) {
+            assert.equal(requested.model, 'model-a');
+            return {
+                status: 502,
+                body: { error: { code: 'custom_source_write_failed', message: '写网关 key 失败' } },
+            };
+        }
+        assert.equal(requested.model, 'model-b');
+        return {
+            status: 200,
+            body: {
+                status: 'prepared',
+                model: 'model-b',
+                face: 'responses',
+                base_url: RESPONSES_RELAY_BASE,
+                attempt_id: requested.attempt_id,
+                settings_snapshot: {
+                    custom_url: 'https://api.apercus.ai/v1',
+                    custom_model: 'model-a',
+                },
+            },
+        };
+    };
+    queryFixtures.release = { cleared: false, reason: 'superseded' };
+    ctx.chatCompletionSettings.chat_completion_source = 'custom';
+    ctx.chatCompletionSettings.custom_url = RESPONSES_RELAY_BASE;
+    ctx.chatCompletionSettings.custom_model = 'model-b';
+    await mod.refreshStatus();
+    await mod.refreshModels();
+    await settle();
+    relaySyncCalls.length = 0;
+    queryFixtures.relaySyncStatus = 409;
+    queryFixtures.relaySync = {
+        error: {
+            code: 'not_connected',
+            message: '登录状态已变更，本次操作已取消，请重试。',
+            binding_changed: true,
+            current_custom_url: 'https://third-party.example/v1',
+            current_custom_model: 'model-other',
+        },
+    };
+    chooseModel('model-a');
+    mod.modelDialogConfirm.click();
+    await settle();
+    await settle();
+    await settle();
+
+    assert.equal(applyCalls.length, 2);
+    assert.equal(relaySyncCalls.length, 1);
+    assert.equal(releaseCalls.length, 1);
+    assert.equal(ctx.chatCompletionSettings.custom_url, 'https://third-party.example/v1');
+    assert.equal(ctx.chatCompletionSettings.custom_model, 'model-other');
+    assert.equal(globalThis.document.nativeInputs.custom_api_url_text.value, 'https://third-party.example/v1');
+    assert.equal(globalThis.document.nativeInputs.custom_model_id.value, 'model-other');
+    assert.ok(lastToast('error').message.includes('其他页面已修改 Custom 设置'));
+});
+
+test('relay restore prepare binding_changed aligns server snapshot instead of clearing stale URL', async () => {
+    resetAll();
+    if (mod.modelDialog.open) mod.modelDialog.close();
+    queryFixtures.status = relayStatus(['responses']);
+    queryFixtures.applyHandler = (requested, count) => {
+        if (count === 1) {
+            assert.equal(requested.model, 'model-a');
+            return {
+                status: 502,
+                body: { error: { code: 'custom_source_write_failed', message: '写网关 key 失败' } },
+            };
+        }
+        assert.equal(requested.model, 'model-b');
+        return {
+            status: 409,
+            body: {
+                error: {
+                    code: 'not_connected',
+                    message: '登录状态已变更，本次操作已取消，请重试。',
+                    binding_changed: true,
+                    current_custom_url: 'https://third-party.example/v1',
+                    current_custom_model: 'model-other',
+                },
+            },
+        };
+    };
+    ctx.chatCompletionSettings.chat_completion_source = 'custom';
+    ctx.chatCompletionSettings.custom_url = RESPONSES_RELAY_BASE;
+    ctx.chatCompletionSettings.custom_model = 'model-b';
+    await mod.refreshStatus();
+    await mod.refreshModels();
+    await settle();
+    relaySyncCalls.length = 0;
+    chooseModel('model-a');
+    mod.modelDialogConfirm.click();
+    await settle();
+    await settle();
+    await settle();
+
+    assert.equal(applyCalls.length, 2);
+    assert.equal(releaseCalls.length, 0);
+    assert.equal(relaySyncCalls.length, 0);
+    assert.equal(ctx.chatCompletionSettings.custom_url, 'https://third-party.example/v1');
+    assert.equal(ctx.chatCompletionSettings.custom_model, 'model-other');
+    assert.equal(globalThis.document.nativeInputs.custom_api_url_text.value, 'https://third-party.example/v1');
+    assert.equal(globalThis.document.nativeInputs.custom_model_id.value, 'model-other');
+});
+
+
+test('relay restore sync success without safe release snapshot treats disk as drifted and keeps settings', async () => {
+    resetAll();
+    if (mod.modelDialog.open) mod.modelDialog.close();
+    queryFixtures.status = relayStatus(['responses']);
+    queryFixtures.applyHandler = (requested, count) => {
+        if (count === 1) {
+            assert.equal(requested.model, 'model-a');
+            return {
+                status: 502,
+                body: { error: { code: 'custom_source_write_failed', message: '写网关 key 失败' } },
+            };
+        }
+        assert.equal(requested.model, 'model-b');
+        return {
+            status: 200,
+            body: {
+                status: 'prepared',
+                model: 'model-b',
+                face: 'responses',
+                base_url: RESPONSES_RELAY_BASE,
+                attempt_id: requested.attempt_id,
+                settings_snapshot: {
+                    custom_url: 'https://api.apercus.ai/v1',
+                    custom_model: 'model-a',
+                },
+            },
+        };
+    };
+    queryFixtures.release = { cleared: true, url_cleared: true };
+    ctx.chatCompletionSettings.chat_completion_source = 'custom';
+    ctx.chatCompletionSettings.custom_url = RESPONSES_RELAY_BASE;
+    ctx.chatCompletionSettings.custom_model = 'model-b';
+    await mod.refreshStatus();
+    await mod.refreshModels();
+    await settle();
+    relaySyncCalls.length = 0;
+    queryFixtures.relaySyncStatus = 502;
+    queryFixtures.relaySync = { error: { code: 'upstream_unavailable', message: 'sync failed' } };
+    chooseModel('model-a');
+    mod.modelDialogConfirm.click();
+    await settle();
+    await settle();
+    await settle();
+
+    assert.equal(applyCalls.length, 2);
+    assert.equal(relaySyncCalls.length, 1);
+    assert.equal(ctx.chatCompletionSettings.custom_url, RESPONSES_RELAY_BASE);
+    assert.equal(ctx.chatCompletionSettings.custom_model, 'model-b');
+    assert.ok(lastToast('error').message.includes('其他页面已修改 Custom 设置'));
+});
+
+test('chat apply binding_changed aligns the server settings snapshot', async () => {
+    resetAll();
+    queryFixtures.status = relayStatus(['responses']);
+    queryFixtures.applyStatus = 409;
+    queryFixtures.apply = {
+        error: {
+            code: 'not_connected',
+            message: '登录状态已变更，本次操作已取消，请重试。',
+            binding_changed: true,
+            current_custom_url: 'https://third-party.example/v1',
+            current_custom_model: 'model-other',
+        },
+    };
+    ctx.chatCompletionSettings.chat_completion_source = 'custom';
+    ctx.chatCompletionSettings.custom_url = RESPONSES_RELAY_BASE;
+    ctx.chatCompletionSettings.custom_model = 'model-b';
+    await mod.refreshStatus();
+    await mod.refreshModels();
+    await settle();
+    chooseModel('model-a');
+    mod.modelDialogConfirm.click();
+    await settle();
+
+    assert.equal(applyCalls.length, 1);
+    assert.equal(ctx.chatCompletionSettings.custom_url, 'https://third-party.example/v1');
+    assert.equal(ctx.chatCompletionSettings.custom_model, 'model-other');
+    assert.equal(globalThis.document.nativeInputs.custom_api_url_text.value, 'https://third-party.example/v1');
+    assert.equal(globalThis.document.nativeInputs.custom_model_id.value, 'model-other');
+    assert.ok(lastToast('error').message.includes('登录或绑定状态已变更'));
+});
+
+test('relay prepare binding_changed aligns the server settings snapshot', async () => {
+    resetAll();
+    if (mod.modelDialog.open) mod.modelDialog.close();
+    queryFixtures.status = relayStatus(['responses']);
+    queryFixtures.applyStatus = 409;
+    queryFixtures.apply = {
+        error: {
+            code: 'not_connected',
+            message: '登录状态已变更，本次操作已取消，请重试。',
+            binding_changed: true,
+            current_custom_url: 'https://third-party.example/v1',
+            current_custom_model: 'model-other',
+        },
+    };
+    ctx.chatCompletionSettings.chat_completion_source = 'custom';
+    ctx.chatCompletionSettings.custom_url = RESPONSES_RELAY_BASE;
+    ctx.chatCompletionSettings.custom_model = 'model-b';
+    await mod.refreshStatus();
+    await mod.refreshModels();
+    await settle();
+    chooseModel('model-b');
+    mod.modelDialogConfirm.click();
+    await settle();
+
+    assert.equal(applyCalls.length, 1);
+    assert.equal(ctx.chatCompletionSettings.custom_url, 'https://third-party.example/v1');
+    assert.equal(ctx.chatCompletionSettings.custom_model, 'model-other');
+    assert.equal(globalThis.document.nativeInputs.custom_api_url_text.value, 'https://third-party.example/v1');
+    assert.equal(globalThis.document.nativeInputs.custom_model_id.value, 'model-other');
+    assert.ok(lastToast('error').message.includes('登录或绑定状态已变更'));
+});
+
+test('relay cleanupAndRestoreSnapshot aligns memory when preset owns the same relay URL', async () => {
+    resetAll();
+    if (mod.modelDialog.open) mod.modelDialog.close();
+    queryFixtures.status = relayStatus(['responses']);
+    queryFixtures.apply = {
+        status: 'prepared',
+        model: 'model-b',
+        face: 'responses',
+        base_url: RESPONSES_RELAY_BASE,
+    };
+    queryFixtures.release = {
+        cleared: true,
+        url_cleared: true,
+        current_custom_url: '',
+        current_custom_model: 'model-b',
+    };
+    const applyGate = makeDeferred();
+    queryFixtures.applyDeferred = applyGate.promise;
+    ctx.chatCompletionSettings.chat_completion_source = 'custom';
+    ctx.chatCompletionSettings.custom_url = RESPONSES_RELAY_BASE;
+    ctx.chatCompletionSettings.custom_model = 'model-b';
+    await mod.refreshStatus();
+    await mod.refreshModels();
+    await settle();
+    chooseModel('model-b');
+    mod.modelDialogConfirm.click();
+    await settle();
+    assert.equal(applyCalls.length, 1);
+
+    const listeners = ctx._listeners.oai_preset_changed_before || [];
+    assert.ok(listeners.length >= 1);
+    listeners[0]({
+        preset: { custom_url: RESPONSES_RELAY_BASE },
+        settings: { bind_preset_to_connection: true },
+        settingsToUpdate: { custom_url: ['#custom_api_url_text', 'custom_url', false, true] },
+        presetName: 'Preset Same Relay',
+    });
+    applyGate.resolve();
+    await settle();
+    await settle();
+    await settle();
+
+    assert.equal(releaseCalls.length, 1);
+    assert.equal(ctx.chatCompletionSettings.custom_url, '',
+        'memory must align with server-cleared URL');
+    assert.equal(ctx.chatCompletionSettings.custom_model, 'model-b');
+    assert.equal(globalThis.document.nativeInputs.custom_api_url_text.value, '');
+});
+
+test('relay cancel during persist aligns memory when preset owns the same relay URL', async () => {
+    resetAll();
+    if (mod.modelDialog.open) mod.modelDialog.close();
+    queryFixtures.status = relayStatus(['responses']);
+    queryFixtures.apply = {
+        status: 'prepared',
+        model: 'model-b',
+        face: 'responses',
+        base_url: RESPONSES_RELAY_BASE,
+    };
+    queryFixtures.release = {
+        cleared: true,
+        url_cleared: true,
+        current_custom_url: '',
+        current_custom_model: 'model-b',
+    };
+    const saveGate = makeDeferred();
+    queryFixtures.saveGate = saveGate.promise;
+    ctx.chatCompletionSettings.chat_completion_source = 'custom';
+    ctx.chatCompletionSettings.custom_url = RESPONSES_RELAY_BASE;
+    ctx.chatCompletionSettings.custom_model = 'model-b';
+    await mod.refreshStatus();
+    await mod.refreshModels();
+    await settle();
+    chooseModel('model-b');
+    mod.modelDialogConfirm.click();
+    await settle();
+    assert.equal(applyCalls.length, 1);
+
+    const listeners = ctx._listeners.oai_preset_changed_before || [];
+    assert.ok(listeners.length >= 1);
+    listeners[0]({
+        preset: { custom_url: RESPONSES_RELAY_BASE },
+        settings: { bind_preset_to_connection: true },
+        settingsToUpdate: { custom_url: ['#custom_api_url_text', 'custom_url', false, true] },
+        presetName: 'Preset Same Relay Persist',
+    });
+    saveGate.resolve();
+    await settle();
+    await settle();
+    await settle();
+
+    assert.equal(releaseCalls.length, 1);
+    assert.equal(ctx.chatCompletionSettings.custom_url, '',
+        'memory must align with server-cleared URL after early release');
+    assert.equal(ctx.chatCompletionSettings.custom_model, 'model-b');
+});
+
+test('relay release with url_cleared true detects model drift and preserves the new model', async () => {
+    resetAll();
+    if (mod.modelDialog.open) mod.modelDialog.close();
+    queryFixtures.status = relayStatus(['responses']);
+    queryFixtures.apply = {
+        status: 502,
+        error: { code: 'custom_source_write_partial', message: '写结果未知' },
+    };
+    const releaseGate = makeDeferred();
+    queryFixtures.releaseDeferred = releaseGate.promise;
+    queryFixtures.release = {
+        cleared: true,
+        url_cleared: true,
+        current_custom_url: '',
+        current_custom_model: 'model-c',
+    };
+    ctx.chatCompletionSettings.chat_completion_source = 'custom';
+    ctx.chatCompletionSettings.custom_url = RESPONSES_RELAY_BASE;
+    ctx.chatCompletionSettings.custom_model = 'model-b';
+    await mod.refreshStatus();
+    await mod.refreshModels();
+    await settle();
+    chooseModel('model-b');
+    mod.modelDialogConfirm.click();
+    await settle();
+    await settle();
+    assert.equal(orderLog.includes('/release-start'), true, 'cleanup release is in flight');
+
+    ctx.chatCompletionSettings.custom_model = 'model-c';
+    releaseGate.resolve();
+    await settle();
+    await settle();
+    await settle();
+
+    assert.equal(applyCalls.length, 1);
+    assert.equal(releaseCalls.length, 1);
+    assert.equal(ctx.chatCompletionSettings.custom_url, '');
+    assert.equal(ctx.chatCompletionSettings.custom_model, 'model-c',
+        'old snapshot model-b must not overwrite the model changed during release');
+    assert.equal(globalThis.document.nativeInputs.custom_model_id.value, 'model-c');
+});
+
+test('login-invalid cleanup preserves a newer plugin config persisted during release', async () => {
+    resetAll();
+    if (mod.modelDialog.open) mod.modelDialog.close();
+    queryFixtures.status = relayStatus(['responses']);
+    queryFixtures.applyStatus = 409;
+    queryFixtures.apply = {
+        error: { code: 'not_connected', message: '登录已失效，请重新连接。' },
+    };
+    const releaseGate = makeDeferred();
+    queryFixtures.releaseDeferred = releaseGate.promise;
+    queryFixtures.release = {
+        cleared: true,
+        url_cleared: true,
+        current_custom_url: 'https://api.apercus.ai/v1',
+        current_custom_model: 'model-new',
+    };
+    ctx.chatCompletionSettings.chat_completion_source = 'custom';
+    ctx.chatCompletionSettings.custom_url = RESPONSES_RELAY_BASE;
+    ctx.chatCompletionSettings.custom_model = 'model-b';
+    await mod.refreshStatus();
+    await mod.refreshModels();
+    await settle();
+    const savesBefore = saveCount;
+    chooseModel('model-b');
+    mod.modelDialogConfirm.click();
+    await settle();
+    await settle();
+    assert.equal(orderLog.includes('/release-start'), true, 'login-invalid cleanup is in flight');
+
+    ctx.chatCompletionSettings.custom_url = 'https://api.apercus.ai/v1';
+    ctx.chatCompletionSettings.custom_model = 'model-new';
+    globalThis.document.nativeInputs.custom_api_url_text.value = 'https://api.apercus.ai/v1';
+    globalThis.document.nativeInputs.custom_model_id.value = 'model-new';
+    releaseGate.resolve();
+    await settle();
+    await settle();
+    await settle();
+
+    assert.equal(releaseCalls.length, 1);
+    assert.equal(releaseCalls[0].attempt_id, applyCalls[0].attempt_id);
+    assert.equal(ctx.chatCompletionSettings.custom_url, 'https://api.apercus.ai/v1');
+    assert.equal(ctx.chatCompletionSettings.custom_model, 'model-new');
+    assert.equal(saveCount, savesBefore, 'newer plugin config must not be force-cleared and persisted');
+    assert.ok(lastToast('error').message.includes('已保留当前 Custom 设置'));
+});
+
+test('login-invalid cleanup failure preserves an unchanged third-party URL', async () => {
+    resetAll();
+    if (mod.modelDialog.open) mod.modelDialog.close();
+    queryFixtures.status = relayStatus(['responses']);
+    queryFixtures.applyStatus = 409;
+    queryFixtures.apply = {
+        error: { code: 'not_connected', message: '登录已失效，请重新连接。' },
+    };
+    queryFixtures.release = { cleared: false };
+    ctx.chatCompletionSettings.chat_completion_source = 'custom';
+    ctx.chatCompletionSettings.custom_url = 'https://third-party.example/v1';
+    ctx.chatCompletionSettings.custom_model = 'model-user';
+    await mod.refreshStatus();
+    await mod.refreshModels();
+    await settle();
+    const savesBefore = saveCount;
+    chooseModel('model-b');
+    mod.modelDialogConfirm.click();
+    await settle();
+    await settle();
+
+    assert.equal(releaseCalls.length, 1);
+    assert.equal(ctx.chatCompletionSettings.custom_url, 'https://third-party.example/v1');
+    assert.equal(ctx.chatCompletionSettings.custom_model, 'model-user');
+    assert.equal(saveCount, savesBefore);
+    assert.ok(lastToast('error').message.includes('已保留当前 Custom 设置'));
+});
+
+test('relay restoration failure without preset change reports restoration failure', async () => {
+    resetAll();
+    if (mod.modelDialog.open) mod.modelDialog.close();
+    queryFixtures.status = relayStatus(['responses']);
+    queryFixtures.applyHandler = (requested, count) => {
+        if (count === 1) {
+            return {
+                status: 200,
+                body: {
+                    status: 'prepared',
+                    model: 'model-b',
+                    face: 'responses',
+                    base_url: RESPONSES_RELAY_BASE,
+                    attempt_id: requested.attempt_id,
+                },
+            };
+        }
+        return { status: 500, body: { error: { code: 'upstream_unavailable', message: 'failed' } } };
+    };
+    queryFixtures.release = {
+        cleared: true,
+        url_cleared: true,
+        current_custom_url: '',
+        current_custom_model: 'model-b',
+    };
+    const saveGate = makeDeferred();
+    queryFixtures.saveGate = saveGate.promise;
+    ctx.chatCompletionSettings.chat_completion_source = 'custom';
+    ctx.chatCompletionSettings.custom_url = RESPONSES_RELAY_BASE;
+    ctx.chatCompletionSettings.custom_model = 'model-b';
+    await mod.refreshStatus();
+    await mod.refreshModels();
+    await settle();
+    chooseModel('model-b');
+    mod.modelDialogConfirm.click();
+    await settle();
+    assert.equal(applyCalls.length, 1);
+    mod.modelDialogCancel.click();
+    saveGate.resolve();
+    await settle();
+    await settle();
+    await settle();
+    await settle();
+
+    assert.equal(applyCalls.length, 2);
+    const toast = lastToast('warning');
+    assert.ok(toast);
+    assert.equal(toast.message.includes('期间预设已变更'), false,
+        'restoration failure must not be reported as a preset change');
+    assert.ok(toast.message.includes('原 Custom 设置未能恢复'));
 });

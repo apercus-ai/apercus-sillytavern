@@ -168,6 +168,7 @@ const antitrunc = {
     customKeyPresent: null,
     cleanupInFlight: false,
     cleanupPromise: null,
+    cleanupRequestKey: null,
     cleanupAttemptUrl: null,
     cleanupAttemptAt: 0,
 };
@@ -186,6 +187,7 @@ let evaluateSeq = 0;
 // H4：/status 响应序号；只接受最新一次请求的结果，避免旧账号的迟到状态
 // 覆盖新账号（账号切换判定本身来自 /status）。
 let statusRequestSeq = 0;
+let relayStatusSyncInFlight = null;
 // 连接类错误的编号：每次写入一条新的连接错误时递增并记在 state 上。
 // /status 在**发起时**采样它，只有「发起时已经看到当前这条错误」的响应才
 // 有权清除——失败之前就在途的那次刷新拿到的 authorized 描述的是失败前的
@@ -203,12 +205,17 @@ let presetOwnsCustomUrl = false;
 // W8：/apply-model 串行队列。两个确认重叠时，后者等前者完全落定（含回滚/
 // 取消清理）后再读取设置，避免旧流程的恢复动作覆盖新流程、或旧响应清理新 key。
 let applyQueueTail = Promise.resolve();
+// 接入流程（含排队等待与失败恢复）进行中计数：期间禁止状态刷新触发的
+// `/relay-sync` 无 attempt 同步，避免抢先轮换/作废本次接入的 attempt 令牌。
+let applyFlowActive = 0;
 let modelDialog = null;
 let modelDialogLine = null;
 let modelDialogSourceLine = null;
+let modelDialogRelayLine = null;
 let modelDialogConfirm = null;
 let modelDialogCancel = null;
 let modelDialogName = null;
+let modelDialogFace = null;
 let modelDialogSwitchSource = false;
 let modelOpener = null;
 let popoverOpen = false;
@@ -334,7 +341,7 @@ function buildPanel() {
             ? settings.custom_model : null;
         if (!currentModel || !state.models) return;
         const item = state.models.items.find((entry) => entry.name === currentModel);
-        if (!item || !L.isModelSelectable(item, true)) {
+        if (!item || !L.isModelSelectableWithRelay(item, true, state.status)) {
             renderModels();
             return;
         }
@@ -860,7 +867,7 @@ function buildInfoDialog() {
         '连接 Apercus：插件服务端发起网关连接请求，浏览器打开固定网关域（gateway.apercus.ai）的官方授权页；用户在网页上允许后插件自动完成连接。登录有效期最长 30 天，到期需重新网页授权；断开插件请到门户“退出所有酒馆插件”。',
         '“已授权”不等于“已连接”：酒馆连接状态以酒馆自身结果为准；连接成功后插件不会另设判定。',
         'Key 列表只显示名称、脱敏标识和状态，不含明文 key；插件不提供手填 key 输入框，也不使用共享 key。',
-        '选择模型：确认弹窗之后，UI 先写 custom_url=https://api.apercus.ai/v1 与 custom_model 并保存，再请求插件服务端把当前网关 key 写入酒馆 Custom 源凭据（api_key_custom）。只有服务端明确拒绝（4xx 或完全未写）才回滚 custom_url/custom_model；写入部分成功、超时或其他 5xx 视为结果未知，保留网关 URL 并提示重试/退出登录清理（避免回滚到可能已收到 key 的第三方源）。只有用户在弹窗中确认“切换为 Custom”且服务端成功后，才通过酒馆原生切换入口改 chat_completion_source（不会偷偷改 source）。Custom 源 URL 由酒馆自行追加 /chat/completions。',
+        '选择模型：chat 面确认后 UI 写 custom_url=https://api.apercus.ai/v1 与 custom_model 并保存，再由插件服务端把当前网关 key 写入酒馆 Custom 源凭据（api_key_custom）；非 chat 面 UI 先调用服务端 prepare，再保存固定回环 relay URL 与模型，最后由服务端经 /relay-sync 写入 relay credential（插件服务端生成的本地回环 bearer 凭据，不是网关 key，浏览器不接触明文）。只有服务端明确拒绝（4xx 或完全未写）才回滚 custom_url/custom_model；写入部分成功、超时或其他 5xx 视为结果未知，保留目标 URL 并提示重试/退出登录清理，不回滚到可能已收到凭据的第三方源。只有用户在弹窗中确认“切换为 Custom”且服务端成功后，才通过酒馆原生切换入口改 chat_completion_source（不会偷偷改 source）。Custom 源 URL 由酒馆自行追加 /chat/completions。',
         '计量：余额与 H/K 只展示；K 为毫率，仅作说明，插件不做追加额计算。上下文用量为估算值，按 H 的 90%/100% 着色，不参与计费判定。',
         '防截断分节（默认关闭）：手动生成节名单需要已授权与模型；一次 /plan 调用会消耗少量额度。注入只改本次请求副本、不写回酒馆设置：custom_include_body 的 apercus_antitrunc 两键，加上 custom_exclude_body 里追加的工具类字段（tools、tool_choice、response_format、json_schema、functions、function_call）。节名单与分层明文保存在扩展设置，不含任何凭据。',
         '生成节名单会把预设设置与条目内容原样发送到固定数据面域名 api.apercus.ai，不做脱敏、不剔除字段，预设里不要放凭据。超出上限的部分会被截断，不放进去。',
@@ -902,8 +909,10 @@ function buildModelDialog() {
     const body = h('div', 'ag-dialog-body');
     modelDialogLine = h('p', 'ag-dialog-line');
     modelDialogSourceLine = h('p', 'ag-dialog-line');
-    const noteLine = h('p', 'ag-dialog-line', '确认后 UI 先写 custom_url 与 custom_model 并保存，再由插件服务端把网关 key 写入酒馆 Custom 源（浏览器不显示、不保存明文 key）。服务端明确拒绝时回滚这两个设置；结果未知（部分写入/超时/其他错误）时保留网关 URL 并提示重试或退出登录清理，不回滚到可能已收到 key 的第三方源。“已授权”不等于“已连接”，连接结果以酒馆自身状态为准；目录展示不代表协议适配已接通。');
-    body.append(modelDialogLine, modelDialogSourceLine, noteLine);
+    modelDialogRelayLine = h('p', 'ag-dialog-line');
+    modelDialogRelayLine.hidden = true;
+    const noteLine = h('p', 'ag-dialog-line', 'chat 面：确认后 UI 先写 custom_url 与 custom_model 并保存，再由插件服务端把网关 key 写入酒馆 Custom 源（浏览器不显示、不保存明文 key）。非 chat 面：UI 先调用服务端 prepare，再保存固定回环 relay URL 与模型，最后由服务端经 /relay-sync 写入 relay credential（浏览器不接触明文）。服务端明确拒绝时回滚这两个设置；结果未知（部分写入/超时/其他错误）时保留目标 URL 并提示重试或退出登录清理，不回滚到可能已收到凭据的第三方源。“已授权”不等于“已连接”，连接结果以酒馆自身状态为准；目录展示不代表协议适配已接通。');
+    body.append(modelDialogLine, modelDialogSourceLine, modelDialogRelayLine, noteLine);
     const actions = h('div', 'ag-dialog-actions');
     modelDialogConfirm = h('button', 'menu_button ag-btn', '确认选择');
     modelDialogConfirm.type = 'button';
@@ -934,8 +943,16 @@ function buildModelDialog() {
         if (modelOpener && typeof modelOpener.focus === 'function') modelOpener.focus();
         modelOpener = null;
         modelDialogName = null;
+        modelDialogFace = null;
         modelDialogSwitchSource = false;
     });
+}
+
+function modelChoiceFor(name) {
+    if (!state.models || !Array.isArray(state.models.items)) return null;
+    const item = state.models.items.find((entry) => entry.name === name);
+    if (!item) return null;
+    return L.faceForModelChoice(item, state.status);
 }
 
 function modelCatalogStatus(name) {
@@ -943,8 +960,8 @@ function modelCatalogStatus(name) {
     if (!L.isAuthorized(state.status)) return 'auth';
     if (state.modelsPending || state.popoverRefreshPending) return 'pending';
     if (!state.models) return 'error';
-    const item = state.models.items.find((entry) => entry.name === name);
-    return item && L.isModelSelectable(item, true) ? 'ok' : 'unavailable';
+    const choice = modelChoiceFor(name);
+    return choice && !choice.disabled ? 'ok' : 'unavailable';
 }
 
 function onModelSelectChange(select) {
@@ -965,14 +982,29 @@ function openModelDialog(modelName, opener) {
         renderModels();
         return;
     }
+    const choice = modelChoiceFor(modelName);
+    if (!choice || choice.disabled || !choice.face) {
+        agToast('warning', '模型协议面不可用，请刷新模型目录后重试。');
+        renderModels();
+        return;
+    }
     modelOpener = opener || null;
     modelDialogName = modelName;
+    modelDialogFace = choice.face;
     modelRequestSeq += 1;
     modelDialogSwitchSource = settings.chat_completion_source !== 'custom';
-    modelDialogLine.textContent = `模型：${modelName}`;
+    modelDialogLine.textContent = `模型：${modelName}（协议面：${choice.face}）`;
     modelDialogSourceLine.textContent = modelDialogSwitchSource
         ? '当前对话补全源不是 Custom；确认后将切换对话补全源为 Custom（仅此处确认后才切换）。'
         : '当前对话补全源已是 Custom；确认后不改动 source。';
+    if (choice.face !== 'chat') {
+        const baseUrl = L.relayBaseUrlForFace(choice.face);
+        modelDialogRelayLine.hidden = false;
+        modelDialogRelayLine.textContent = `非 chat 面将写入 custom_url=${baseUrl}、custom_model=${modelName}；凭据种类：relay credential（插件服务端生成的本地回环 bearer 凭据，不是网关 key，浏览器不接触明文）。确认后会删除 ST api_key_custom 中插件自有的旧网关 key/旧 relay 条目（绑定信封保留网关 key 供切回 chat）；若存在第三方 Custom URL 或非插件 api_key_custom 条目，服务端会拒绝且不修改，请先自行清空。P0 仅支持纯文本：不支持工具/图片/reasoning/memory 检索；默认作者注/世界书 system 注入会 400，custom_prompt_post_processing 必须为 NONE；ST 可能附带 seed、reasoning_effort、verbosity、logprobs/top_logprobs 等字段，P0 会固定 400。`;
+    } else {
+        modelDialogRelayLine.hidden = true;
+        modelDialogRelayLine.textContent = '';
+    }
     modelDialogConfirm.disabled = false;
     modelDialogConfirm.textContent = '确认选择';
     if (!modelDialog.open) modelDialog.showModal();
@@ -1207,6 +1239,18 @@ function rejectUnavailableModelSelection(applySeq, status) {
     renderModels();
 }
 
+// 跨标签页串行化接入流程（同源 Web Locks 可用时）：避免旧标签在 release
+// 返回后恢复快照时覆盖另一标签刚完成的新接入。不可用时退回本标签队列。
+function withCrossTabApplyLock(fn) {
+    const locks = globalThis.navigator && globalThis.navigator.locks;
+    if (locks && typeof locks.request === 'function') {
+        try {
+            return locks.request('apercus-gateway-apply', () => Promise.resolve().then(fn));
+        } catch { /* fall through */ }
+    }
+    return Promise.resolve().then(fn);
+}
+
 async function applyModelSelection() {
     const name = modelDialogName;
     const switchSource = modelDialogSwitchSource === true;
@@ -1219,17 +1263,25 @@ async function applyModelSelection() {
     modelDialogConfirm.disabled = true;
     modelDialogConfirm.textContent = '正在接入…';
 
-    // W8：同一时间只跑一个接入流程。新确认排在旧流程之后（含旧流程的
-    // 取消回滚/凭据清理），再读取最新设置；避免两个流程交错写同一组
-    // custom_url/custom_model 与同一个 Custom key。
-    const previous = applyQueueTail;
-    let releaseQueue;
-    applyQueueTail = new Promise((resolve) => { releaseQueue = resolve; });
+    applyFlowActive += 1;
     try {
-        await previous;
-        await runApplyModel(name, switchSource, applySeq, applyPresetSeq);
+        // 先等在途的状态刷新 `/relay-sync` 落定，避免它带着无 attempt 的
+        // body 抢先轮换凭据、把本次接入刚准备的 pending 作废。
+        await waitForStatusRelaySync();
+        // W8：同一时间只跑一个接入流程。新确认排在旧流程之后（含旧流程的
+        // 取消回滚/凭据清理），再读取最新设置；避免两个流程交错写同一组
+        // custom_url/custom_model 与同一个 Custom key。
+        const previous = applyQueueTail;
+        let releaseQueue;
+        applyQueueTail = new Promise((resolve) => { releaseQueue = resolve; });
+        try {
+            await previous;
+            await withCrossTabApplyLock(() => runApplyModel(name, switchSource, applySeq, applyPresetSeq));
+        } finally {
+            releaseQueue();
+        }
     } finally {
-        releaseQueue();
+        applyFlowActive = Math.max(0, applyFlowActive - 1);
     }
 }
 
@@ -1255,6 +1307,15 @@ async function runApplyModel(name, switchSource, applySeq, applyPresetSeq) {
     const settings = freshChatSettings();
     if (!settings) {
         agToast('warning', '无法读取酒馆对话补全设置，模型选择不可用。');
+        return;
+    }
+    const choice = modelChoiceFor(name);
+    if (!choice || choice.disabled || !choice.face) {
+        rejectUnavailableModelSelection(applySeq, 'unavailable');
+        return;
+    }
+    if (choice.face !== 'chat') {
+        await runApplyRelayModel(name, switchSource, applySeq, applyPresetSeq, choice.face, settings);
         return;
     }
 
@@ -1363,25 +1424,58 @@ async function runApplyModel(name, switchSource, applySeq, applyPresetSeq) {
         return;
     }
 
+    const attemptId = newRelayAttemptId();
+    if (!attemptId) {
+        if (applySeq === modelRequestSeq) {
+            modelDialogConfirm.disabled = false;
+            modelDialogConfirm.textContent = '确认选择';
+        }
+        agToast('error', '模型接入失败：无法生成安全接入标识，未发起接入。');
+        renderModels();
+        return;
+    }
+    const applyStart = captureSettingsSnapshotStart();
     const result = await request('/apply-model', {
         method: 'POST',
-        body: JSON.stringify({ model: name, switchSource }),
+        body: JSON.stringify({ model: name, switchSource, attempt_id: attemptId }),
     });
     if (!result.ok) {
-        // W10b：登录失效时先强制清空 Custom URL，再刷新状态；随后失败路径
-        // 不得回滚到旧快照（那会把可能残留的网关 key 配到第三方地址）。
+        // W10b：登录失效时先按本次 attempt 清理并清空 Custom URL，再刷新状态；
+        // 随后失败路径不得回滚到旧快照（那会把可能残留的网关 key 配到第三方地址）。
         const loginInvalid = isLoginInvalidResult(result);
+        let loginCleanupSkipped = false;
+        let loginCustomUrlOutcome = null;
         if (loginInvalid) {
-            await clearCustomUrlAfterLoginClear(true);
-            reportLoginInvalid((message) => agToast('warning', message));
+            const loginCleanup = await handleLoginInvalidCleanup(
+                settings, attemptId, snapshotUrlOf(snapshot), applyStart,
+            );
+            loginCleanupSkipped = loginCleanup.skipped;
+            loginCustomUrlOutcome = {
+                cleared: loginCleanup.customUrlCleared === true,
+                unconfirmed: loginCleanup.customUrlUnconfirmed === true,
+            };
+            if (!loginCleanupSkipped) {
+                reportLoginInvalid((message) => agToast('warning', message));
+            }
         }
         const error = errorFrom(result, '服务器未确认接入');
         // F10/G1：只有服务端明确拒绝（4xx / 完全未写的 custom_source_write_failed）
         // 才回滚到第三方 URL；custom_source_write_partial、网络不确定（status 0 /
         // 超时 / 其他 5xx）保留网关 URL——回滚到可能已收到 key 的第三方源比停留
         // 在网关更危险，且 key 归属未知，需要重新武装清理。
+        const bindingChanged = isBindingChangedResult(result);
+        const settingsChanged = isSettingsChangedResult(result);
         const rollback = L.shouldRollbackApplyModel(result.status, error.code);
-        const canRestore = rollback && !loginInvalid && canRestoreApplySnapshot(applyPresetSeq);
+        const canRestore = rollback && !loginInvalid && !bindingChanged && !settingsChanged
+            && canRestoreApplySnapshot(applyPresetSeq);
+        if (settingsChanged || bindingChanged) {
+            // 两类错误都可能附带磁盘安全快照（settings_changed / binding_changed）：
+            // 按新鲜度对齐内存，无快照时刷新 /status，避免本页旧值覆盖新绑定设置。
+            if (!applyServerSettingsSnapshotIfFresh(result, settings, applyStart)) {
+                void refreshStatus();
+            }
+            antitrunc.customKeyPresent = null;
+        }
         if (!rollback) antitrunc.customKeyPresent = null;
         if (applySeq === modelRequestSeq) {
             modelDialogConfirm.disabled = false;
@@ -1389,29 +1483,112 @@ async function runApplyModel(name, switchSource, applySeq, applyPresetSeq) {
         }
         if (canRestore) {
             const restorePresetSeq = presetChangeSeq;
-            restoreModelSettings(settings, snapshot);
-            const restored = await persistSettings();
-            state.settingsSaveUncertain = restored.uncertain === true;
-            if (presetChangeSeq === restorePresetSeq) {
-                syncNativeCustomDisplay(
-                    snapshot.customModelOwn ? snapshot.customModel : '',
-                    snapshot.customUrlOwn ? snapshot.customUrl : '',
+            const snapshotUrl = snapshotUrlOf(snapshot);
+            if (L.isPluginRelayCustomUrl(snapshotUrl)) {
+                const restoredRelay = await restoreRelayAfterChatApplyFailure(
+                    settings, snapshot, applyPresetSeq, name,
                 );
-                agToast('error', restored.ok
-                    ? `模型接入失败：${describeError(result, '服务器未确认接入')}（已回滚 custom_url / custom_model）`
-                    : `模型接入失败：${describeError(result, '服务器未确认接入')}（内存已回滚但落盘未确认，请检查设置）`);
+                if (presetChangeSeq === restorePresetSeq) {
+                    if (restoredRelay.ok) {
+                        agToast('error', `模型接入失败：${describeError(result, '服务器未确认接入')}（已清理并恢复原 relay 配置）`);
+                    } else if (restoredRelay.cleanupFailed) {
+                        agToast('error', `模型接入失败：${describeError(result, '服务器未确认接入')}（原 relay 配置未能恢复，且本次待激活凭据清理未确认；请重试清理或退出登录）`);
+                    } else if (restoredRelay.diskChanged) {
+                        agToast('error', `模型接入失败：${describeError(result, '服务器未确认接入')}（其他页面已修改 Custom 设置，未覆盖当前设置）`);
+                    } else {
+                        agToast('error', `模型接入失败：${describeError(result, '服务器未确认接入')}（原 relay 配置未能恢复，已清空 Custom URL；请重新选择模型）`);
+                    }
+                } else {
+                    agToast('error', `模型接入失败：${describeError(result, '服务器未确认接入')}（期间预设已变更，请检查当前 Custom 设置）`);
+                }
             } else {
-                agToast('error', `模型接入失败：${describeError(result, '服务器未确认接入')}（期间预设已变更，请检查当前 Custom 设置）`);
+                restoreModelSettings(settings, snapshot);
+                const restored = await persistSettings();
+                state.settingsSaveUncertain = restored.uncertain === true;
+                if (presetChangeSeq === restorePresetSeq) {
+                    syncNativeCustomDisplay(
+                        snapshot.customModelOwn ? snapshot.customModel : '',
+                        snapshot.customUrlOwn ? snapshot.customUrl : '',
+                    );
+                    agToast('error', restored.ok
+                        ? `模型接入失败：${describeError(result, '服务器未确认接入')}（已回滚 custom_url / custom_model）`
+                        : `模型接入失败：${describeError(result, '服务器未确认接入')}（内存已回滚但落盘未确认，请检查设置）`);
+                } else {
+                    agToast('error', `模型接入失败：${describeError(result, '服务器未确认接入')}（期间预设已变更，请检查当前 Custom 设置）`);
+                }
             }
+        } else if (loginInvalid && loginCleanupSkipped) {
+            agToast('error', `模型接入失败：${describeError(result, '服务器未确认接入')}（登录已失效，但当前 Custom 设置已被新的接入接管，未清理当前设置）`);
         } else if (loginInvalid) {
-            // 登录失效不是“等待期间设置已变更”：URL 已被清空，提示要说清原因
-            // 与下一步（重新连接），不能把用户没做过的设置变更归因给用户。
-            agToast('error', `模型接入失败：${describeError(result, '服务器未确认接入')}（登录已失效，已清空网关 Custom URL，请重新连接）`);
+            // 登录失效不是“等待期间设置已变更”：按实际清理结果提示，不能把
+            // 用户没做过的设置变更归因给用户，也不能在保留第三方 URL 时谎称已清空。
+            agToast('error', `模型接入失败：${describeError(result, '服务器未确认接入')}（登录已失效，${loginCustomUrlNote(loginCustomUrlOutcome, '已清空网关 Custom URL')}，请重新连接）`);
+        } else if (bindingChanged) {
+            // 重绑/退出后不能用旧 relay/chat 快照在新绑定上重新 prepare/sync。
+            agToast('error', `模型接入失败：${describeError(result, '服务器未确认接入')}（登录或绑定状态已变更，未回滚当前设置；请刷新状态后重试）`);
+        } else if (settingsChanged) {
+            agToast('error', `模型接入失败：${describeError(result, '服务器未确认接入')}（服务器检测到 Custom 设置已变更，未回滚当前设置；请检查设置后重试）`);
         } else if (rollback) {
             // W4：等待期间用户取消/切换预设，旧快照会覆盖新配置；保留当前值。
             agToast('error', `模型接入失败：${describeError(result, '服务器未确认接入')}（等待期间设置已变更，未回滚当前设置）`);
         } else {
             agToast('error', `模型接入结果未知：${describeError(result, '服务器未确认接入')}。已保留网关 URL；请重试，或退出登录清理后再试。`);
+        }
+        renderModels();
+        return;
+    }
+    // chat 面成功响应必须是 {status:"applied", model}；若服务端按最新目录把
+    // 该模型改判为非 chat，会返回 prepared 并只写 pending。不能当成功放行：
+    // 先按 attempt_id 清理 pending/可能写入的 key，再按需回滚设置。
+    const appliedPayload = isPlainObj(result.json) ? result.json : null;
+    if (!appliedPayload || appliedPayload.status !== 'applied' || appliedPayload.model !== name) {
+        const prepared = !!(appliedPayload && appliedPayload.status === 'prepared');
+        const reasonText = prepared
+            ? '服务器按最新目录改为非 chat 接入'
+            : '服务器响应不符合契约';
+        const cleanupBaseline = {
+            url: currentCustomUrlValue(),
+            model: name,
+        };
+        const cleanupResult = await cleanupCustomKey(undefined, { force: true, attemptId });
+        const cleanupCleared = isPlainObj(cleanupResult) && cleanupResult.cleared === true;
+        const cleanupSkipped = isPlainObj(cleanupResult) && cleanupResult.skipped === true;
+        const diskDrifted = releaseDiskDriftedFromAttempt(
+            cleanupResult, L.GATEWAY_CUSTOM_BASE_URL, name,
+        );
+        if (cleanupCleared && diskDrifted) {
+            applyReleaseSettingsSnapshot(cleanupResult, settings, applyStart);
+            agToast('error', `模型接入失败：${reasonText}（其他页面已修改 Custom 设置，已清理本次写入的凭据，未覆盖当前设置）`);
+        } else if (cleanupCleared && canRestoreApplySnapshot(applyPresetSeq)) {
+            const restorePresetSeq = presetChangeSeq;
+            // release 已删除旧插件凭据/归属：不能只写回 URL/model。按快照模式
+            // 重新写入 chat 网关 key（/apply-model）或 relay 凭据（prepare→
+            // persist→/relay-sync）；第三方快照只恢复设置（用户条目未被删）。
+            const restoreOutcome = await restoreSnapshotAfterRelease(
+                settings, snapshot, applyPresetSeq, cleanupBaseline,
+            );
+            if (restoreOutcome.cleanupFailed) {
+                agToast('error', `模型接入失败：${reasonText}（已清理旧凭据，但本次待激活凭据清理未确认；请重试清理或退出登录）`);
+            } else if (!restoreOutcome.restored.ok) {
+                agToast('error', `模型接入失败：${reasonText}（已清理，但未能恢复原 Custom 模式，请检查设置后重新接入）`);
+            } else if (restoreOutcome.keyRestored === false) {
+                agToast('error', `模型接入失败：${reasonText}（已清理并回滚 custom_url / custom_model，但原凭据未恢复，请重新接入模型）`);
+            } else if (presetChangeSeq !== restorePresetSeq) {
+                agToast('error', `模型接入失败：${reasonText}（期间预设已变更，请检查当前 Custom 设置）`);
+            } else {
+                agToast('error', `模型接入失败：${reasonText}（已清理并回滚 custom_url / custom_model）`);
+            }
+        } else if (cleanupSkipped) {
+            agToast('error', `模型接入失败：${reasonText}（当前 Custom 设置已被新的接入接管，未回滚当前设置）`);
+        } else if (!cleanupCleared) {
+            antitrunc.customKeyPresent = null;
+            agToast('error', `模型接入结果异常：${reasonText}（凭据清理未确认，已保留网关 URL；请重试或退出登录清理）`);
+        } else {
+            agToast('error', `模型接入失败：${reasonText}（等待期间设置已变更，未回滚当前设置）`);
+        }
+        if (applySeq === modelRequestSeq) {
+            modelDialogConfirm.disabled = false;
+            modelDialogConfirm.textContent = '确认选择';
         }
         renderModels();
         return;
@@ -1443,15 +1620,20 @@ async function runApplyModel(name, switchSource, applySeq, applyPresetSeq) {
         } else {
             const cleanupResult = await cleanupCustomKey(
                 latest ? { custom_url: latestUrl } : null,
-                { force: true },
+                { force: true, attemptId },
             );
             antitrunc.customKeyPresent = null;
             // J4：只有服务端确认 cleared:true 才能说“已清理”；read_failed/残留/
             // 请求失败一律如实提示凭据可能残留，不得谎称回收成功。
+            const cleanupSkipped = isPlainObj(cleanupResult) && cleanupResult.skipped === true;
             const cleared = isPlainObj(cleanupResult) && cleanupResult.cleared === true;
-            agToast('warning', cleared
-                ? '接入已取消：等待期间设置已变更，已清理本次写入的 Custom key，未切换对话补全源。'
-                : '接入已取消：等待期间设置已变更，凭据可能残留，请重试清理或退出登录。');
+            if (cleanupSkipped) {
+                agToast('warning', '接入已取消：当前 Custom 设置已被新的接入接管，保留当前凭据，未清理。');
+            } else {
+                agToast('warning', cleared
+                    ? '接入已取消：等待期间设置已变更，已清理本次写入的 Custom key，未切换对话补全源。'
+                    : '接入已取消：等待期间设置已变更，凭据可能残留，请重试清理或退出登录。');
+            }
         }
         // await cleanup 期间可能有新的确认（B）开始：用最新序号判断，别把
         // B 的弹窗当成 A 的关掉。
@@ -1477,6 +1659,1430 @@ async function runApplyModel(name, switchSource, applySeq, applyPresetSeq) {
     agToast('success', switchSource
         ? `已接入模型：${name}（对话补全源已切换为 Custom）。`
         : `已接入模型：${name}。`);
+    if (modelDialog && modelDialog.open) modelDialog.close();
+    renderModels();
+    renderAntitrunc();
+}
+
+// ===== 三协议发送：非 chat 面（prepare → persist → /relay-sync） =====
+
+function resetApplyConfirmIfCurrent(applySeq) {
+    if (applySeq !== modelRequestSeq) return;
+    if (!modelDialogConfirm) return;
+    modelDialogConfirm.disabled = false;
+    modelDialogConfirm.textContent = '确认选择';
+}
+
+function currentCustomUrlValue() {
+    const settings = freshChatSettings();
+    return settings && typeof settings.custom_url === 'string'
+        ? settings.custom_url
+        : undefined;
+}
+
+function currentCustomModelValue() {
+    const settings = freshChatSettings();
+    return settings && typeof settings.custom_model === 'string'
+        ? settings.custom_model
+        : undefined;
+}
+
+// attempt_id → 生成该接入时本标签页已确认的 auth_generation。服务端重启后内存
+// attempt 映射丢失，清理时携带它供服务端核对当前持久化绑定，避免换号后旧标签页
+// 的延迟清理误删新绑定的凭据。只存非敏感代际，不写浏览器持久化存储。
+const relayAttemptGenerations = new Map();
+
+function newRelayAttemptId() {
+    let id = null;
+    try {
+        const c = globalThis.crypto;
+        if (c && typeof c.randomUUID === 'function') {
+            const generated = c.randomUUID();
+            if (typeof generated === 'string' && generated.length > 0) {
+                id = generated.replace(/-/g, '');
+            }
+        }
+        if (id === null && c && typeof c.getRandomValues === 'function') {
+            const bytes = new Uint8Array(16);
+            c.getRandomValues(bytes);
+            let out = '';
+            for (const b of bytes) out += b.toString(16).padStart(2, '0');
+            id = out;
+        }
+    } catch { id = null; }
+    if (id === null) return null;
+    relayAttemptGenerations.set(id, typeof state.summaryGeneration === 'string'
+        ? state.summaryGeneration
+        : '');
+    if (relayAttemptGenerations.size > 64) {
+        const oldest = relayAttemptGenerations.keys().next().value;
+        relayAttemptGenerations.delete(oldest);
+    }
+    return id;
+}
+
+// 等待期间其他标签页/接入把 Custom URL 切到新的插件目标（chat 网关或另一个
+// relay 面）时，本流程的 force release 会删掉新操作刚写入的凭据，必须跳过。
+function isNewerPluginCustomTarget(currentUrl, expectedUrl) {
+    if (currentUrl === L.GATEWAY_CUSTOM_BASE_URL) {
+        return expectedUrl !== L.GATEWAY_CUSTOM_BASE_URL;
+    }
+    return L.isPluginRelayCustomUrl(currentUrl) && currentUrl !== expectedUrl;
+}
+
+async function releaseCustomKeyUnlessTakenOver(expectedUrl, attemptId) {
+    if (isNewerPluginCustomTarget(currentCustomUrlValue(), expectedUrl)) {
+        return { cleared: false, skipped: true };
+    }
+    return cleanupCustomKey(undefined, { force: true, attemptId });
+}
+
+// 快照恢复后当前 URL 可能等于快照自身（网关/另一个 relay 面），不能按
+// “与本次目标不同即接管”判断；只有既非本次目标也非刚恢复快照的插件目标才算接管。
+async function releaseCustomKeyForAttempt(targetUrl, snapshotUrl, attemptId) {
+    const current = currentCustomUrlValue();
+    const isPluginTarget = current === L.GATEWAY_CUSTOM_BASE_URL
+        || L.isPluginRelayCustomUrl(current);
+    if (isPluginTarget && current !== targetUrl && current !== snapshotUrl) {
+        return { cleared: false, skipped: true };
+    }
+    return cleanupCustomKey(undefined, { force: true, attemptId });
+}
+
+function relayApplyContextUnchanged(applySeq, applyPresetSeq, targetUrl, targetModel) {
+    const latest = freshChatSettings();
+    return !!latest
+        && applySeq === modelRequestSeq
+        && applyPresetSeq === presetChangeSeq
+        && typeof latest.custom_url === 'string'
+        && latest.custom_url === targetUrl
+        && typeof latest.custom_model === 'string'
+        && latest.custom_model === targetModel;
+}
+
+function canRestoreRelayApplySnapshot(applyPresetSeq, targetUrl, targetModel) {
+    const latest = freshChatSettings();
+    if (!latest
+        || typeof latest.custom_url !== 'string'
+        || latest.custom_url !== targetUrl) {
+        return false;
+    }
+    if (typeof targetModel === 'string'
+        && (typeof latest.custom_model !== 'string' || latest.custom_model !== targetModel)) {
+        return false;
+    }
+    if (applyPresetSeq === presetChangeSeq) return true;
+    return presetOwnsCustomUrl === false;
+}
+
+// 恢复期间预设发生变更时，只有预设不拥有 custom_url 才仍可同步原生 Custom
+// 展示控件；预设显式接管 URL 时不得覆盖其展示值。
+function restoreDisplaySynced(restorePresetSeq) {
+    return presetChangeSeq === restorePresetSeq || presetOwnsCustomUrl === false;
+}
+
+// cleanupAndRestoreSnapshot 返回的恢复结果（外层 restoreSnapshotAfterRelease
+// 形状）：必须落盘成功、模式恢复且凭据（网关 key/relay 凭据）恢复才算完全恢复。
+function restoreOutcomeComplete(outcome) {
+    return !!(outcome
+        && outcome.restored
+        && outcome.restored.ok === true
+        && outcome.modeRestored !== false
+        && outcome.keyRestored !== false);
+}
+
+// release 成功后若没有按快照恢复（预设接管 URL 等），本地内存中的 relay URL
+// 已无对应凭据，必须对齐为服务端清空后的状态，避免后续保存复活失效中继地址。
+// 若用户在等待期间把 custom_model 改成别的值，保留用户模型，不写回旧快照。
+function alignMemoryAfterReleaseWithoutRestore(settings, snapshot, targetUrl, attemptedModel) {
+    if (!settings || settings.custom_url !== targetUrl) return;
+    const currentModel = currentCustomModelValue();
+    const preserveModel = typeof attemptedModel === 'string'
+        && currentModel !== attemptedModel;
+    settings.custom_url = '';
+    if (!preserveModel && snapshot && snapshot.customModelOwn) {
+        settings.custom_model = snapshot.customModel;
+    }
+    syncNativeCustomDisplay(
+        preserveModel ? (typeof currentModel === 'string' ? currentModel : '') : snapshotModelOf(snapshot),
+        '',
+    );
+}
+
+function restoreApplySnapshotDisplay(snapshot) {
+    syncNativeCustomDisplay(
+        snapshot.customModelOwn ? snapshot.customModel : '',
+        snapshot.customUrlOwn ? snapshot.customUrl : '',
+    );
+}
+
+function snapshotUrlOf(snapshot) {
+    return snapshot && snapshot.customUrlOwn && typeof snapshot.customUrl === 'string'
+        ? snapshot.customUrl
+        : '';
+}
+
+function snapshotModelOf(snapshot) {
+    return snapshot && snapshot.customModelOwn && typeof snapshot.customModel === 'string'
+        ? snapshot.customModel
+        : '';
+}
+
+function isUncertainRelayWrite(result) {
+    if (!result || result.ok) return false;
+    if (result.status === 0) return true;
+    const err = result.json && result.json.error;
+    return !!(err && err.code === 'custom_source_write_partial');
+}
+
+// /relay-sync 检测到持久化 settings 已漂移（如另一标签页改了 custom_url/model）时
+// 会在错误体带 settings_changed:true；本标签页内存设置已过时，不能再用旧快照
+// 回滚并落盘覆盖磁盘上更新的配置。
+function isSettingsChangedResult(result) {
+    return !!(result && result.ok === false && isPlainObj(result.json)
+        && isPlainObj(result.json.error)
+        && result.json.error.settings_changed === true);
+}
+
+// 409 not_connected 等绑定变化错误（logout/重绑/epoch 变化）：不能用旧快照回滚。
+function isBindingChangedResult(result) {
+    return !!(result && result.ok === false && isPlainObj(result.json)
+        && isPlainObj(result.json.error)
+        && result.json.error.binding_changed === true);
+}
+
+function captureSettingsSnapshotStart() {
+    return { url: currentCustomUrlValue(), model: currentCustomModelValue() };
+}
+
+function settingsSnapshotStillMatches(start) {
+    return !!start
+        && currentCustomUrlValue() === start.url
+        && currentCustomModelValue() === start.model;
+}
+
+function hasServerSettingsSnapshot(result) {
+    return !!(isPlainObj(result) && isPlainObj(result.json)
+        && isPlainObj(result.json.error)
+        && typeof result.json.error.current_custom_url === 'string'
+        && typeof result.json.error.current_custom_model === 'string');
+}
+
+// 逐字段校验新鲜度：用户自请求发起以来改过的字段若与快照不同，保留用户新值
+// 不覆盖；未改过的字段可安全对齐到磁盘快照。发生丢弃时刷新状态。
+function applySettingsSnapshotFields(snapshotUrl, snapshotModel, settings, starts) {
+    const currentUrl = currentCustomUrlValue();
+    const currentModel = currentCustomModelValue();
+    let urlFresh = true;
+    let modelFresh = true;
+    for (const start of starts) {
+        if (!start) continue;
+        if (currentUrl !== start.url && snapshotUrl !== currentUrl) urlFresh = false;
+        if (currentModel !== start.model && snapshotModel !== currentModel) modelFresh = false;
+    }
+    if (!urlFresh && !modelFresh) {
+        void refreshStatus();
+        return false;
+    }
+    if (urlFresh) settings.custom_url = snapshotUrl;
+    if (modelFresh) settings.custom_model = snapshotModel;
+    syncNativeCustomDisplay(
+        typeof settings.custom_model === 'string' ? settings.custom_model : '',
+        typeof settings.custom_url === 'string' ? settings.custom_url : '',
+    );
+    if (!urlFresh || !modelFresh) void refreshStatus();
+    return true;
+}
+
+function applyServerSettingsSnapshotIfFresh(result, settings, start) {
+    if (!hasServerSettingsSnapshot(result)) return false;
+    if (!settings) return false;
+    const err = result.json.error;
+    return applySettingsSnapshotFields(
+        err.current_custom_url, err.current_custom_model, settings, [start],
+    );
+}
+
+// release 响应附带磁盘当前 custom_url/model（仅 settings 可读且服务器清理了
+// URL 判定时出现）：用于跨标签场景把本页内存对齐到磁盘，避免旧快照覆盖新值。
+function applyReleaseSettingsSnapshot(cleanupResult, settings, startOverride) {
+    if (!settings || !isPlainObj(cleanupResult)) return false;
+    if (typeof cleanupResult.currentCustomUrl !== 'string'
+        || typeof cleanupResult.currentCustomModel !== 'string') {
+        return false;
+    }
+    const starts = Array.isArray(startOverride) ? startOverride.slice() : [startOverride];
+    starts.push(cleanupResult.settingsStart);
+    return applySettingsSnapshotFields(
+        cleanupResult.currentCustomUrl,
+        cleanupResult.currentCustomModel,
+        settings,
+        starts,
+    );
+}
+
+// release 成功但服务器确认磁盘 URL 并非 relay 目标（url_cleared:false）：
+// 说明另一标签页/用户已把设置改成第三方或网关 base，绝不能用本页旧快照覆盖。
+function releaseUrlWasNotCleared(cleanupResult) {
+    return isPlainObj(cleanupResult) && cleanupResult.urlCleared === false;
+}
+
+// release 报告磁盘 URL 未清（不是 relay 目标）时，判断磁盘是否真的偏离了
+// 本页旧快照：返回的快照仍等于旧快照说明只是旧快照本身不是 relay 目标（例如
+// chat 网关 base），属于正常结果，可以继续按快照恢复；没有快照或与旧快照不同
+// 才视为其他标签页/用户已改动，跳过恢复避免覆盖。
+function releaseDiskDriftedFromSnapshot(cleanupResult, snapshot) {
+    if (!isPlainObj(cleanupResult)) return false;
+    const hasSnapshot = typeof cleanupResult.currentCustomUrl === 'string'
+        && typeof cleanupResult.currentCustomModel === 'string';
+    if (cleanupResult.urlCleared === true) {
+        // 服务器刚清完 URL 又读到非空 URL 或模型已变化：说明清理后其他标签页
+        // 已写入新值，不能用旧快照覆盖。空 URL 且模型未变是正常清理结果；缺少
+        // 安全快照（settings 不可读或 URL 含凭据风险被省略）按未知漂移 fail-closed。
+        return !hasSnapshot || cleanupResult.currentCustomUrl !== ''
+            || cleanupResult.currentCustomModel !== snapshotModelOf(snapshot);
+    }
+    if (cleanupResult.urlCleared !== false) return false;
+    if (!hasSnapshot) return true;
+    return cleanupResult.currentCustomUrl !== snapshotUrlOf(snapshot)
+        || cleanupResult.currentCustomModel !== snapshotModelOf(snapshot);
+}
+
+// 本次接入已把磁盘写成 expectedUrl/expectedModel：release 返回的磁盘快照若
+// 偏离（或清理后 URL 非空），说明另一页面/用户在接入期间改走了设置。与旧
+// 快照比较会把本次自己写入的 URL/model 误判成漂移，这里以本次写入值为准。
+function releaseDiskDriftedFromAttempt(cleanupResult, expectedUrl, expectedModel) {
+    if (!isPlainObj(cleanupResult)) return false;
+    const hasSnapshot = typeof cleanupResult.currentCustomUrl === 'string'
+        && typeof cleanupResult.currentCustomModel === 'string';
+    if (!hasSnapshot) {
+        // 服务器报告了 url_cleared（true/false）却没有可安全展示的磁盘快照：
+        // 无法证明磁盘未被其他页面改走，按未知漂移处理，禁止后续按旧快照
+        // 恢复/清空。无 url_cleared 字段的旧/简化响应保持原行为。
+        return typeof cleanupResult.urlCleared === 'boolean';
+    }
+    const expectedCurrentUrl = cleanupResult.urlCleared === true ? '' : expectedUrl;
+    return cleanupResult.currentCustomUrl !== expectedCurrentUrl
+        || cleanupResult.currentCustomModel !== expectedModel;
+}
+
+function loginCustomUrlNote(outcome, clearedText) {
+    if (outcome && outcome.cleared === true) return clearedText;
+    if (outcome && outcome.unconfirmed === true) return 'Custom URL 清理未确认落盘，请检查设置';
+    return '已保留当前 Custom 设置';
+}
+
+// 登录失效清理：release 明确报告磁盘 URL 不是 relay 目标时，按服务器快照对齐
+// 内存；只有磁盘当前 URL 仍明确属于插件目标（网关数据面或固定 relay URL）才
+// 强清，第三方/空 URL 或快照缺失（URL 含凭据被服务端省略）一律不覆盖。
+// 返回 {cleared, unconfirmed}：cleared=true 表示确实清空并落盘确认；
+// unconfirmed=true 表示尝试强清但落盘未确认；两者都 false 表示保留当前设置。
+async function clearCustomUrlAfterLoginCleanup(cleanupResult, settings, startOverride) {
+    const outcome = (cleared, unconfirmed) => ({
+        cleared: cleared === true,
+        unconfirmed: unconfirmed === true,
+    });
+    if (isPlainObj(cleanupResult)
+        && typeof cleanupResult.currentCustomUrl === 'string'
+        && typeof cleanupResult.currentCustomModel === 'string') {
+        // 无论 url_cleared 是 true 还是 false，只要服务器返回了可安全展示的
+        // 磁盘快照就对齐内存；只有当前 URL 仍明确属于插件目标且等待期间设置
+        // 未被改成更新配置（另一标签页/用户重连、换面或改模型）时才强清。
+        applyReleaseSettingsSnapshot(cleanupResult, settings, startOverride);
+        const currentUrl = currentCustomUrlValue();
+        const pluginOwned = typeof currentUrl === 'string'
+            && (isGatewayDataHostUrl(currentUrl) || L.isPluginRelayCustomUrl(currentUrl));
+        if (!pluginOwned) return outcome(false, false);
+        const baselines = [
+            startOverride,
+            isPlainObj(cleanupResult) ? cleanupResult.settingsStart : null,
+        ].filter((start) => start && typeof start === 'object');
+        if (baselines.length === 0
+            || baselines.some((start) => !settingsSnapshotStillMatches(start))) {
+            return outcome(false, false);
+        }
+        const cleared = await clearCustomUrlAfterLoginClear(true);
+        return outcome(cleared, !cleared);
+    }
+    if (isPlainObj(cleanupResult) && cleanupResult.cleared === true
+        && typeof cleanupResult.urlCleared === 'boolean') {
+        // 清理成功但服务器没有返回可安全展示的磁盘快照（URL 含 userinfo/
+        // query/fragment 被省略，或 settings 不可读）：磁盘当前值无法确认，
+        // 保留当前内存设置并刷新状态，不能强清落盘覆盖其他页面刚写入的配置。
+        void refreshStatus();
+        return outcome(false, false);
+    }
+    const starts = [
+        startOverride,
+        isPlainObj(cleanupResult) ? cleanupResult.settingsStart : null,
+    ];
+    if (starts.some((start) => start && !settingsSnapshotStillMatches(start))) {
+        // 清理失败/无快照且用户在等待期间改了设置：保留当前配置，不能强清。
+        void refreshStatus();
+        return outcome(false, false);
+    }
+    const currentUrl = currentCustomUrlValue();
+    const currentModel = currentCustomModelValue();
+    const pluginOwned = typeof currentUrl === 'string'
+        && (isGatewayDataHostUrl(currentUrl) || L.isPluginRelayCustomUrl(currentUrl));
+    if (!pluginOwned) return outcome(false, false);
+    const alreadyEmpty = typeof currentUrl === 'string' && currentUrl.length === 0
+        && typeof currentModel === 'string' && currentModel.length === 0;
+    if (alreadyEmpty) return outcome(false, false);
+    const cleared = await clearCustomUrlAfterLoginClear(true);
+    return outcome(cleared, !cleared);
+}
+
+// 登录失效清理必须按本次 attempt 栅栏：另一标签页换绑/新接入后，旧标签页的
+// 延迟清理不能撤销新映射或删除新凭据/设置。
+async function handleLoginInvalidCleanup(settings, attemptId, expectedUrl, startOverride) {
+    if (isNewerPluginCustomTarget(currentCustomUrlValue(), expectedUrl)) {
+        return { skipped: true, takenOver: true };
+    }
+    const cleanupResult = await cleanupCustomKey(undefined, { force: true, attemptId });
+    if (isPlainObj(cleanupResult) && cleanupResult.skipped === true) {
+        return { skipped: true, takenOver: true, cleanupResult };
+    }
+    const customUrlOutcome = await clearCustomUrlAfterLoginCleanup(
+        cleanupResult, settings, startOverride,
+    );
+    return {
+        skipped: false,
+        takenOver: false,
+        cleanupResult,
+        customUrlCleared: customUrlOutcome.cleared,
+        customUrlUnconfirmed: customUrlOutcome.unconfirmed,
+    };
+}
+
+// release 确认后按旧快照恢复网关 key（chat 模式）或 relay 凭据（relay 模式）。
+// release 会删除插件自有 Custom 条目，因此 chat 回滚必须重新经 chat /apply-model
+// 写入当前网关 key，不能只恢复 custom_url。
+async function restoreChatKeyAfterRelease(snapshot, context) {
+    const model = snapshotModelOf(snapshot);
+    if (!model) return { ok: false, reason: 'no_model' };
+    const attemptId = newRelayAttemptId();
+    if (!attemptId) return { ok: false, reason: 'attempt_unavailable' };
+    const settings = context && context.settings ? context.settings : null;
+    const result = await request('/apply-model', {
+        method: 'POST',
+        body: JSON.stringify({ model, switchSource: false, attempt_id: attemptId }),
+    });
+    const payload = result.ok && isPlainObj(result.json) ? result.json : null;
+    if (payload && payload.status === 'prepared') {
+        // 旧 chat 模型已不再声明 chat 面：服务端按 relay prepare 写了 pending。
+        // 立即用本次 attempt_id 清理，避免 pending 阻塞后续接入。
+        const cleanup = await cleanupCustomKey(undefined, { force: true, attemptId });
+        return {
+            ok: false,
+            reason: 'model_face_changed',
+            cleared: isPlainObj(cleanup) && cleanup.cleared === true,
+        };
+    }
+    if (!payload || payload.status !== 'applied' || payload.model !== model) {
+        return { ok: false, reason: result.ok ? 'invalid_response' : 'apply_failed' };
+    }
+    // 服务端写 key 的 pre-write 校验与响应返回之间，其他标签页可能把
+    // custom_url 改到第三方；落盘后再复核一次当前 URL 与操作世代，漂移时
+    // 立即按本次 attempt_id 回收刚写入的网关 key，避免它被发往第三方。
+    const fresh = freshChatSettings();
+    const activeUrl = fresh && typeof fresh.custom_url === 'string'
+        ? fresh.custom_url
+        : undefined;
+    const drifted = activeUrl !== L.GATEWAY_CUSTOM_BASE_URL;
+    if (drifted) {
+        const cleanup = await cleanupCustomKey(undefined, { force: true, attemptId });
+        if (settings) applyReleaseSettingsSnapshot(cleanup, settings);
+        return {
+            ok: false,
+            reason: 'context_changed',
+            cleared: isPlainObj(cleanup) && cleanup.cleared === true,
+        };
+    }
+    antitrunc.customKeyPresent = true;
+    resetCustomCleanupThrottle();
+    return { ok: true };
+}
+
+async function restoreRelayModeAfterRelease(settings, snapshot, applyPresetSeq, baseline) {
+    const snapshotUrl = snapshotUrlOf(snapshot);
+    const snapshotModel = snapshotModelOf(snapshot);
+    const face = L.faceForRelayBaseUrl(snapshotUrl);
+    if (!face || !snapshotModel) return { ok: false, reason: 'invalid_snapshot' };
+    const attemptId = newRelayAttemptId();
+    if (!attemptId) return { ok: false, reason: 'attempt_unavailable' };
+    const restorePresetSeq = presetChangeSeq;
+    const priorUrl = settings && typeof settings.custom_url === 'string'
+        ? settings.custom_url
+        : '';
+    const priorModel = settings && typeof settings.custom_model === 'string'
+        ? settings.custom_model
+        : '';
+    // 基线必须在上一笔 release/接入请求之前采样（由调用方传入）：若 release
+    // 在途期间用户改了 custom_model，事后读取的 priorModel 会把新值当成原值，
+    // 让 prepare 的快照核对误判为未漂移并覆盖用户设置。
+    const baselineUrl = baseline && typeof baseline.url === 'string'
+        ? baseline.url
+        : priorUrl;
+    const baselineModel = baseline && typeof baseline.model === 'string'
+        ? baseline.model
+        : priorModel;
+    // 预期磁盘状态：release 成功路径 URL 已被清空（或本来就是空）；chat 失败
+    // 路径磁盘 URL 仍是本次写入的网关 base。prepare 期间服务端观测到的
+    // settings_snapshot 必须与预期一致，否则以服务端快照为准，不用旧快照覆盖。
+    const expectedDiskUrl = (baselineUrl === '' || L.isPluginRelayCustomUrl(baselineUrl))
+        ? ''
+        : baselineUrl;
+    const expectedDiskModel = baselineModel;
+    const baselineStart = { url: expectedDiskUrl, model: expectedDiskModel };
+    const releaseAttempt = () => {
+        const current = currentCustomUrlValue();
+        if (isNewerPluginCustomTarget(current, snapshotUrl) && current !== expectedDiskUrl) {
+            return Promise.resolve({ cleared: false, skipped: true });
+        }
+        return cleanupCustomKey(undefined, { force: true, attemptId });
+    };
+    // 对齐内存到预期磁盘 URL（release 已清空，或 chat 失败路径保持网关 base）。
+    settings.custom_url = expectedDiskUrl;
+    const prepareStart = captureSettingsSnapshotStart();
+    const prep = await request('/apply-model', {
+        method: 'POST',
+        body: JSON.stringify({ model: snapshotModel, switchSource: false, attempt_id: attemptId }),
+    });
+    if (!prep.ok && isSettingsChangedResult(prep)) {
+        // 服务端在 prepare 前/写 pending 后检测到另一页面改了 settings：此时
+        // 它已取消刚写入的 pending（或根本未写）并 tombstone 本次 attempt；
+        // 不能再走通用失败分支的 releaseAttempt（会返回 superseded）然后让
+        // 调用方按旧内存 URL 清空/落盘覆盖第三方配置。先按新鲜度对齐服务端
+        // 安全快照，再按磁盘漂移返回；无安全快照则保留内存并刷新 /status。
+        let applied = false;
+        const err = prep.json && isPlainObj(prep.json.error) ? prep.json.error : null;
+        if (hasServerSettingsSnapshot(prep)) {
+            applied = applySettingsSnapshotFields(
+                err.current_custom_url, err.current_custom_model, settings,
+                [baselineStart, prepareStart],
+            );
+        }
+        if (!applied) void refreshStatus();
+        let cleanupFailed = false;
+        if (err && err.active_cleanup_failed === true) {
+            // 服务端确认仍有 active relay 凭据未能清理（URL 已指向第三方/不可读）：
+            // 必须重试全量清理，不能把残留插件凭据留在第三方地址下。
+            const cleanup = await cleanupCustomKey(undefined, { force: true });
+            cleanupFailed = !(isPlainObj(cleanup) && cleanup.cleared === true);
+            antitrunc.customKeyPresent = null;
+        } else if (err && err.code === 'custom_source_write_partial') {
+            // 仅本次 prepare 的 pending 清理失败：只重试 pending_only，保留 active。
+            const cleanup = await cleanupCustomKey(undefined, {
+                force: true, pendingOnly: true, attemptId,
+            });
+            const cleared = isPlainObj(cleanup) && cleanup.cleared === true;
+            const skipped = isPlainObj(cleanup) && cleanup.skipped === true;
+            cleanupFailed = !cleared && !skipped;
+        }
+        return {
+            ok: false,
+            reason: 'settings_changed',
+            cleared: false,
+            cleanupSkipped: false,
+            cleanupFailed,
+            diskChanged: true,
+        };
+    }
+    if (!prep.ok && isBindingChangedResult(prep)) {
+        // 绑定/登录已变化：服务端不会接受旧接入的恢复，也禁止用旧快照回滚。
+        // 只按新鲜度对齐服务端安全快照（或刷新 /status），并标记磁盘已变化，
+        // 防止调用方把旧 relay URL 清空后落盘覆盖新绑定设置。
+        let applied = false;
+        const err = prep.json && isPlainObj(prep.json.error) ? prep.json.error : null;
+        if (hasServerSettingsSnapshot(prep)) {
+            applied = applySettingsSnapshotFields(
+                err.current_custom_url, err.current_custom_model, settings,
+                [baselineStart, prepareStart],
+            );
+        }
+        if (!applied) void refreshStatus();
+        return {
+            ok: false,
+            reason: 'binding_changed',
+            cleared: false,
+            cleanupSkipped: false,
+            cleanupFailed: false,
+            diskChanged: true,
+        };
+    }
+    const prepared = prep.ok
+        ? L.validateRelayPrepareResult(prep.json, snapshotModel, state.status, attemptId)
+        : { ok: false };
+    const afterPrepareUrl = currentCustomUrlValue();
+    const afterPrepareModel = currentCustomModelValue();
+    const snapshotMismatch = !!(prepared.ok
+        && (prepared.settingsSnapshot.customUrl !== expectedDiskUrl
+            || prepared.settingsSnapshot.customModel !== expectedDiskModel));
+    const contextChanged = afterPrepareUrl !== expectedDiskUrl
+        || afterPrepareModel !== expectedDiskModel;
+    if (!prepared.ok || prepared.baseUrl !== snapshotUrl || snapshotMismatch || contextChanged) {
+        let cleanup;
+        if (snapshotMismatch) {
+            // prepare 观测到磁盘已被改走：先只取消本次 prepare 的 pending，
+            // 避免误删正在使用的 active 凭据；失败再按 attempt 栅栏做完整清理。
+            cleanup = await cleanupCustomKey(undefined, {
+                force: true, pendingOnly: true, attemptId,
+            });
+            const pendingSkipped = isPlainObj(cleanup) && cleanup.skipped === true;
+            const pendingCleared = isPlainObj(cleanup) && cleanup.cleared === true;
+            // 只有服务端明确报告 pending 已有 new_fingerprint 时才退回完整清理；
+            // 存储/读取失败等不确定结果不得扩大成会删除 active 凭据的清理。
+            if (!pendingSkipped && !pendingCleared
+                && isPlainObj(cleanup) && cleanup.reason === 'pending_has_credential') {
+                cleanup = await releaseAttempt();
+            }
+        } else {
+            cleanup = await releaseAttempt();
+        }
+        const cleanupSkipped = isPlainObj(cleanup) && cleanup.skipped === true;
+        const cleanupCleared = isPlainObj(cleanup) && cleanup.cleared === true;
+        const cleanupFailed = snapshotMismatch && !cleanupSkipped && !cleanupCleared;
+        let diskChanged = false;
+        if (snapshotMismatch) {
+            // release 响应没有新鲜可用的磁盘快照（或用户在清理期间又改了设置）：
+            // 保留当前内存值并刷新 /status，绝不能用 prepare 阶段读到的旧快照覆盖。
+            if (!applyReleaseSettingsSnapshot(cleanup, settings, [baselineStart, prepareStart])) {
+                void refreshStatus();
+            }
+            diskChanged = true;
+        } else if (cleanupSkipped) {
+            // 清理被更新接入取代（绑定已变化/新目标接管）：禁止清空或回滚落盘。
+            void refreshStatus();
+            diskChanged = true;
+        } else {
+            diskChanged = releaseDiskDriftedFromSnapshot(cleanup, snapshot);
+            if (diskChanged) {
+                if (!applyReleaseSettingsSnapshot(cleanup, settings, [baselineStart, prepareStart])) {
+                    void refreshStatus();
+                }
+            }
+        }
+        let reason;
+        if (snapshotMismatch) reason = cleanupFailed ? 'cleanup_failed' : 'settings_changed';
+        else if (cleanupSkipped) reason = 'binding_changed';
+        else if (!prepared.ok || prepared.baseUrl !== snapshotUrl) reason = 'prepare_failed';
+        else if (applyPresetSeq !== presetChangeSeq) reason = 'preset_changed';
+        else reason = 'context_changed';
+        return {
+            ok: false,
+            reason,
+            cleared: cleanupCleared,
+            cleanupSkipped,
+            cleanupFailed,
+            diskChanged,
+        };
+    }
+    settings.custom_url = snapshotUrl;
+    settings.custom_model = snapshotModel;
+    const saved = await persistSettings();
+    state.settingsSaveUncertain = saved.uncertain === true;
+    const afterPersistUrl = currentCustomUrlValue();
+    const afterPersistModel = currentCustomModelValue();
+    if (saved.uncertain || !saved.ok
+        || !canRestoreRelayApplySnapshot(applyPresetSeq, snapshotUrl, snapshotModel)
+        || afterPersistUrl !== snapshotUrl || afterPersistModel !== snapshotModel) {
+        const cleanup = await releaseAttempt();
+        const cleanupSkipped = isPlainObj(cleanup) && cleanup.skipped === true;
+        if (cleanupSkipped) {
+            void refreshStatus();
+            return {
+                ok: false,
+                reason: 'binding_changed',
+                saved,
+                cleared: false,
+                cleanupSkipped: true,
+                diskChanged: true,
+            };
+        }
+        const diskChanged = releaseDiskDriftedFromAttempt(cleanup, snapshotUrl, snapshotModel);
+        if (diskChanged) {
+            if (!applyReleaseSettingsSnapshot(cleanup, settings, [baselineStart, prepareStart])) void refreshStatus();
+        } else if (afterPersistUrl === snapshotUrl) settings.custom_url = '';
+        return {
+            ok: false,
+            reason: 'persist_failed',
+            saved,
+            cleared: isPlainObj(cleanup) && cleanup.cleared === true,
+            diskChanged,
+        };
+    }
+    const syncStart = captureSettingsSnapshotStart();
+    const sync = await request('/relay-sync', {
+        method: 'POST',
+        body: JSON.stringify({ attempt_id: attemptId }),
+    });
+    const synced = sync.ok
+        ? L.validateRelaySyncResult(sync.json, prepared.face)
+        : { ok: false };
+    const afterSyncUrl = currentCustomUrlValue();
+    const afterSyncModel = currentCustomModelValue();
+    if (!synced.ok
+        || !canRestoreRelayApplySnapshot(applyPresetSeq, snapshotUrl, snapshotModel)
+        || afterSyncUrl !== snapshotUrl || afterSyncModel !== snapshotModel) {
+        const syncSettingsChanged = !sync.ok && isSettingsChangedResult(sync);
+        const syncBindingChanged = !sync.ok && isBindingChangedResult(sync);
+        const cleanup = await releaseAttempt();
+        const cleanupSkipped = isPlainObj(cleanup) && cleanup.skipped === true;
+        const diskChanged = releaseDiskDriftedFromAttempt(cleanup, snapshotUrl, snapshotModel);
+        if (syncSettingsChanged || syncBindingChanged || cleanupSkipped) {
+            // 绑定/设置已变化或清理被更新接入取代：不得再用旧快照清空/回滚并
+            // 落盘覆盖磁盘设置；优先对齐 release 快照，其次同步错误安全快照，
+            // 都没有则刷新 /status。标记 diskChanged 让调用方跳过后续清空落盘。
+            if (!applyReleaseSettingsSnapshot(cleanup, settings, syncStart)) {
+                if (!applyServerSettingsSnapshotIfFresh(sync, settings, syncStart)) {
+                    void refreshStatus();
+                }
+            }
+            return {
+                ok: false,
+                reason: (syncBindingChanged || cleanupSkipped)
+                    ? 'binding_changed'
+                    : 'settings_changed',
+                saved,
+                cleared: isPlainObj(cleanup) && cleanup.cleared === true,
+                cleanupSkipped,
+                diskChanged: true,
+            };
+        }
+        if (diskChanged) {
+            if (!applyReleaseSettingsSnapshot(cleanup, settings, syncStart)) void refreshStatus();
+        } else if (afterSyncUrl === snapshotUrl) settings.custom_url = '';
+        return {
+            ok: false,
+            reason: synced.ok ? 'context_changed' : 'sync_failed',
+            saved,
+            cleared: isPlainObj(cleanup) && cleanup.cleared === true,
+            diskChanged,
+        };
+    }
+    antitrunc.customKeyPresent = true;
+    resetCustomCleanupThrottle();
+    const displaySynced = restoreDisplaySynced(restorePresetSeq);
+    if (displaySynced) syncNativeCustomDisplay(snapshotModel, snapshotUrl);
+    return { ok: true, saved, displaySynced, face: prepared.face };
+}
+
+// chat 面接入失败但旧快照是 relay 配置：服务端在切换前已按归属清理旧 relay
+// 凭据/归属，不能只把 relay URL 写回设置（那会留下无凭据的 broken source）。
+// 按旧快照重新走 prepare → persist → /relay-sync 恢复 relay 模式；恢复失败时
+// 清空并落盘 Custom URL，避免停留在无凭据的网关/中继地址上。
+async function restoreRelayAfterChatApplyFailure(settings, snapshot, applyPresetSeq, attemptedModel) {
+    const restorePresetSeq = presetChangeSeq;
+    const baseline = {
+        url: currentCustomUrlValue(),
+        model: typeof attemptedModel === 'string' ? attemptedModel : currentCustomModelValue(),
+    };
+    const outcome = await restoreRelayModeAfterRelease(
+        settings, snapshot, applyPresetSeq, baseline,
+    );
+    if (outcome.ok) return outcome;
+    if (outcome.cleanupFailed) {
+        return {
+            ok: false,
+            reason: outcome.reason,
+            saved: null,
+            cleanupFailed: true,
+            diskChanged: outcome.diskChanged === true,
+        };
+    }
+    if (outcome.cleanupSkipped) {
+        return {
+            ok: false,
+            reason: outcome.reason,
+            saved: null,
+            cleanupSkipped: true,
+            diskChanged: outcome.diskChanged === true,
+        };
+    }
+    if (outcome.diskChanged) {
+        return { ok: false, reason: outcome.reason, saved: null, diskChanged: true };
+    }
+    const currentUrl = currentCustomUrlValue();
+    const ownsCurrentUrl = currentUrl === snapshotUrlOf(snapshot) || currentUrl === '';
+    if (!ownsCurrentUrl) {
+        return { ok: false, reason: outcome.reason, saved: null };
+    }
+    settings.custom_url = '';
+    const saved = await persistSettings();
+    state.settingsSaveUncertain = saved.uncertain === true;
+    if (restoreDisplaySynced(restorePresetSeq)) {
+        syncNativeCustomDisplay(snapshotModelOf(snapshot), '');
+    }
+    return { ok: false, reason: outcome.reason, saved };
+}
+
+async function restoreSnapshotAfterRelease(settings, snapshot, applyPresetSeq, baseline) {
+    const snapshotUrl = snapshotUrlOf(snapshot);
+    if (L.isPluginRelayCustomUrl(snapshotUrl)) {
+        const relayBaseline = baseline || {
+            url: snapshotUrlOf(snapshot),
+            model: snapshotModelOf(snapshot),
+        };
+        const relayOutcome = await restoreRelayModeAfterRelease(
+            settings, snapshot, applyPresetSeq, relayBaseline,
+        );
+        return {
+            restored: relayOutcome.ok ? { ok: true } : { ok: false },
+            displaySynced: relayOutcome.ok ? relayOutcome.displaySynced !== false : false,
+            keyRestored: relayOutcome.ok,
+            modeRestored: relayOutcome.ok,
+            reason: relayOutcome.reason || null,
+            diskChanged: relayOutcome.diskChanged === true,
+            cleanupFailed: relayOutcome.cleanupFailed === true,
+        };
+    }
+    const restorePresetSeq = presetChangeSeq;
+    restoreModelSettings(settings, snapshot);
+    const restored = await persistSettings();
+    state.settingsSaveUncertain = restored.uncertain === true;
+    const displaySynced = restoreDisplaySynced(restorePresetSeq);
+    if (displaySynced) restoreApplySnapshotDisplay(snapshot);
+    let keyRestored = true;
+    if (snapshotUrl === L.GATEWAY_CUSTOM_BASE_URL) {
+        if (restored.ok && !restored.uncertain) {
+            const key = await restoreChatKeyAfterRelease(snapshot, { settings });
+            keyRestored = key.ok;
+        } else {
+            keyRestored = false;
+        }
+    }
+    return { restored, displaySynced, keyRestored, modeRestored: true, reason: null };
+}
+
+// prepare 结果不确定/响应非法/取消时：先 release 清理 pending 与插件条目，
+// 若当前设置仍等于旧快照则按旧模式恢复（含 chat 网关 key 或 relay 凭据）。
+async function cleanupAndRestoreSnapshot(settings, snapshot, applyPresetSeq, attemptId) {
+    const expectedUrl = snapshotUrlOf(snapshot);
+    if (isNewerPluginCustomTarget(currentCustomUrlValue(), expectedUrl)) {
+        return { cleared: false, restored: null, takenOver: true };
+    }
+    const cleanup = await releaseCustomKeyUnlessTakenOver(expectedUrl, attemptId);
+    const skipped = isPlainObj(cleanup) && cleanup.skipped === true;
+    if (skipped) return { cleared: false, restored: null, takenOver: true };
+    const cleared = isPlainObj(cleanup) && cleanup.cleared === true;
+    if (!cleared) return { cleared: false, restored: null };
+    if (releaseDiskDriftedFromSnapshot(cleanup, snapshot)) {
+        applyReleaseSettingsSnapshot(cleanup, settings);
+        return { cleared: true, restored: null, diskChanged: true };
+    }
+    const latest = freshChatSettings();
+    const currentUrl = latest && typeof latest.custom_url === 'string' ? latest.custom_url : '';
+    const canRestore = currentUrl === expectedUrl
+        && (applyPresetSeq === presetChangeSeq || presetOwnsCustomUrl === false);
+    if (!canRestore) {
+        // 未按旧快照恢复（预设接管同 URL / 当前 URL 已变）：release 已清掉
+        // 服务器上的 relay URL/凭据，本页内存必须对齐磁盘快照，避免后续保存
+        // 把无凭据的 relay 地址写回；快照不可用或已过时则刷新状态。
+        if (!applyReleaseSettingsSnapshot(cleanup, settings)) void refreshStatus();
+        return { cleared: true, restored: null, diskChanged: true };
+    }
+    const restored = await restoreSnapshotAfterRelease(settings, snapshot, applyPresetSeq);
+    if (restored && restored.cleanupFailed) {
+        return {
+            cleared: false,
+            restored: null,
+            cleanupFailed: true,
+            diskChanged: restored.diskChanged === true,
+        };
+    }
+    if (restored && restored.diskChanged) {
+        return { cleared: true, restored: null, diskChanged: true };
+    }
+    return { cleared: true, restored };
+}
+
+// 非 chat 面失败/取消时先恢复本次快照，再无条件调用 /release-custom-key：
+// 服务端只清精确匹配的插件 relay URL 与插件自有条目，用户自有配置保留。
+// 恢复落盘失败时仍执行 release，避免中继凭据留在可能仍指向中继的配置上。
+async function restoreRelaySettingsAndRelease(settings, snapshot, applyPresetSeq, targetUrl, attemptId, attemptedModel) {
+    // 等待落盘期间用户可能已把 custom_url 改到第三方目标（或预设接管了 URL）：
+    // 此时只能撤销映射并清理插件条目，不能用旧快照覆盖当前设置。
+    if (!canRestoreRelayApplySnapshot(applyPresetSeq, targetUrl)) {
+        const cleanup = await releaseCustomKeyUnlessTakenOver(targetUrl, attemptId);
+        const cleared = isPlainObj(cleanup) && cleanup.cleared === true;
+        if (cleared && !applyReleaseSettingsSnapshot(cleanup, settings)) void refreshStatus();
+        return {
+            restored: { ok: false },
+            displaySynced: false,
+            cleared,
+            modeRestored: false,
+            skippedRestore: true,
+            cleanupSkipped: isPlainObj(cleanup) && cleanup.skipped === true,
+        };
+    }
+    const baseline = {
+        url: targetUrl,
+        model: typeof attemptedModel === 'string' ? attemptedModel : currentCustomModelValue(),
+    };
+    // 先按 attempt_id 释放本次接入：若同目标已有更新接入（superseded），
+    // 必须在改动 settings 之前停手，不能用旧快照覆盖较新接入的配置。
+    const cleanup = await releaseCustomKeyUnlessTakenOver(targetUrl, attemptId);
+    const cleanupSkipped = isPlainObj(cleanup) && cleanup.skipped === true;
+    const cleared = isPlainObj(cleanup) && cleanup.cleared === true;
+    if (cleanupSkipped) {
+        return {
+            restored: { ok: false },
+            displaySynced: false,
+            cleared: false,
+            modeRestored: false,
+            skippedRestore: true,
+            cleanupSkipped: true,
+        };
+    }
+    if (!cleared) {
+        return {
+            restored: { ok: false },
+            displaySynced: false,
+            cleared: false,
+            modeRestored: false,
+            skippedRestore: true,
+            cleanupSkipped: false,
+        };
+    }
+    const diskDrifted = typeof attemptedModel === 'string'
+        ? releaseDiskDriftedFromAttempt(cleanup, targetUrl, attemptedModel)
+        : releaseDiskDriftedFromSnapshot(cleanup, snapshot);
+    const userChangedModel = typeof attemptedModel === 'string'
+        && currentCustomModelValue() !== attemptedModel;
+    if (diskDrifted) {
+        const preserveModel = userChangedModel ? currentCustomModelValue() : null;
+        applyReleaseSettingsSnapshot(cleanup, settings);
+        if (preserveModel !== null) {
+            settings.custom_model = preserveModel;
+            syncNativeCustomDisplay(preserveModel, settings.custom_url);
+        }
+        return {
+            restored: { ok: false },
+            displaySynced: false,
+            cleared: true,
+            modeRestored: false,
+            skippedRestore: true,
+            cleanupSkipped: false,
+            diskChanged: true,
+        };
+    }
+    if (userChangedModel) {
+        // 用户在落盘期间改了模型：不能把旧快照整体恢复覆盖新模型；只对齐
+        // 服务器确认后的 URL（通常已清空），保留用户模型并刷新状态。
+        const preserveModel = currentCustomModelValue();
+        if (applyReleaseSettingsSnapshot(cleanup, settings)) {
+            settings.custom_model = preserveModel;
+            syncNativeCustomDisplay(preserveModel, settings.custom_url);
+        } else {
+            alignMemoryAfterReleaseWithoutRestore(settings, snapshot, targetUrl, attemptedModel);
+            void refreshStatus();
+        }
+        return {
+            restored: { ok: false },
+            displaySynced: false,
+            cleared: true,
+            modeRestored: false,
+            skippedRestore: true,
+            cleanupSkipped: false,
+        };
+    }
+    const snapshotUrl = snapshotUrlOf(snapshot);
+    if (L.isPluginRelayCustomUrl(snapshotUrl)) {
+        const relayRestore = await restoreRelayModeAfterRelease(
+            settings, snapshot, applyPresetSeq, baseline,
+        );
+        return {
+            restored: { ok: relayRestore.ok, saved: relayRestore.saved || null },
+            displaySynced: relayRestore.ok ? relayRestore.displaySynced !== false : false,
+            cleared: relayRestore.cleanupFailed === true ? false : true,
+            modeRestored: relayRestore.ok,
+            diskChanged: relayRestore.diskChanged === true,
+            cleanupFailed: relayRestore.cleanupFailed === true,
+        };
+    }
+    const restorePresetSeq = presetChangeSeq;
+    restoreModelSettings(settings, snapshot);
+    const restored = await persistSettings();
+    state.settingsSaveUncertain = restored.uncertain === true;
+    const displaySynced = restoreDisplaySynced(restorePresetSeq);
+    if (displaySynced) restoreApplySnapshotDisplay(snapshot);
+    let modeRestored = true;
+    if (snapshotUrl === L.GATEWAY_CUSTOM_BASE_URL) {
+        if (restored.ok && !restored.uncertain) {
+            const key = await restoreChatKeyAfterRelease(snapshot, { settings });
+            modeRestored = key.ok;
+        } else {
+            modeRestored = false;
+        }
+    }
+    return { restored, displaySynced, cleared: true, modeRestored };
+}
+
+async function runApplyRelayModel(name, switchSource, applySeq, applyPresetSeq, face, settings) {
+    const snapshot = snapshotModelSettings(settings);
+    const attemptId = newRelayAttemptId();
+    if (!attemptId) {
+        resetApplyConfirmIfCurrent(applySeq);
+        agToast('error', '模型接入失败：无法生成安全接入标识，未发起接入。');
+        renderModels();
+        return;
+    }
+    const prepareStart = captureSettingsSnapshotStart();
+    const prepareResult = await request('/apply-model', {
+        method: 'POST',
+        body: JSON.stringify({ model: name, switchSource, attempt_id: attemptId }),
+    });
+    if (!prepareResult.ok) {
+        const loginInvalid = isLoginInvalidResult(prepareResult);
+        if (loginInvalid) {
+            const loginCleanup = await handleLoginInvalidCleanup(
+                settings, attemptId, snapshotUrlOf(snapshot), prepareStart,
+            );
+            resetApplyConfirmIfCurrent(applySeq);
+            if (loginCleanup.skipped) {
+                agToast('error', `模型接入失败：${describeError(prepareResult, '服务器未确认接入')}（登录已失效，但当前 Custom 设置已被新的接入接管，未清理当前设置）`);
+            } else {
+                reportLoginInvalid((message) => agToast('warning', message));
+                const loginNote = loginCustomUrlNote({
+                    cleared: loginCleanup.customUrlCleared === true,
+                    unconfirmed: loginCleanup.customUrlUnconfirmed === true,
+                }, '已清空 Custom URL');
+                agToast('error', `模型接入失败：${describeError(prepareResult, '服务器未确认接入')}（登录已失效，${loginNote}，请重新连接）`);
+            }
+            renderModels();
+            return;
+        }
+        if (isSettingsChangedResult(prepareResult)) {
+            applyServerSettingsSnapshotIfFresh(prepareResult, settings, prepareStart);
+            const err = prepareResult.json && isPlainObj(prepareResult.json.error)
+                ? prepareResult.json.error
+                : null;
+            let cleanupNote = '';
+            if (err && err.active_cleanup_failed === true) {
+                // 服务端无法确认 active relay 凭据已从第三方 URL 下移除：重试全量清理。
+                const cleanup = await cleanupCustomKey(undefined, { force: true });
+                const cleared = isPlainObj(cleanup) && cleanup.cleared === true;
+                antitrunc.customKeyPresent = null;
+                cleanupNote = cleared
+                    ? '（服务器插件残留凭据清理失败，已重试清理）'
+                    : '（服务器插件残留凭据清理未确认，请重试清理或退出登录）';
+            } else if (err && err.code === 'custom_source_write_partial') {
+                // 只有本次 prepare 的 pending 清理失败；只重试 pending_only，不能
+                // 升级为会删除 active relay 凭据的全量清理。
+                const cleanup = await cleanupCustomKey(undefined, {
+                    force: true, pendingOnly: true, attemptId,
+                });
+                const cleared = isPlainObj(cleanup) && cleanup.cleared === true;
+                const skipped = isPlainObj(cleanup) && cleanup.skipped === true;
+                if (!cleared && !skipped) cleanupNote = '（本次待激活凭据清理未确认，请重试）';
+            }
+            resetApplyConfirmIfCurrent(applySeq);
+            agToast('warning', `模型接入失败：${describeError(prepareResult, '服务器未确认接入')}（服务器检测到 Custom 设置已变更，未写入 pending，未覆盖当前设置${cleanupNote}）`);
+            renderModels();
+            return;
+        }
+        if (isBindingChangedResult(prepareResult)) {
+            if (!applyServerSettingsSnapshotIfFresh(prepareResult, settings, prepareStart)) {
+                void refreshStatus();
+            }
+            antitrunc.customKeyPresent = null;
+            resetApplyConfirmIfCurrent(applySeq);
+            agToast('error', `模型接入失败：${describeError(prepareResult, '服务器未确认接入')}（登录或绑定状态已变更，未回滚当前设置；请刷新状态后重试）`);
+            renderModels();
+            return;
+        }
+        if (isUncertainRelayWrite(prepareResult)) {
+            const outcome = await cleanupAndRestoreSnapshot(settings, snapshot, applyPresetSeq, attemptId);
+            resetApplyConfirmIfCurrent(applySeq);
+            if (outcome.takenOver) {
+                antitrunc.customKeyPresent = null;
+                agToast('warning', `模型接入结果未知：${describeError(prepareResult, '服务器未确认接入')}（当前 Custom 设置已被新的接入接管，保留当前凭据，未清理）。`);
+            } else if (!outcome.cleared) {
+                antitrunc.customKeyPresent = null;
+                agToast('error', `模型接入结果未知：${describeError(prepareResult, '服务器未确认接入')}，且清理未确认；请重试或退出登录清理后再试。`);
+            } else if (outcome.restored) {
+                agToast('warning', restoreOutcomeComplete(outcome.restored)
+                    ? `模型接入结果未知：${describeError(prepareResult, '服务器未确认接入')}（已清理并恢复原 Custom 设置）。`
+                    : `模型接入结果未知：${describeError(prepareResult, '服务器未确认接入')}（已清理，但原 Custom 设置或凭据未能完全恢复，请重新接入模型）。`);
+            } else {
+                agToast('warning', `模型接入结果未知：${describeError(prepareResult, '服务器未确认接入')}（已清理插件凭据，未修改当前设置）。`);
+            }
+            renderModels();
+            renderAntitrunc();
+            return;
+        }
+        resetApplyConfirmIfCurrent(applySeq);
+        agToast('error', `模型接入失败：${describeError(prepareResult, '服务器未确认接入')}（未修改 Custom 设置）`);
+        renderModels();
+        return;
+    }
+    const prepared = L.validateRelayPrepareResult(prepareResult.json, name, state.status, attemptId);
+    if (!prepared.ok) {
+        // 200 但响应非法：服务端可能已写入 pending；清理并按旧快照恢复。
+        const outcome = await cleanupAndRestoreSnapshot(settings, snapshot, applyPresetSeq, attemptId);
+        resetApplyConfirmIfCurrent(applySeq);
+        if (outcome.takenOver) {
+            antitrunc.customKeyPresent = null;
+            agToast('error', `模型接入失败：服务器 prepare 响应不符合契约（${prepared.reason}）（当前 Custom 设置已被新的接入接管，保留当前凭据，未清理）。`);
+        } else if (!outcome.cleared) {
+            antitrunc.customKeyPresent = null;
+            agToast('error', `模型接入失败：服务器 prepare 响应不符合契约（${prepared.reason}），且清理未确认；请重试或退出登录清理。`);
+        } else if (outcome.restored) {
+            agToast('error', restoreOutcomeComplete(outcome.restored)
+                ? `模型接入失败：服务器 prepare 响应不符合契约（${prepared.reason}），已清理并恢复原 Custom 设置。`
+                : `模型接入失败：服务器 prepare 响应不符合契约（${prepared.reason}），已清理但原 Custom 设置或凭据未能完全恢复，请检查设置后重新接入。`);
+        } else {
+            agToast('error', `模型接入失败：服务器 prepare 响应不符合契约（${prepared.reason}），已清理插件凭据，未修改当前设置。`);
+        }
+        renderModels();
+        renderAntitrunc();
+        return;
+    }
+    if (applySeq !== modelRequestSeq || applyPresetSeq !== presetChangeSeq) {
+        const outcome = await cleanupAndRestoreSnapshot(settings, snapshot, applyPresetSeq, attemptId);
+        resetApplyConfirmIfCurrent(applySeq);
+        if (outcome.takenOver) {
+            antitrunc.customKeyPresent = null;
+            agToast('warning', '接入已取消或设置已变更：当前 Custom 设置已被新的接入接管，保留当前凭据，未清理。');
+        } else if (!outcome.cleared) {
+            antitrunc.customKeyPresent = null;
+            agToast('warning', '接入已取消或设置已变更，且清理未确认；请重试清理或退出登录。');
+        } else if (outcome.diskChanged) {
+            agToast('warning', '接入已取消或设置已变更：其他页面已修改 Custom 设置，已清理本次 pending，未覆盖当前设置。');
+        } else if (outcome.restored) {
+            agToast('warning', restoreOutcomeComplete(outcome.restored)
+                ? '接入已取消或设置已变更：已清理本次 pending 并恢复原 Custom 设置。'
+                : '接入已取消或设置已变更：已清理本次 pending，但原 Custom 设置或凭据未能完全恢复，请检查设置。');
+        } else {
+            agToast('warning', '接入已取消或设置已变更：已清理本次 pending，未修改当前设置。');
+        }
+        renderModels();
+        renderAntitrunc();
+        return;
+    }
+
+    // 服务端 prepare 时观测到的磁盘设置必须与本页发起前的快照一致；同时本页
+    // 当前设置也必须仍等于请求发起时的值。若另一标签页或本页在 prepare 响应
+    // 返回前改了 Custom URL/model，不能用旧快照覆盖更新的当前配置。
+    const serverSnapshot = prepared.settingsSnapshot;
+    const localSettingsChanged = !settingsSnapshotStillMatches(prepareStart);
+    const serverSnapshotChanged = !!(serverSnapshot
+        && (serverSnapshot.customUrl !== snapshotUrlOf(snapshot)
+            || serverSnapshot.customModel !== snapshotModelOf(snapshot)));
+    if (localSettingsChanged || serverSnapshotChanged) {
+        // 先只取消本次 prepare 写入的 pending：若原配置是活跃 relay，不能把
+        // 正在使用的 active 凭据/映射一起删掉。只有服务端明确报告 pending
+        // 已带 new_fingerprint 时才退回完整清理；无 pending 视同无需清理，
+        // 存储/读取失败等不确定结果不得扩大成删除 active 凭据的清理。
+        let cleanup = await cleanupCustomKey(undefined, {
+            force: true, pendingOnly: true, attemptId,
+        });
+        let cleanupSkipped = isPlainObj(cleanup) && cleanup.skipped === true;
+        let cleared = isPlainObj(cleanup) && cleanup.cleared === true;
+        if (!cleanupSkipped && !cleared
+            && isPlainObj(cleanup) && cleanup.reason === 'pending_has_credential') {
+            cleanup = await cleanupCustomKey(undefined, { force: true, attemptId });
+            cleanupSkipped = isPlainObj(cleanup) && cleanup.skipped === true;
+            cleared = isPlainObj(cleanup) && cleanup.cleared === true;
+        }
+        if (!cleanupSkipped) {
+            // release 响应没有新鲜可用的磁盘快照时保留当前内存并刷新 /status，
+            // 不写回 prepare 阶段观测到的旧 settings_snapshot。
+            if (!applyReleaseSettingsSnapshot(cleanup, settings, prepareStart)) {
+                void refreshStatus();
+            }
+        } else {
+            antitrunc.customKeyPresent = null;
+        }
+        resetApplyConfirmIfCurrent(applySeq);
+        const changeSource = localSettingsChanged
+            ? '本页 Custom 设置已在等待期间被修改'
+            : '服务器检测到 Custom 设置已被其他页面修改';
+        if (cleanupSkipped) {
+            const pendingGone = isPlainObj(cleanup) && cleanup.reason === 'not_pending';
+            agToast('warning', pendingGone
+                ? '模型接入失败：本次 pending 已不存在，保留当前设置，未覆盖。'
+                : '模型接入失败：当前 Custom 设置已被新的接入接管，保留当前凭据，未覆盖设置。');
+        } else if (cleared) {
+            agToast('warning', `模型接入失败：${changeSource}，已清理本次 pending 并保留当前设置。`);
+        } else {
+            antitrunc.customKeyPresent = null;
+            agToast('error', `模型接入失败：${changeSource}，且本次 pending 清理未确认；请重试清理或退出登录。`);
+        }
+        renderModels();
+        return;
+    }
+
+    // prepare 已确认；此时才把固定 relay base 与模型写入 ST 设置并等待落盘。
+    settings.custom_url = prepared.baseUrl;
+    settings.custom_model = name;
+    const saved = await persistSettings();
+    state.settingsSaveUncertain = saved.uncertain === true;
+    if (!relayApplyContextUnchanged(applySeq, applyPresetSeq, prepared.baseUrl, name)) {
+        const outcome = await restoreRelaySettingsAndRelease(
+            settings, snapshot, applyPresetSeq, prepared.baseUrl, attemptId, name,
+        );
+        resetApplyConfirmIfCurrent(applySeq);
+        if (outcome.cleanupSkipped) {
+            agToast('warning', '接入已取消：当前 Custom 设置已被新的接入接管，保留当前凭据，未清理。');
+        } else if (!outcome.cleared) {
+            agToast('warning', '接入已取消：清理未确认，请重试清理或退出登录；当前设置可能仍指向中继。');
+        } else if (outcome.diskChanged) {
+            agToast('warning', '接入已取消：其他页面已修改 Custom 设置，已清理插件凭据，未覆盖当前设置。');
+        } else if (outcome.displaySynced) {
+            const restoredOk = !!(outcome.restored && outcome.restored.ok === true);
+            const modeRestored = outcome.modeRestored !== false;
+            agToast('warning', restoredOk && modeRestored
+                ? '接入已取消：已恢复原 Custom 设置，未写入 relay credential。'
+                : (restoredOk
+                    ? '接入已取消：已恢复原 Custom 设置，但原网关 key 未恢复，请重新接入模型。'
+                    : '接入已取消：内存设置已恢复但落盘未确认，请检查 Custom URL/模型后再生成。'));
+        } else if (applyPresetSeq !== presetChangeSeq) {
+            agToast('warning', '接入已取消：期间预设已变更，已撤销 relay 映射并清理插件条目；请检查当前 Custom 设置。');
+        } else {
+            agToast('warning', '接入已取消：已撤销 relay 映射并清理插件条目，但原 Custom 设置未能恢复；请检查当前 Custom 设置。');
+        }
+        renderModels();
+        return;
+    }
+    if (saved.uncertain || !saved.ok) {
+        const outcome = await restoreRelaySettingsAndRelease(
+            settings, snapshot, applyPresetSeq, prepared.baseUrl, attemptId, name,
+        );
+        resetApplyConfirmIfCurrent(applySeq);
+        const savedDetail = saved.uncertain
+            ? `无法确认设置已保存：${describeError({ error: { code: saved.reason || 'save_unconfirmed', message: '设置保存未确认' } }, '设置保存失败')}`
+            : `设置保存失败：${saved.reason || '未确认落盘'}`;
+        if (outcome.cleanupSkipped) {
+            agToast('warning', `${savedDetail}（当前 Custom 设置已被新的接入接管，保留当前凭据，未清理）。`);
+        } else if (!outcome.cleared) {
+            agToast('warning', `${savedDetail}。未写入 relay credential，但清理未确认；请重试清理或退出登录。`);
+        } else if (outcome.diskChanged) {
+            agToast('warning', `${savedDetail}。其他页面已修改 Custom 设置，已清理插件凭据，未覆盖当前设置。`);
+        } else {
+            agToast('warning', `${savedDetail}。未写入 relay credential；请检查酒馆设置保存后再试。`);
+        }
+        renderModels();
+        return;
+    }
+
+    // 保存期间目录/设置可能已变：在 /relay-sync 前复核模型仍可见、仍选同一面，
+    // 且本页 Custom URL/model 未被其他标签页或用户改走。
+    const latestCatalogStatus = modelCatalogStatus(name);
+    const latestChoice = modelChoiceFor(name);
+    const contextUnchanged = relayApplyContextUnchanged(
+        applySeq, applyPresetSeq, prepared.baseUrl, name,
+    );
+    if (!contextUnchanged || latestCatalogStatus !== 'ok'
+        || !latestChoice || latestChoice.face !== prepared.face) {
+        const outcome = await restoreRelaySettingsAndRelease(
+            settings, snapshot, applyPresetSeq, prepared.baseUrl, attemptId, name,
+        );
+        resetApplyConfirmIfCurrent(applySeq);
+        if (outcome.cleanupSkipped) {
+            agToast('warning', '模型目录或设置已变化：当前 Custom 设置已被新的接入接管，保留当前凭据，未清理。');
+        } else if (!outcome.cleared) {
+            agToast('warning', '模型目录或设置已变化：清理未确认，请重试清理或退出登录；当前设置可能仍指向中继。');
+        } else if (outcome.diskChanged) {
+            agToast('warning', '模型目录或设置已变化：其他页面已修改 Custom 设置，已清理插件凭据，未覆盖当前设置。');
+        } else if (outcome.displaySynced) {
+            const restoredOk = !!(outcome.restored && outcome.restored.ok === true);
+            const modeRestored = outcome.modeRestored !== false;
+            agToast('warning', restoredOk && modeRestored
+                ? '模型目录或设置已变化，已恢复原 Custom 设置，未写入 relay credential；请刷新后重试。'
+                : (restoredOk
+                    ? '模型目录或设置已变化，已恢复原 Custom 设置，但原网关 key 未恢复；请重新接入模型。'
+                    : '模型目录或设置已变化：内存设置已恢复但落盘未确认，请检查 Custom 设置后再试。'));
+        } else if (applyPresetSeq !== presetChangeSeq) {
+            agToast('warning', '模型目录或设置已变化：期间预设已变更，已撤销 relay 映射并清理插件条目；请检查当前 Custom 设置。');
+        } else {
+            agToast('warning', '模型目录或设置已变化：已撤销 relay 映射并清理插件条目，但原 Custom 设置未能恢复；请检查当前 Custom 设置。');
+        }
+        renderModels();
+        return;
+    }
+
+    const syncStart = captureSettingsSnapshotStart();
+    const syncResult = await request('/relay-sync', {
+        method: 'POST',
+        body: JSON.stringify({ attempt_id: attemptId }),
+    });
+    const synced = syncResult.ok
+        ? L.validateRelaySyncResult(syncResult.json, prepared.face)
+        : { ok: false, reason: null };
+    if (!syncResult.ok || !synced.ok) {
+        const loginInvalid = syncResult.ok ? false : isLoginInvalidResult(syncResult);
+        if (loginInvalid) {
+            if (isNewerPluginCustomTarget(currentCustomUrlValue(), prepared.baseUrl)) {
+                resetApplyConfirmIfCurrent(applySeq);
+                agToast('error', `模型接入失败：${describeError(syncResult, '服务器未确认接入')}（登录已失效，但当前 Custom 设置已被新的接入接管，未清理当前设置）`);
+                renderModels();
+                return;
+            }
+            const loginCleanupResult = await cleanupCustomKey(undefined, { force: true, attemptId });
+            if (isPlainObj(loginCleanupResult) && loginCleanupResult.skipped === true) {
+                resetApplyConfirmIfCurrent(applySeq);
+                agToast('error', `模型接入失败：${describeError(syncResult, '服务器未确认接入')}（登录已失效，但当前 Custom 设置已被新的接入接管，未清理当前设置）`);
+                renderModels();
+                return;
+            }
+            const loginOutcome = await clearCustomUrlAfterLoginCleanup(
+                loginCleanupResult, settings, syncStart,
+            );
+            reportLoginInvalid((message) => agToast('warning', message));
+            resetApplyConfirmIfCurrent(applySeq);
+            const loginNote = loginCustomUrlNote(loginOutcome, '已清空中继 Custom URL');
+            agToast('error', `模型接入失败：${describeError(syncResult, '服务器未确认接入')}（登录已失效，${loginNote}，请重新连接）`);
+            renderModels();
+            return;
+        }
+        const urlTakenOver = isNewerPluginCustomTarget(currentCustomUrlValue(), prepared.baseUrl);
+        const settingsDrifted = isSettingsChangedResult(syncResult);
+        const bindingChanged = isBindingChangedResult(syncResult);
+        const skipRestore = settingsDrifted || bindingChanged;
+        const cleanupBaseline = { url: prepared.baseUrl, model: name };
+        const cleanupResult = urlTakenOver
+            ? null
+            : await cleanupCustomKey(undefined, { force: true, attemptId });
+        const cleanupSkipped = isPlainObj(cleanupResult) && cleanupResult.skipped === true;
+        const takenOver = urlTakenOver || cleanupSkipped;
+        const cleared = isPlainObj(cleanupResult) && cleanupResult.cleared === true;
+        const diskDrifted = cleared && releaseDiskDriftedFromAttempt(
+            cleanupResult, prepared.baseUrl, name,
+        );
+        // 服务端在 settings_changed/binding_changed 时附带磁盘当前 URL/model；
+        // 只要本地没有更新的接管目标就对齐内存（即使 release 返回 superseded
+        // 跳过清理），避免后续保存用旧值覆盖磁盘。
+        if (skipRestore && !urlTakenOver) {
+            // release 后快照比 sync 错误快照更新（例如 sync 报 settings_changed
+            // 时 URL 仍是 relay，随后 release 清掉了 URL）；优先采用 release 快照。
+            if (!applyReleaseSettingsSnapshot(cleanupResult, settings, syncStart)) {
+                applyServerSettingsSnapshotIfFresh(syncResult, settings, syncStart);
+            }
+        } else if (diskDrifted && !urlTakenOver) {
+            if (!applyReleaseSettingsSnapshot(cleanupResult, settings, syncStart)) void refreshStatus();
+        }
+        let restoreOutcome = null;
+        if (cleared && !skipRestore && !diskDrifted
+            && canRestoreRelayApplySnapshot(applyPresetSeq, prepared.baseUrl, name)) {
+            restoreOutcome = await restoreSnapshotAfterRelease(
+                settings, snapshot, applyPresetSeq, cleanupBaseline,
+            );
+        } else if (cleared && !skipRestore && !diskDrifted) {
+            alignMemoryAfterReleaseWithoutRestore(settings, snapshot, prepared.baseUrl, name);
+        }
+        resetApplyConfirmIfCurrent(applySeq);
+        const detail = syncResult.ok
+            ? `服务器响应不符合契约（${synced.reason}）`
+            : describeError(syncResult, '服务器未确认接入');
+        if (restoreOutcome) {
+            if (restoreOutcome.cleanupFailed) {
+                agToast('error', `模型接入失败：${detail}（已清理旧凭据，但本次待激活凭据清理未确认；请重试清理或退出登录）`);
+            } else if (!restoreOutcome.restored.ok) {
+                agToast('error', `模型接入失败：${detail}（未能恢复原 Custom 模式，请检查设置后重新接入）`);
+            } else if (restoreOutcome.keyRestored === false) {
+                agToast('error', `模型接入失败：${detail}（已清理并回滚 custom_url / custom_model，但原网关 key 未恢复，请重新接入模型）`);
+            } else {
+                agToast('error', `模型接入失败：${detail}（已清理并回滚 custom_url / custom_model）`);
+            }
+        } else if (takenOver) {
+            antitrunc.customKeyPresent = null;
+            agToast('error', `模型接入失败：${detail}（当前 Custom 设置已被新的接入接管，保留当前凭据，未清理）`);
+        } else if (cleared && settingsDrifted) {
+            // 磁盘上的 settings 已由其他标签页/进程改成别的值；不能用本页旧快照
+            // 覆盖，也不能凭旧内存状态改写 Custom URL/model。
+            agToast('error', `模型接入失败：${detail}（服务器 settings 已变更，已清理插件凭据，未回滚当前设置；请检查设置后重新接入）`);
+        } else if (cleared && bindingChanged) {
+            agToast('error', `模型接入失败：${detail}（登录或绑定状态已变更，已清理插件凭据，未回滚当前设置；请重新连接后重试）`);
+        } else if (cleared && diskDrifted) {
+            agToast('error', `模型接入失败：${detail}（其他页面已修改 Custom 设置，已清理本次写入的凭据，未覆盖当前设置）`);
+        } else if (cleared) {
+            agToast('error', `模型接入失败：${detail}（期间设置已变更，已清理插件凭据，未回滚当前设置）`);
+        } else {
+            antitrunc.customKeyPresent = null;
+            agToast('error', `模型接入结果未知：${detail}。已保留中继 URL；请重试，或退出登录清理后再试。`);
+        }
+        renderModels();
+        renderAntitrunc();
+        return;
+    }
+
+    // /relay-sync 在途期间用户取消、切换预设或 Custom URL/model 被改走：
+    // 凭据可能已激活，必须回收。
+    const latest = freshChatSettings();
+    const latestUrl = latest ? latest.custom_url : undefined;
+    const latestModel = latest ? latest.custom_model : undefined;
+    const settingsChanged = applySeq !== modelRequestSeq
+        || applyPresetSeq !== presetChangeSeq
+        || typeof latestUrl !== 'string'
+        || latestUrl !== prepared.baseUrl
+        || typeof latestModel !== 'string'
+        || latestModel !== name;
+    if (settingsChanged) {
+        antitrunc.customKeyPresent = null;
+        const urlTakenOver = isNewerPluginCustomTarget(latestUrl, prepared.baseUrl);
+        if (urlTakenOver) {
+            resetApplyConfirmIfCurrent(applySeq);
+            agToast('warning', '接入已取消：等待期间设置已切换到新的插件目标，保留当前 Custom 设置与凭据，未清理。');
+        } else {
+            const cleanupBaseline = { url: prepared.baseUrl, model: name };
+            const cleanupResult = await cleanupCustomKey(undefined, { force: true, attemptId });
+            const cleanupSkipped = isPlainObj(cleanupResult) && cleanupResult.skipped === true;
+            const cleared = isPlainObj(cleanupResult) && cleanupResult.cleared === true;
+            const diskUrlChanged = releaseDiskDriftedFromAttempt(
+                cleanupResult, prepared.baseUrl, name,
+            );
+            let restoreOutcome = null;
+            if (cleared && !diskUrlChanged
+                && canRestoreRelayApplySnapshot(applyPresetSeq, prepared.baseUrl, name)) {
+                restoreOutcome = await restoreSnapshotAfterRelease(
+                    settings, snapshot, applyPresetSeq, cleanupBaseline,
+                );
+            } else if (cleared && !diskUrlChanged) {
+                alignMemoryAfterReleaseWithoutRestore(settings, snapshot, prepared.baseUrl, name);
+            } else if (cleared) {
+                if (!applyReleaseSettingsSnapshot(cleanupResult, settings, syncStart)) void refreshStatus();
+            }
+            resetApplyConfirmIfCurrent(applySeq);
+            if (cleanupSkipped) {
+                agToast('warning', '接入已取消：等待期间当前 Custom 设置已被新的接入接管，保留当前凭据，未清理。');
+            } else if (restoreOutcome) {
+                agToast('warning', restoreOutcome.restored.ok
+                    ? (restoreOutcome.keyRestored === false
+                        ? '接入已取消：等待期间设置已变更，已清理本次写入的 relay credential 并回滚 custom_url/model，但原网关 key 未恢复，请重新接入模型。'
+                        : '接入已取消：等待期间设置已变更，已清理本次写入的 relay credential 并恢复原 Custom 设置。')
+                    : restoreOutcome.cleanupFailed
+                        ? '接入已取消：等待期间设置已变更，已清理本次写入的 relay credential，但本次待激活凭据清理未确认；请重试清理或退出登录。'
+                        : '接入已取消：等待期间设置已变更，已清理本次写入的 relay credential，但未能恢复原 Custom 模式，请检查设置。');
+            } else if (cleared && diskUrlChanged) {
+                agToast('warning', '接入已取消：等待期间其他页面已修改 Custom 设置，已清理本次写入的 relay credential，未覆盖当前设置。');
+            } else {
+                agToast('warning', cleared
+                    ? '接入已取消：等待期间设置已变更，已清理本次写入的 relay credential，未切换对话补全源。'
+                    : '接入已取消：等待期间设置已变更，凭据可能残留，请重试清理或退出登录。');
+            }
+        }
+        if (applySeq === modelRequestSeq && modelDialog && modelDialog.open) modelDialog.close();
+        renderModels();
+        renderAntitrunc();
+        return;
+    }
+
+    antitrunc.customKeyPresent = true;
+    resetCustomCleanupThrottle();
+    syncNativeCustomModelSelect(name);
+    if (switchSource === true) switchToCustomSource(settings);
+    syncNativeCustomModelSelect(name);
+    if (applySeq === modelRequestSeq && applyPresetSeq === presetChangeSeq
+        && currentCustomUrlValue() === prepared.baseUrl) {
+        await reassertCustomModel(name);
+    }
+    syncNativeCustomDisplay(name, prepared.baseUrl);
+    if (applySeq !== modelRequestSeq) return;
+    agToast('success', switchSource
+        ? `已接入模型：${name}（协议面：${prepared.face}，经本地中继；对话补全源已切换为 Custom）。`
+        : `已接入模型：${name}（协议面：${prepared.face}，经本地中继）。`);
     if (modelDialog && modelDialog.open) modelDialog.close();
     renderModels();
     renderAntitrunc();
@@ -1633,6 +3239,51 @@ function noteAuthorizedIdentity(value) {
     return false;
 }
 
+async function waitForStatusRelaySync() {
+    const pending = relayStatusSyncInFlight;
+    if (!pending) return;
+    try {
+        await pending;
+    } catch {
+        // 状态同步失败不阻塞本次接入；服务端仍按自身状态校验。
+    }
+}
+
+// 设计稿 §4.7/§4.9：状态刷新时若当前 Custom 源指向固定 relay 目标，触发
+// 受保护的 POST /relay-sync 做幂等确认/补同步（服务端负责全部前置与写入校验）。
+async function syncRelayAfterStatus() {
+    if (relayStatusSyncInFlight) return;
+    if (applyFlowActive > 0) return;
+    if (state.logoutPending || state.connectPending) return;
+    if (modelDialog && modelDialog.open) return;
+    const settings = freshChatSettings();
+    if (!settings || !L.isPluginRelayCustomUrl(settings.custom_url)) return;
+    if (!L.isAuthorized(state.status)) return;
+    const relay = state.status && state.status.value ? state.status.value.relay : null;
+    if (!relay || !Array.isArray(relay.faces) || relay.faces.length === 0) return;
+    const start = captureSettingsSnapshotStart();
+    const run = (async () => {
+        try {
+            const result = await request('/relay-sync', { method: 'POST', body: '{}' });
+            if (result && !result.ok
+                && (isSettingsChangedResult(result) || isBindingChangedResult(result))) {
+                // 服务端报告磁盘设置已漂移/绑定已变并附带可读快照时，按字段
+                // 校验新鲜度：只对齐请求期间未被用户改过的字段，丢弃的字段
+                // 保留用户新值并刷新 /status。
+                applyServerSettingsSnapshotIfFresh(result, settings, start);
+            }
+        } catch {
+            // 失败不阻塞状态渲染；服务端在下次插件路由/启动时继续 fail-closed 复核。
+        }
+    })();
+    relayStatusSyncInFlight = run;
+    try {
+        await run;
+    } finally {
+        if (relayStatusSyncInFlight === run) relayStatusSyncInFlight = null;
+    }
+}
+
 async function refreshStatus(connectSeqGuard) {
     if (!els) return;
     try {
@@ -1693,6 +3344,7 @@ async function refreshStatusInner(seq, connectSeqGuard) {
     }
     state.status = parsed;
     state.statusError = null;
+    void syncRelayAfterStatus();
     // 服务端已给出合法状态：契约外响应造成的停轮询解除，下次 pending 可自动
     // 恢复。同时清掉那次契约错误，并在没有存活连接会话时收回回退链接——
     // 否则会长期显示致命错误文案或留下一条指向已失效请求的链接。
@@ -2496,10 +4148,12 @@ function modelHealthVisible() {
 
 function modelOptionLabel(item, currentModel) {
     const current = currentModel === item.name;
-    const selectable = L.isModelSelectable(item, true);
+    const choice = L.faceForModelChoice(item, state.status);
+    const selectable = !choice.disabled;
     const annotations = [];
     if (current) annotations.push('当前模型');
     else if (!selectable) annotations.push('未适配协议面');
+    if (selectable && choice.face !== 'chat') annotations.push(`协议面 ${choice.face}`);
     if (state.modelHealth) {
         const health = state.modelHealth.items.find((entry) => entry.name === item.name);
         annotations.push(health ? health.successRate : '未知');
@@ -2747,7 +4401,7 @@ function renderModelsPanel() {
         const current = currentModel === item.name;
         const option = h('option', '', modelOptionLabel(item, currentModel));
         option.value = item.name;
-        option.disabled = !L.isModelSelectable(item, true);
+        option.disabled = !L.isModelSelectableWithRelay(item, true, state.status);
         if (current) currentInCatalog = true;
         select.append(option);
     }
@@ -2760,7 +4414,7 @@ function renderModelsPanel() {
             // 刷新在途时一律禁用：此刻的 items 是旧目录，旧目录里的模型可能已
             // 被新目录移除，而 /apply-model 不复核成员资格。
             els.modelsReapply.disabled = state.modelsPending
-                || !(currentItem && L.isModelSelectable(currentItem, true));
+                || !(currentItem && L.isModelSelectableWithRelay(currentItem, true, state.status));
         }
     } else {
         const placeholder = modelPlaceholder(
@@ -3290,6 +4944,29 @@ function isPlanBound() {
     return L.isAuthorized(state.status);
 }
 
+// B2 防截断分节只服务于 chat 网关直连模式：非 chat 面经固定回环 relay 使用
+// 非 chat 协议，settings.custom_url 指向插件 relay 目标（或第三方/未就绪）时
+// 不得调用 /plan 或注入 chat 请求级键。仅精确的网关数据面 base 视为 chat 网关模式。
+function isAntitruncChatMode() {
+    const settings = freshChatSettings();
+    return !!settings
+        && settings.chat_completion_source === 'custom'
+        && settings.custom_url === L.GATEWAY_CUSTOM_BASE_URL;
+}
+
+// B2 注入/生成共用的目标复核：等待异步步骤后重新读取活动设置，避免期间
+// 切到非 chat relay 目标仍继续 /plan 或合并 chat 请求级注入键。
+function antitruncTargetStillGateway(data) {
+    if (!isPlanBound() || !isAntitruncChatMode()) return false;
+    const settings = freshChatSettings();
+    if (!settings) return false;
+    const target = {
+        chat_completion_source: settings.chat_completion_source,
+        custom_url: typeof data.custom_url === 'string' ? data.custom_url : settings.custom_url,
+    };
+    return L.isGatewayCustomTarget(target);
+}
+
 // U7：规划模型只取 B3 模型选择写入的 chatCompletionSettings.custom_model。
 // 不再回退 generate_data.model（生成请求里的模型可能来自其它源/旧设置，
 // 拿它做 /plan 会绕过用户确认的模型选择）。未选择时 B2 生成按钮禁用。
@@ -3400,7 +5077,11 @@ async function clearCustomUrlAfterLoginClear(force) {
         } else {
             if (nonString) {
                 // 非字符串 URL 无法证明安全（ST 会在请求时 stringify）。
-            } else if (!isGatewayDataHostUrl(url)) {
+            } else if (!isGatewayDataHostUrl(url) && !L.isPluginRelayCustomUrl(url)) {
+                // 固定回环 relay URL 与网关数据面同属插件写入目标；其他地址
+                // （用户第三方 URL）保留。服务端 logout/失效清理已清掉磁盘上
+                // 的 relay URL/凭据，浏览器内存必须同步清空，避免后续保存写回
+                // 无凭据的 relay URL。
                 return false;
             }
         }
@@ -3409,10 +5090,10 @@ async function clearCustomUrlAfterLoginClear(force) {
         const saved = await persistSettings();
         state.settingsSaveUncertain = saved.uncertain === true;
         syncNativeCustomDisplay('', '');
-        if (!saved.ok) {
+        if (!saved.ok || saved.uncertain) {
             agToast('warning', '已退出登录，但清空 Custom URL/模型未确认落盘；请检查设置后再生成。');
         }
-        return true;
+        return saved.ok === true && saved.uncertain !== true;
     })();
     customUrlClearInFlight = run;
     try {
@@ -3503,7 +5184,9 @@ function antitruncStateClass(panelState) {
 function renderAntitrunc() {
     if (!els || !els.antitruncButton) return;
     const bound = isPlanBound();
-    if (!bound && antitrunc.enabled) {
+    const chatMode = isAntitruncChatMode();
+    const available = bound && chatMode;
+    if (!available && antitrunc.enabled) {
         antitrunc.enabled = false;
         antitrunc.suggestedMaxTokens = null;
     }
@@ -3517,7 +5200,7 @@ function renderAntitrunc() {
     const model = currentPlanModel();
 
     els.antitruncToggle.checked = antitrunc.enabled;
-    els.antitruncToggle.disabled = antitrunc.generating || !bound;
+    els.antitruncToggle.disabled = antitrunc.generating || !available;
     els.antitruncState.textContent = `${panelState.state}：${panelState.message}`;
     els.antitruncState.className = `ag-antitrunc-state ${antitruncStateClass(panelState.state)}`;
     // 生成期间按钮变成「取消生成」：/plan 不设超时，用户要能主动中断等待。
@@ -3530,11 +5213,13 @@ function renderAntitrunc() {
             ? '重新生成节名单'
             : '生成节名单');
     els.antitruncCost.textContent = L.ANTITRUNC_COST_HINT
-        + (model ? `（模型：${model}）` : '（未选择模型，按钮不可用。）');
+        + (!chatMode
+            ? '（当前不是 chat 网关模式，防截断分节不可用。）'
+            : (model ? `（模型：${model}）` : '（未选择模型，按钮不可用。）'));
 
     if (antitrunc.suggestedMaxTokens !== null) {
         els.antitruncSuggest.hidden = false;
-        els.antitruncSuggest.disabled = !bound;
+        els.antitruncSuggest.disabled = !available;
         els.antitruncSuggest.textContent = `应用建议值 max_tokens=${antitrunc.suggestedMaxTokens}`;
     } else {
         els.antitruncSuggest.hidden = true;
@@ -3586,6 +5271,14 @@ function applyAntitruncView(name, cached, structural, expired) {
 // in-flight 闸：同一时刻只跑一次评估。
 async function evaluateAntitrunc() {
     if (!antitrunc.supported || !els) return;
+    if (!isAntitruncChatMode()) {
+        if (antitrunc.enabled) {
+            antitrunc.enabled = false;
+            antitrunc.suggestedMaxTokens = null;
+        }
+        renderAntitrunc();
+        return;
+    }
     if (antitrunc.generating) return;
     if (antitrunc.evaluating) {
         antitrunc.evaluatePending = true;
@@ -3643,6 +5336,12 @@ async function evaluateAntitrunc() {
 
 function onAntitruncToggleChange() {
     antitrunc.enabled = !!(els && els.antitruncToggle && els.antitruncToggle.checked);
+    if (antitrunc.enabled && !isAntitruncChatMode()) {
+        antitrunc.enabled = false;
+        antitrunc.suggestedMaxTokens = null;
+        renderAntitrunc();
+        return;
+    }
     if (!antitrunc.enabled) {
         hideAntitruncNote();
         antitrunc.suggestedMaxTokens = null;
@@ -3684,6 +5383,20 @@ function resolveCleanupUrl(generateData) {
     return value === undefined || value === null ? '' : value;
 }
 
+// 当前 Custom URL 是固定 relay 目标，但已加载的授权状态确认中继运行时未监听
+// （启动失败/端口占用等）：该目标已失效，生成前必须清理残留凭据。不能用
+// eligibility 过滤后的 relay.faces 推断运行时失败（例如存在非插件 Custom 条目
+// 时 faces 也会被清空，但活跃 relay 凭据仍然有效）。
+function relayTargetUnavailable(url) {
+    const face = L.faceForRelayBaseUrl(url);
+    if (!face) return false;
+    const status = state.status;
+    if (!status || status.ok !== true || !L.isAuthorized(status)) return false;
+    const relay = status.value ? status.value.relay : null;
+    if (!relay || typeof relay.listening !== 'boolean') return false;
+    return relay.listening === false;
+}
+
 // 返回 Promise：所有早退路径返回已 resolve 的 Promise；实际清理等待
 // /release-custom-key 完成（包含 read_failed/残留失败分支），绝不在事件
 // 监听器里 fire-and-forget 后让 ST 抢先发请求。Promise 解析为
@@ -3696,13 +5409,26 @@ function cleanupCustomKey(generateData, options) {
     if (!els) return Promise.resolve();
     const force = isPlainObj(options) && options.force === true;
     const throttle = isPlainObj(options) && options.throttle === true;
+    const pendingOnly = isPlainObj(options) && options.pendingOnly === true;
+    const attemptId = isPlainObj(options) && typeof options.attemptId === 'string'
+        && /^[A-Za-z0-9_-]{1,128}$/.test(options.attemptId)
+        ? options.attemptId
+        : null;
     // H2：不按本地 customKeyPresent 快速短路——该标记是单标签页展示缓存，
     // 另一标签页写入插件 key 后本页的 false 会漏清。非网关 URL 时始终请求
-    // 服务端（幂等、按信封归属）。
+    // 服务端（幂等、按信封归属）。插件 relay URL 仅在中继面已由 /status 确认
+    // 不可用（例如端口占用导致启动失败）时按失效目标清理，避免把残留凭据发往
+    // 未受插件控制的回环端口；正常活跃 relay 目标保留。
     const url = resolveCleanupUrl(generateData);
-    if (!force && !L.isNonGatewayCustomUrl(url)) return Promise.resolve();
+    if (!force && !L.isNonGatewayCustomUrl(url) && !relayTargetUnavailable(url)) {
+        return Promise.resolve();
+    }
+    const requestKey = `${attemptId || ''}${pendingOnly ? ':pending' : ''}`;
     if (antitrunc.cleanupInFlight && antitrunc.cleanupPromise) {
-        return antitrunc.cleanupPromise;
+        if (antitrunc.cleanupRequestKey === requestKey) return antitrunc.cleanupPromise;
+        // 不同 attempt_id 不能复用旧请求结果（旧请求可能未带令牌或属于另一接入），
+        // 等它落定后再发本次清理，避免丢失同目标防误删栅栏。
+        return antitrunc.cleanupPromise.catch(() => {}).then(() => cleanupCustomKey(generateData, options));
     }
     const now = Date.now();
     if (!force && throttle && url === antitrunc.cleanupAttemptUrl
@@ -3714,13 +5440,51 @@ function cleanupCustomKey(generateData, options) {
         antitrunc.cleanupAttemptAt = now;
     }
     antitrunc.cleanupInFlight = true;
-    const pending = request('/release-custom-key', { method: 'POST', body: '{}' })
+    antitrunc.cleanupRequestKey = requestKey;
+    let requestBody = '{}';
+    if (attemptId || pendingOnly) {
+        const body = {};
+        if (attemptId) {
+            body.attempt_id = attemptId;
+            if (relayAttemptGenerations.has(attemptId)) {
+                body.auth_generation = relayAttemptGenerations.get(attemptId);
+            }
+        }
+        if (pendingOnly) body.pending_only = true;
+        requestBody = JSON.stringify(body);
+    }
+    const settingsStart = captureSettingsSnapshotStart();
+    const pending = request('/release-custom-key', { method: 'POST', body: requestBody })
         .then((result) => {
             const payload = result.ok && isPlainObj(result.json) ? result.json : null;
             if (result.ok && payload && payload.cleared === true) {
-                antitrunc.customKeyPresent = false;
-                agToast('info', '已清理插件写入酒馆 Custom 源的本插件 key（用户自有 key 未触碰）。');
-                return { cleared: true };
+                const wasPendingOnly = payload.pending_only === true;
+                if (wasPendingOnly) {
+                    agToast('info', '已取消本次待激活接入（pending），未删除当前凭据。');
+                } else {
+                    antitrunc.customKeyPresent = false;
+                    agToast('info', '已清理插件写入酒馆 Custom 源的本插件 key（用户自有 key 未触碰）。');
+                }
+                const outcome = { cleared: true };
+                if (wasPendingOnly) outcome.pendingOnly = true;
+                if (typeof payload.url_cleared === 'boolean') {
+                    outcome.urlCleared = payload.url_cleared;
+                }
+                if (typeof payload.current_custom_url === 'string') {
+                    outcome.currentCustomUrl = payload.current_custom_url;
+                }
+                if (typeof payload.current_custom_model === 'string') {
+                    outcome.currentCustomModel = payload.current_custom_model;
+                }
+                Object.defineProperty(outcome, 'settingsStart', {
+                    value: settingsStart,
+                    enumerable: false,
+                });
+                return outcome;
+            }
+            if (result.ok && payload && payload.reason === 'superseded') {
+                // 同目标已有更新的接入完成/进行：保留其凭据与映射，不做清理。
+                return { cleared: false, reason: 'superseded', skipped: true };
             }
             if (result.ok && payload && payload.reason === 'read_failed') {
                 // G8：服务端读取信信封失败，归属未知；保持 null 让后续事件重试。
@@ -3729,10 +5493,22 @@ function cleanupCustomKey(generateData, options) {
                 return { cleared: false, reason: 'read_failed' };
             }
             if (result.ok && payload && payload.cleared === false) {
+                if (pendingOnly) {
+                    const reason = typeof payload.reason === 'string'
+                        ? payload.reason
+                        : 'residual';
+                    if (reason === 'not_pending') {
+                        // pending 已不存在：视同无需清理，避免调用方误退回完整清理。
+                        return { cleared: false, reason, skipped: true };
+                    }
+                    return { cleared: false, reason };
+                }
                 agToast('warning', '插件 Custom key 未能清理干净：请到酒馆密钥设置检查，或退出登录重试。');
                 return { cleared: false, reason: 'residual' };
             }
-            agToast('warning', `插件 Custom key 清理请求失败：${describeError(result, '服务端未确认清理')}。请退出登录后重试。`);
+            if (!pendingOnly) {
+                agToast('warning', `插件 Custom key 清理请求失败：${describeError(result, '服务端未确认清理')}。请退出登录后重试。`);
+            }
             return { cleared: false };
         })
         .catch(() => {
@@ -3742,6 +5518,7 @@ function cleanupCustomKey(generateData, options) {
         .finally(() => {
             antitrunc.cleanupInFlight = false;
             antitrunc.cleanupPromise = null;
+            antitrunc.cleanupRequestKey = null;
         });
     antitrunc.cleanupPromise = pending;
     return pending;
@@ -3788,8 +5565,22 @@ function onPresetChangedBefore(payload) {
             ? current.custom_url
             : '';
         const upcoming = L.pendingPresetCustomUrl(payload, currentUrl);
-        if (!L.isNonGatewayCustomUrl(upcoming)) return undefined;
-        return cleanupCustomKey({ custom_url: upcoming });
+        const currentIsRelay = L.isPluginRelayCustomUrl(currentUrl);
+        if (L.isNonGatewayCustomUrl(upcoming)) {
+            // 保存的 URL 仍是旧 relay 目标、预设即将切到第三方 URL：无条件撤销
+            // 映射并清理插件条目，不能等保存 URL 变成第三方后才清理。
+            return cleanupCustomKey({ custom_url: upcoming }, { force: currentIsRelay });
+        }
+        if (L.isPluginRelayCustomUrl(upcoming) && upcoming !== currentUrl) {
+            // 从网关 chat 目标或另一个 relay 面切到不同 relay 目标：离开旧目标
+            // 即撤销映射并清理旧凭据，不能把 chat 网关 key 留在 Custom 源里。
+            return cleanupCustomKey({ custom_url: upcoming }, { force: true });
+        }
+        if (currentIsRelay && upcoming !== currentUrl) {
+            // relay 目标切到网关 base 或另一个 relay 目标：离开旧目标即撤销。
+            return cleanupCustomKey({ custom_url: upcoming }, { force: true });
+        }
+        return undefined;
     } catch {
         // 清理绝不能打断预设切换。
         return undefined;
@@ -3884,6 +5675,10 @@ async function generateSections() {
         antitruncToast('warning', '尚未连接 Apercus 网关，无法生成节名单。');
         return;
     }
+    if (!isAntitruncChatMode()) {
+        antitruncToast('warning', '当前不是 chat 网关模式，无法生成节名单。');
+        return;
+    }
     const preset = readSelectedPreset();
     if (!preset) {
         antitruncToast('warning', '未读取到选中的 OpenAI 预设。');
@@ -3918,11 +5713,19 @@ async function generateSections() {
         // 用户已取消：之后每个 await 之后、任何副作用（写缓存、改面板、弹提示）
         // 之前都重查一次，迟到的结果一律丢弃。
         if (controller.signal.aborted) return;
+        if (!isPlanBound() || !isAntitruncChatMode()) {
+            antitruncToast('warning', '当前不是 chat 网关模式，已停止生成节名单。');
+            return;
+        }
         if (cached) {
             const freshStructural = await currentPresetStructuralFingerprint(
                 preset.name, cached.identifiers, cached.layers,
             );
             if (controller.signal.aborted) return;
+            if (!isPlanBound() || !isAntitruncChatMode()) {
+                antitruncToast('warning', '当前不是 chat 网关模式，已停止生成节名单。');
+                return;
+            }
             if (freshStructural === cached.key) {
                 touchCacheEntry(cache, cached.cacheKey);
                 applyAntitruncView(preset.name, cached, cached.key, false);
@@ -3941,6 +5744,10 @@ async function generateSections() {
         const attempt = await requestPlan(model, input.prompt, controller.signal);
         // 用户已取消：迟到的结果（成功或失败）一律丢弃，面板保持取消后的样子。
         if (controller.signal.aborted) return;
+        if (!isPlanBound() || !isAntitruncChatMode()) {
+            antitruncToast('warning', '当前不是 chat 网关模式，已停止生成节名单。');
+            return;
+        }
         if (!attempt.ok) {
             markGenerationFailed(`生成失败：${clipReason(attempt.summary)}。`);
             return;
@@ -3954,6 +5761,10 @@ async function generateSections() {
         const identifiers = L.antitruncEntryIdentifiers(entries);
         const structural = await L.structuralFingerprint(entries, parsed.layers);
         if (controller.signal.aborted) return;
+        if (!isPlanBound() || !isAntitruncChatMode()) {
+            antitruncToast('warning', '当前不是 chat 网关模式，已停止生成节名单。');
+            return;
+        }
         if (!structural || identifiers === null) {
             markGenerationFailed('无法计算结构指纹或条目序列，未生成节名单。');
             return;
@@ -3972,6 +5783,10 @@ async function generateSections() {
         }
         // 写缓存是副作用：排在最后一个 await 与取消检查之后。
         if (controller.signal.aborted) return;
+        if (!isPlanBound() || !isAntitruncChatMode()) {
+            antitruncToast('warning', '当前不是 chat 网关模式，已停止生成节名单。');
+            return;
+        }
         saveCacheEntry(structural, {
             sections: parsed.sections,
             layers: parsed.layers,
@@ -4031,6 +5846,7 @@ function cancelGeneration() {
 }
 
 function applySuggestedMaxTokens() {
+    if (!isAntitruncChatMode()) return;
     const value = antitrunc.suggestedMaxTokens;
     if (!Number.isInteger(value)) return;
     const settings = freshChatSettings();
@@ -4117,6 +5933,7 @@ async function injectAntitrunc(generateData) {
     };
     // 第三道闸的固定域检查：非网关目标安静跳过（塞了无意义还漏信息）。
     if (!L.isGatewayCustomTarget(target)) return;
+    if (!antitruncTargetStillGateway(data)) return;
     if (antitrunc.generationFailed) {
         // 生成失败后保持关闭，直到用户点击重试成功（无回退名单）。
         showAntitruncNote('生成失败：本次未注入，请点击“重新生成节名单”重试。');
@@ -4152,6 +5969,7 @@ async function injectAntitrunc(generateData) {
     }
     const cache = readSectionsCache();
     const cached = await L.findAntitruncCacheEntry(cache, preset.name, entries);
+    if (!antitruncTargetStillGateway(data)) return;
     if (!cached) {
         showAntitruncNote('节名单未生成或已过期：本次未注入，请生成/重新生成节名单。');
         // 惰性刷新面板状态（不调模型）。
@@ -4162,6 +5980,7 @@ async function injectAntitrunc(generateData) {
     const freshStructural = await currentPresetStructuralFingerprint(
         preset.name, cached.identifiers, cached.layers,
     );
+    if (!antitruncTargetStillGateway(data)) return;
     if (freshStructural !== cached.key) {
         applyAntitruncView(preset.name, cached, freshStructural, true);
         showAntitruncNote('预设结构已变动，点击重新生成；生成前防截断暂停。本次未注入。');
