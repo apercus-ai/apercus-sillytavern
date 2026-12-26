@@ -838,7 +838,7 @@ async function loadUiModule() {
         + 'readContextLimit, switchToCustomSource, refreshStatus, persistSettings, memoryHooks, currentRequestTokenBudget, statePanel, memoryFeature, metadataWriter, profilePanel, '
         + 'contextMeter, contextObserver, lastRequestStore, handleContextChatChanged, observeCompletionSettings, '
         + 'cleanupCustomKey, stopStatusRefresh, stopConnectPolling, startConnectPolling, openPanel, '
-        + 'openPopover, closePopover, positionPopover, refreshPopover, pollConnectOnce, cleanupTimers, refreshMemory };\n'
+        + 'openPopover, closePopover, positionPopover, refreshPopover, pollConnectOnce, cleanupTimers, refreshMemory, generateSearchCompletion };\n'
         // data: URL 模块缓存按 URL 缓存；追加实例注释让每次加载都是新模块。
         + `\n// test-instance-${moduleInstance}\n`;
     const url = `data:text/javascript;base64,${Buffer.from(transformed, 'utf8').toString('base64')}`;
@@ -7924,6 +7924,47 @@ test('memory: the analysis hooks count through /memory/count, then send the very
         { ok: false, kind: 'request_unavailable' },
     );
     assert.equal(memoryCalls.length, 0);
+});
+
+test('recall search sends through ST generate only while Custom points at the gateway base', async () => {
+    resetAll();
+    let replies = 0;
+    chatFetchHandler = async () => {
+        replies += 1;
+        return new Response(JSON.stringify({ choices: [{ message: { content: '{}' } }] }), {
+            status: 200,
+            headers: { 'content-type': 'application/json' },
+        });
+    };
+    const body = { chat_completion_source: 'custom', custom_url: 'https://api.apercus.ai/v1', model: 'model-a', messages: [] };
+    for (const customUrl of [
+        'http://127.0.0.1:17861/anthropic/v1',
+        'http://127.0.0.1:17861/responses/v1',
+        'https://third-party.example/v1',
+        '',
+    ]) {
+        ctx.chatCompletionSettings.custom_url = customUrl;
+        assert.deepEqual(
+            await mod.generateSearchCompletion(body),
+            { ok: false, status: 0, json: null },
+            `no request for ${JSON.stringify(customUrl)}`,
+        );
+        assert.equal(chatFetchCalls.length, 0, `no fetch for ${JSON.stringify(customUrl)}`);
+    }
+    delete ctx.chatCompletionSettings.custom_url;
+    assert.deepEqual(await mod.generateSearchCompletion(body), { ok: false, status: 0, json: null });
+    assert.equal(chatFetchCalls.length, 0);
+
+    ctx.chatCompletionSettings.custom_url = 'https://api.apercus.ai/v1';
+    const result = await mod.generateSearchCompletion(body);
+    assert.equal(result.ok, true);
+    assert.equal(result.status, 200);
+    assert.deepEqual(result.json, { choices: [{ message: { content: '{}' } }] });
+    assert.equal(replies, 1);
+    assert.equal(chatFetchCalls.length, 1);
+    assert.equal(chatFetchCalls[0].body, JSON.stringify(body));
+
+    chatFetchHandler = null;
 });
 
 test('memory hooks install no timeout timer: no timer is scheduled while /memory/count or /memory/chat is in flight', async () => {

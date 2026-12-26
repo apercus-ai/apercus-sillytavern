@@ -718,9 +718,9 @@ test('count: countedBy is omitted when missing or invalid; bound and converted o
 test('count: gateway status codes map to fixed unavailable reasons without retry; the body is never echoed', async () => {
     const table = [
         [404, 'count_unsupported'],
-        [400, 'count_unsupported'],
-        [413, 'count_unsupported'],
         [422, 'count_unsupported'],
+        [400, 'count_failed'],
+        [413, 'count_failed'],
         [403, 'count_failed'],
         [429, 'count_rate_limited'],
         [418, 'count_failed'],

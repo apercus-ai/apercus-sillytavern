@@ -931,6 +931,12 @@ async function generateSearchCompletion(body) {
     if (!context || typeof context.getRequestHeaders !== 'function') {
         return { ok: false, status: 0, json: null };
     }
+    const settings = freshChatSettings();
+    if (!settings || settings.custom_url !== L.GATEWAY_CUSTOM_BASE_URL) {
+        // 只有 Custom 源当前精确指向插件网关 base 时，api_key_custom 才属于
+        // 网关连接；中继 URL/第三方 URL/设置不可读时不得把该 secret 发往网关。
+        return { ok: false, status: 0, json: null };
+    }
     if (typeof nativeFetch !== 'function') {
         return { ok: false, status: 0, json: null };
     }

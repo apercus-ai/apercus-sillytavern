@@ -1263,7 +1263,7 @@ function countUnavailable(model, reason) {
 // 会落进同一类。504 是网关等计数来源超时。
 function countReasonForStatus(status) {
     if (status === 504) return 'count_timeout';
-    if (status === 400 || status === 404 || status === 413 || status === 422) return 'count_unsupported';
+    if (status === 404 || status === 422) return 'count_unsupported';
     if (status === 429) return 'count_rate_limited';
     return 'count_failed';
 }

@@ -381,6 +381,62 @@ test('recall search retries a failed terminal write so recall does not stay sear
     assert.equal(writerBox.calls.length, 3, 'failed settle write is retried once');
 });
 
+test('recall settlement that exhausts retries is retried before the next tag dispatch', async () => {
+    const st = createStMock({ chatId: 'chat-settle-pending' });
+    st.chat.push(userMessage('问题'));
+    const metadata = {
+        apercus_memory: { schema: 1, epoch: 2, entries: [], config: config() },
+    };
+    const hooks = makeHooks({ countUnavailable: true });
+    const writerBox = makeWriter(st, () => metadata, {
+        failAt: (call) => call >= 2 && call <= 4,
+    });
+    const feature = Feature.createMemoryFeature({
+        st: adapterFor(st),
+        getMetadata: () => metadata,
+        getExtensionSettings: () => ({}),
+        metadataWriter: writerBox.metadataWriter,
+        hooks,
+        currentModel: () => 'model-a',
+        generate: async () => {
+            throw new Error('must not send a model call when counting is unavailable');
+        },
+    });
+
+    await feature.providers.onTagDetected({
+        chatId: 'chat-settle-pending',
+        epoch: 2,
+        text: '<!--apercus-recall-->',
+        chat: st.chat,
+    });
+    for (let attempt = 0; attempt < 200; attempt += 1) {
+        if (writerBox.calls.length >= 4 && feature.pendingSearchCount() === 0) break;
+        await new Promise((resolve) => setTimeout(resolve, 5));
+    }
+    assert.equal(writerBox.calls.length, 4, 'dispatch plus three failed settlement writes');
+    assert.equal(feature.pendingSearchCount(), 0);
+    let recall = MS.readRecall(metadata);
+    assert.equal(recall.status, 'searching');
+    assert.equal(recall.consumed, false);
+
+    await feature.providers.onTagDetected({
+        chatId: 'chat-settle-pending',
+        epoch: 2,
+        text: '<!--apercus-recall-->',
+        chat: st.chat,
+    });
+    for (let attempt = 0; attempt < 200; attempt += 1) {
+        if (writerBox.calls.length >= 7 && feature.pendingSearchCount() === 0) break;
+        await new Promise((resolve) => setTimeout(resolve, 5));
+    }
+    assert.equal(writerBox.calls.length, 7, 'pending settlement write, new dispatch, new settlement');
+    assert.equal(feature.pendingSearchCount(), 0);
+    recall = MS.readRecall(metadata);
+    assert.equal(recall.status, 'empty');
+    assert.equal(recall.consumed, true);
+    assert.deepEqual(recall.matches, []);
+});
+
 test('recall block uses real request hooks with exact local message counts', async () => {
     const hiddenText = '旧事件正文';
     const st = createStMock({ chatId: 'chat-real-hooks' });
