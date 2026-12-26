@@ -285,7 +285,7 @@ test('tracker anchors actual usage, applies local deltas and calibrates from con
         structureChanged: false,
     });
 
-    // Non-positive delta discards calibration and keeps the previous ratio.
+    // Non-positive delta discards calibration and resets to uncalibrated.
     const flat = tracker.recordActualUsage(anchor({
         totalInputTokens: 1300,
         localTokens: 1000,
@@ -294,22 +294,28 @@ test('tracker anchors actual usage, applies local deltas and calibrates from con
     assert.equal(flat.calibration.applied, false);
     assert.equal(flat.calibration.discarded, true);
     assert.equal(flat.calibration.reason, 'delta_non_positive');
-    assert.equal(tracker.getRatio(), 3);
+    assert.equal(tracker.getRatio(), null);
 
-    // Out-of-range ratio is discarded and keeps the previous ratio.
-    const outOfRange = tracker.recordActualUsage(anchor({
-        totalInputTokens: 1320,
+    // Re-establish ratio 3, then out-of-range ratio clears it again.
+    const recalibrated = tracker.recordActualUsage(anchor({
+        totalInputTokens: 1600,
         localTokens: 1100,
+    }));
+    assert.equal(recalibrated.calibration.applied, true);
+    assert.equal(tracker.getRatio(), 3);
+    const outOfRange = tracker.recordActualUsage(anchor({
+        totalInputTokens: 1620,
+        localTokens: 1200,
     }));
     assert.equal(outOfRange.calibration.applied, false);
     assert.equal(outOfRange.calibration.discarded, true);
     assert.equal(outOfRange.calibration.reason, 'ratio_out_of_range');
-    assert.equal(tracker.getRatio(), 3);
+    assert.equal(tracker.getRatio(), null);
 
     // Lower boundary 0.3 accepted.
     const low = tracker.recordActualUsage(anchor({
-        totalInputTokens: 1350,
-        localTokens: 1200,
+        totalInputTokens: 1650,
+        localTokens: 1300,
     }));
     // delta actual 30 / delta local 100 = 0.3
     assert.equal(low.calibration.applied, true);

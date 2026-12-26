@@ -75,6 +75,7 @@ import { createStAdapter } from './memory/st-adapter.mjs';
 import { createMemoryFeature } from './memory/feature.mjs';
 import { createMetadataWriter } from './memory/metadata-writer.mjs';
 import { createProfilePanel } from './profile-panel.mjs';
+import { readProfile } from './memory/profile.mjs';
 import { createLastRequestStore } from './token/last-request.mjs';
 import { createContextMeter } from './token/context-meter.mjs';
 import { createFetchObserver } from './token/fetch-observer.mjs';
@@ -884,8 +885,8 @@ function buildStatePanel() {
         // 没有或数值不合法时返回空：运行器因此不数也不发，不伪造上限。
         getRequestTokenBudget: currentRequestTokenBudget,
         getAnalysisProfile: () => {
-            const profile = liveContext()?.extensionSettings?.apercus_state_profile?.analysisProfile;
-            return isPlainObj(profile) && typeof profile.text === 'string' ? profile.text : '';
+            const read = readProfile(liveContext()?.extensionSettings, 'analysis');
+            return read.ok ? read.profile.text : '';
         },
         writeMetadata: async (operation) => {
             const outcome = await ensureMetadataWriter().update(operation);

@@ -292,7 +292,7 @@
 
 ### plugin-3.4 POST `/memory/count`
 
-实现状态：契约先行，未实现（登记时实现尚未合入主线）；随实现批合入。
+实现状态：已实现（隔离测试通过，未实机验收）。
 
 请求：`{model, messages, tools?, tool_choice?, response_format?}` 的 JSON 对象，只接受这些字段。`model` 为非空字符串、≤512。`messages` 为至少 1 项的数组，不设固定条数上限；条数仍受 4 MiB 请求体与 2,000,000 字符总量约束。每项只接受 `role`、`content`，`assistant` 可另带 `tool_calls`，`tool` 可另带 `tool_call_id`：
 
@@ -318,7 +318,7 @@
 
 ### plugin-3.5 POST `/memory/chat`
 
-实现状态：契约先行，未实现（登记时实现尚未合入主线）；随实现批合入。
+实现状态：已实现（隔离测试通过，未实机验收）。
 
 请求：`{model, messages, task?, response_format?}` 的 JSON 对象，只接受这些字段。`model` 为非空字符串、≤512。`messages` 为 1–64 项的数组，每项恰好 `{role, content}`：`role` ∈ `system` / `user` / `assistant`，`content` 为非空字符串、≤1,000,000 字符，全部 `content` 合计 ≤2,000,000 字符。`task` ∈ `state` / `summary` / `profile`，省略时按 `state`；`response_format` 只允许在 `task:"summary"` 时出现，为 JSON 对象、序列化后 ≤65,536 字符。体上限 4 MiB。
 
@@ -336,7 +336,7 @@
 
 ### plugin-3.6 POST `/memory/metadata`
 
-实现状态：契约先行，未实现（登记时实现尚未合入主线）；随实现批合入。
+实现状态：已实现（隔离测试通过，未实机验收）。
 
 用途：`chat_metadata.apercus_memory` 与 `chat_metadata.apercus_state` 的唯一持久化入口。所有记忆 metadata 写者（摘要 Entry、隐藏与回滚、人物名册、摘要配置、分析设置、状态写回等）都经本路由写回当前用户的聊天文件；不访问网关，不要求网关已授权。本路由只约束 `apercus_memory` / `apercus_state` 的写回；隐藏消息（`hideChatMessageRange`）与标签剥离所需的 ST 保存消息仍可经 ST 保存，不经本路由。画像仍写 `extension_settings.apercus_state_profile`，不经过本路由。服务端只写当前 `req.user.directories` 下的聊天文件，不接受请求中的 user id 或路径。
 
@@ -475,7 +475,7 @@ memory-1 到 memory-4 摘自 #4 引入的三篇设计稿（`docs/memory-retrieva
 
 用户同意前不写数据、不调用模型。
 
-## memory-4. 长期状态与画像（设计稿，未实现；V3 字段已收口）
+## memory-4. 长期状态与画像（部分实现：长期状态与画像读写已实现，助手工具未实现；V3 字段已收口）
 
 | 数据 | 说明 |
 |---|---|
@@ -489,7 +489,7 @@ memory-1 到 memory-4 摘自 #4 引入的三篇设计稿（`docs/memory-retrieva
 
 写协议：接受旧快照的助手写入带 `expected_rev` 或 `expected_updatedAt`；`state_analyze` 基于当前状态执行，不带快照。`memory_resummarize` 不带快照，执行前重新核对压缩区间全部来源的坐标与 hash。确认走对话里的 IDE 逻辑：用户明确同意后助手才调用写工具，插件不另设确认面板，也不设 `dry_run` / `snapshot_token`。完整 schema 见 `long-term-state.md`。
 
-实现状态（2026-12-26）：未实现，随实现批合入。所有 `chat_metadata.apercus_memory` / `apercus_state` 写者——包括 `apercus_memory.characters`（人物名册）、`apercus_memory.config`（摘要配置：聊天没有配置时表单预填文档默认值与 `memory-retrieval.md` §3 的默认摘要提示词，首次保存 `rev` 为 1）、`apercus_state.config`（分析设置）、摘要 Entry 与隐藏 / 回滚、状态写回（`blocks`、`progress`、`history`）等——统一经 `POST /memory/metadata`（plugin-3.6）持久化，写 `apercus_memory` / `apercus_state` 时不再经 SillyTavern 的 `saveMetadata` 或绕过该路由写聊天文件；隐藏与标签剥离仍可经 ST 保存消息。请求按整命名空间替换；`expectedIntegrity` 与 `patch` 必须来自同一份命名空间快照；写者发起时捕获 `target` 与聊天加载 epoch，仅 200 且两者仍匹配时原子更新 ST 内存对应命名空间与 `integrity`，否则丢弃响应且失败不改内存；409 `metadata_conflict` 仅重载仍匹配的当前聊天并丢弃本次写，不自动重试。配置类写入仍带其依据的 `rev`，对不上就不写，并重新载入现存设置。画像 `extension_settings.apercus_state_profile` 仍写 `extension_settings`，不经过该路由。画像存取与学习、摘要请求与 Entry 写回、召回搜索执行随实现批接入；助手工具依赖网关 Agent/MCP 契约，未落地前保持不可用。
+实现状态（2026-12-26）：长期状态、画像、面板配置与 metadata 写回已实现（隔离测试通过，未实机验收）；助手工具未实现。所有 `chat_metadata.apercus_memory` / `apercus_state` 写者——包括 `apercus_memory.characters`（人物名册）、`apercus_memory.config`（摘要配置：聊天没有配置时表单预填文档默认值与 `memory-retrieval.md` §3 的默认摘要提示词，首次保存 `rev` 为 1）、`apercus_state.config`（分析设置）、摘要 Entry 与隐藏 / 回滚、状态写回（`blocks`、`progress`、`history`）等——统一经 `POST /memory/metadata`（plugin-3.6）持久化，写 `apercus_memory` / `apercus_state` 时不再经 SillyTavern 的 `saveMetadata` 或绕过该路由写聊天文件；隐藏与标签剥离仍可经 ST 保存消息。请求按整命名空间替换；`expectedIntegrity` 与 `patch` 必须来自同一份命名空间快照；写者发起时捕获 `target` 与聊天加载 epoch，仅 200 且两者仍匹配时原子更新 ST 内存对应命名空间与 `integrity`，否则丢弃响应且失败不改内存；409 `metadata_conflict` 仅重载仍匹配的当前聊天并丢弃本次写，不自动重试。配置类写入仍带其依据的 `rev`，对不上就不写，并重新载入现存设置。画像 `extension_settings.apercus_state_profile` 仍写 `extension_settings`，不经过该路由。画像存取与学习、摘要请求与 Entry 写回、召回搜索执行随实现批接入；助手工具依赖网关 Agent/MCP 契约，未落地前保持不可用。
 
 ## plugin-5. 变更纪律
 

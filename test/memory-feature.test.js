@@ -343,6 +343,44 @@ test('recall search with unavailable count settles empty and consumed', async ()
     assert.equal(recall.matches.length, 0);
 });
 
+test('recall search retries a failed terminal write so recall does not stay searching', async () => {
+    const st = createStMock({ chatId: 'chat-settle-retry' });
+    st.chat.push(userMessage('问题'));
+    const metadata = {
+        apercus_memory: { schema: 1, epoch: 2, entries: [], config: config() },
+    };
+    const hooks = makeHooks({ countUnavailable: true });
+    const writerBox = makeWriter(st, () => metadata, {
+        failAt: (call) => call === 2,
+    });
+    const feature = Feature.createMemoryFeature({
+        st: adapterFor(st),
+        getMetadata: () => metadata,
+        getExtensionSettings: () => ({}),
+        metadataWriter: writerBox.metadataWriter,
+        hooks,
+        currentModel: () => 'model-a',
+        generate: async () => {
+            throw new Error('must not send a model call when counting is unavailable');
+        },
+    });
+    await feature.providers.onTagDetected({
+        chatId: 'chat-settle-retry',
+        epoch: 2,
+        text: '<!--apercus-recall-->',
+        chat: st.chat,
+    });
+    for (let attempt = 0; attempt < 10 && feature.pendingSearchCount() > 0; attempt += 1) {
+        await settle();
+    }
+    await settle();
+    const recall = MS.readRecall(metadata);
+    assert.equal(recall.status, 'empty');
+    assert.equal(recall.consumed, true);
+    assert.deepEqual(recall.matches, []);
+    assert.equal(writerBox.calls.length, 3, 'failed settle write is retried once');
+});
+
 test('recall block uses real request hooks with exact local message counts', async () => {
     const hiddenText = '旧事件正文';
     const st = createStMock({ chatId: 'chat-real-hooks' });

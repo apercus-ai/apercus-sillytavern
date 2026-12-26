@@ -112,3 +112,42 @@ test('learn admission failure keeps the manually saved version and reports the r
     const errors = dom.findAll(panel.root, (node) => node.className.includes('ag-warn') && !node.hidden);
     assert.ok(errors.some((node) => node.textContent.includes('预算')));
 });
+
+test('profile editor disables the textarea while save and learn are in flight', async () => {
+    dom.install();
+    const settings = {};
+    let releaseSave;
+    let releaseChat;
+    const panel = Panel.createProfilePanel({
+        h,
+        clear,
+        getExtensionSettings: () => settings,
+        saveSettings: () => new Promise((resolve) => { releaseSave = resolve; }),
+        getRequestTokenBudget: () => 70000,
+        currentModel: () => 'model-a',
+        countRequestTokens: async () => ({
+            status: 'ok', scope: 'request', accuracy: 'exact', total: 100,
+        }),
+        requestChat: () => new Promise((resolve) => { releaseChat = resolve; }),
+    });
+    const summaryBox = textarea(panel.root, 'apercus_state_profile_summary');
+    summaryBox.value = '第一版画像';
+    summaryBox.emit('input');
+    button(panel.root, '保存画像').click();
+    await dom.settle();
+    assert.ok(releaseSave, 'save is in flight');
+    assert.equal(summaryBox.disabled, true, 'textarea is locked during save');
+    releaseSave({ ok: true });
+    await dom.settle();
+    assert.equal(summaryBox.disabled, false);
+    assert.equal(summaryBox.value, '第一版画像');
+
+    button(panel.root, '应用并学习').click();
+    await dom.settle();
+    assert.ok(releaseChat, 'learn request is in flight');
+    assert.equal(summaryBox.disabled, true, 'textarea is locked during learn');
+    releaseChat({ ok: true, text: '整理后的画像' });
+    await dom.settle();
+    assert.equal(summaryBox.disabled, false);
+    assert.equal(summaryBox.value, '第一版画像');
+});

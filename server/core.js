@@ -809,7 +809,7 @@ function validateMemoryCountBody(payload) {
     if (!Object.keys(payload).every((key) => allowedTop.includes(key))) throw invalidMemoryCountRequest();
     const model = validateMemoryModelField(payload, invalidMemoryCountRequest);
     const messages = payload.messages;
-    if (!Array.isArray(messages) || messages.length < 1 || messages.length > MEMORY_MESSAGES_MAX) {
+    if (!Array.isArray(messages) || messages.length < 1) {
         throw invalidMemoryCountRequest();
     }
 
@@ -1052,7 +1052,6 @@ function countUnavailable(model, reason) {
 function countReasonForStatus(status) {
     if (status === 504) return 'count_timeout';
     if (status === 400 || status === 404 || status === 413 || status === 422) return 'count_unsupported';
-    if (status === 403) return 'count_forbidden';
     if (status === 429) return 'count_rate_limited';
     return 'count_failed';
 }
@@ -1063,8 +1062,8 @@ function clipCountText(value, maxLength) {
 
 // 网关预检计数的返回 → 插件投影。只取白名单字段；不合约的形态按「拿不到数」
 // 处理，不抛错、不回显上游正文。未知/缺失 accuracy 或非 request scope 一律
-// count_invalid_response；countedBy 只在网关给出非空字符串时透传。
-// model 一律回请求里的那个，不回显上游的字符串。
+// count_invalid_response；countedBy 只在网关给出 1–64 字符的字符串时透传，
+// 超长按非法省略而不是截断。model 一律回请求里的那个，不回显上游的字符串。
 function normalizeCountResult(payload, model) {
     const invalid = () => countUnavailable(model, 'count_invalid_response');
     if (!isPlainObject(payload) || payload.object !== COUNT_OBJECT) return invalid();
@@ -1085,8 +1084,10 @@ function normalizeCountResult(payload, model) {
         scope: COUNT_SCOPE_VALUE,
         tokenizer,
     };
-    if (typeof payload.counted_by === 'string' && payload.counted_by.length > 0) {
-        result.countedBy = payload.counted_by.slice(0, 64);
+    if (typeof payload.counted_by === 'string'
+        && payload.counted_by.length > 0
+        && payload.counted_by.length <= 64) {
+        result.countedBy = payload.counted_by;
     }
     if (payload.bound === COUNT_BOUND_VALUE) result.bound = COUNT_BOUND_VALUE;
     if (payload.converted === true) result.converted = true;

@@ -203,8 +203,8 @@ export function createUsageAnchorTracker() {
                     deltaLocal,
                 };
             } else {
-                // Keep a previously accepted ratio (if any); never fabricate a
-                // new one from a non-positive delta or an out-of-range ratio.
+                // 异常 delta / 比例越界即放弃校准并回到未校准值，不沿用旧比例。
+                ratio = null;
                 calibration = {
                     applied: false,
                     discarded: true,

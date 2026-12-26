@@ -697,6 +697,7 @@ async function loadUiModule() {
     const featureUrl = pathToFileURL(path.join(__dirname, '..', 'ui', 'memory', 'feature.mjs')).href;
     const metadataWriterUrl = pathToFileURL(path.join(__dirname, '..', 'ui', 'memory', 'metadata-writer.mjs')).href;
     const profilePanelUrl = pathToFileURL(path.join(__dirname, '..', 'ui', 'profile-panel.mjs')).href;
+    const profileUrl = pathToFileURL(path.join(__dirname, '..', 'ui', 'memory', 'profile.mjs')).href;
     const lastRequestUrl = pathToFileURL(path.join(__dirname, '..', 'ui', 'token', 'last-request.mjs')).href;
     const contextMeterUrl = pathToFileURL(path.join(__dirname, '..', 'ui', 'token', 'context-meter.mjs')).href;
     const fetchObserverUrl = pathToFileURL(path.join(__dirname, '..', 'ui', 'token', 'fetch-observer.mjs')).href;
@@ -711,6 +712,7 @@ async function loadUiModule() {
     const featureLine = "import { createMemoryFeature } from './memory/feature.mjs';";
     const metadataWriterLine = "import { createMetadataWriter } from './memory/metadata-writer.mjs';";
     const profilePanelLine = "import { createProfilePanel } from './profile-panel.mjs';";
+    const profileLine = "import { readProfile } from './memory/profile.mjs';";
     const lastRequestLine = "import { createLastRequestStore } from './token/last-request.mjs';";
     const contextMeterLine = "import { createContextMeter } from './token/context-meter.mjs';";
     const fetchObserverLine = "import { createFetchObserver } from './token/fetch-observer.mjs';";
@@ -734,6 +736,7 @@ async function loadUiModule() {
     assert.equal(source.includes(featureLine), true, 'feature import line changed');
     assert.equal(source.includes(metadataWriterLine), true, 'metadata-writer import line changed');
     assert.equal(source.includes(profilePanelLine), true, 'profile-panel import line changed');
+    assert.equal(source.includes(profileLine), true, 'profile import line changed');
     assert.equal(source.includes(lastRequestLine), true, 'last-request import line changed');
     assert.equal(source.includes(contextMeterLine), true, 'context-meter import line changed');
     assert.equal(source.includes(fetchObserverLine), true, 'fetch-observer import line changed');
@@ -757,6 +760,7 @@ async function loadUiModule() {
         .replace(featureLine, `import { createMemoryFeature } from ${JSON.stringify(featureUrl)};`)
         .replace(metadataWriterLine, `import { createMetadataWriter } from ${JSON.stringify(metadataWriterUrl)};`)
         .replace(profilePanelLine, `import { createProfilePanel } from ${JSON.stringify(profilePanelUrl)};`)
+        .replace(profileLine, `import { readProfile } from ${JSON.stringify(profileUrl)};`)
         .replace(lastRequestLine, `import { createLastRequestStore } from ${JSON.stringify(lastRequestUrl)};`)
         .replace(contextMeterLine, `import { createContextMeter } from ${JSON.stringify(contextMeterUrl)};`)
         .replace('contextMeter = createContextMeter({', 'contextMeter = createContextMeter({ counter: globalThis.__AG_TEST_CONTEXT_COUNTER__,')
@@ -6954,6 +6958,78 @@ test('memory: a failed state analysis stops automatic triggers until the panel b
     assert.equal(metadataCalls.length, 1);
     assert.equal(button.disabled, false);
 
+    delete ctx.chatMetadata;
+});
+
+test('state analysis ignores an invalid stored analysis profile', async () => {
+    resetAll();
+    ctx.chatId = 'chat-analysis-profile';
+    ctx.chat = Array.from({ length: 20 }, (_, index) => ({
+        mes: `第 ${index} 楼的内容`,
+        is_user: index % 2 === 1,
+        name: index % 2 === 1 ? '我' : '周伯',
+    }));
+    ctx.chatMetadata = {
+        apercus_state: {
+            schema: 1,
+            epoch: 0,
+            blocks: {},
+            recentDiffs: [],
+            previous: null,
+            history: [],
+            config: { rev: 1, enabled: true, maxCommit: 12, analysisInterval: 20 },
+            progress: null,
+        },
+        apercus_memory: {
+            config: {
+                schema: 1,
+                rev: 1,
+                enabled: false,
+                prompt: '请把剧情压成事件摘要。',
+                contextTokenBudget: 63000,
+                requestTokenBudget: 70000,
+                compressionTriggerRatio: 0.95,
+                compressionTargetTokens: 40000,
+                maxInjectMessages: 16,
+                maxInjectTokens: 24000,
+            },
+        },
+    };
+    const invalidProfile = '不应进入状态分析请求的画像';
+    ctx.extensionSettings = {
+        apercus_state_profile: {
+            schema: 1,
+            summaryProfile: { text: '', locked: false, updatedAt: 0 },
+            analysisProfile: { text: invalidProfile, locked: false, updatedAt: 0 },
+            unexpected: true,
+        },
+    };
+    mod.statePanel.refresh();
+    const button = findButton(mod.els.root, '立即分析');
+    assert.ok(button, '状态面板没有渲染「立即分析」按钮');
+    memoryQueue.push(
+        {
+            payload: {
+                status: 'ok',
+                model: 'model-a',
+                total: 10,
+                accuracy: 'exact',
+                scope: 'request',
+                countedBy: 'official_count',
+                tokenizer: {},
+            },
+        },
+        { payload: { text: '{"roster":[],"characters":[]}' } },
+    );
+    button.click();
+    assert.ok(
+        await waitFor(() => textOf(mod.els.root).includes('已分析到第 19 楼。')),
+        '合法请求仍可完成分析',
+    );
+    assert.deepEqual(memoryCalls.map((call) => call.path), ['/memory/count', '/memory/chat']);
+    const sent = JSON.stringify(memoryCalls[0].body.messages);
+    assert.equal(sent.includes(invalidProfile), false, 'invalid profile must not reach analysis');
+    assert.equal(sent.includes('## 分析画像'), false, 'invalid profile is omitted, not passed empty');
     delete ctx.chatMetadata;
 });
 

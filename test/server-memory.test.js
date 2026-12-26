@@ -226,7 +226,9 @@ for (const [route, spec] of Object.entries(ROUTES)) {
             { model: MODEL, messages: [{ role: 'assistant', content: '' }] },
             { model: MODEL, messages: [{ role: 'assistant' }] },
             { model: MODEL, messages: [{ role: 'bogus', content: 'x' }] },
-            { model: MODEL, messages: Array.from({ length: 65 }, () => ({ role: 'user', content: 'x' })) },
+            ...(route === 'chat'
+                ? [{ model: MODEL, messages: Array.from({ length: 65 }, () => ({ role: 'user', content: 'x' })) }]
+                : []),
             'not json',
             null,
         ];
@@ -250,6 +252,19 @@ for (const [route, spec] of Object.entries(ROUTES)) {
         const sent = built.fetchImpl.calls[0];
         assert.equal(sent.url, spec.url);
         assert.deepEqual(JSON.parse(sent.options.body).messages.length, 64);
+
+        if (route === 'count') {
+            // /memory/count 不设固定条数上限（/memory/chat 的 64 条限制不适用于它）。
+            const long = {
+                model: MODEL,
+                messages: Array.from({ length: 128 }, () => ({ role: 'user', content: 'x' })),
+            };
+            const longBuilt = buildCore();
+            const longResult = await invoke(longBuilt.core, { body: long });
+            assert.equal(longResult.statusCode, 200, longResult.body.slice(0, 120));
+            assert.equal(longBuilt.fetchImpl.calls.length, 1);
+            assert.equal(JSON.parse(longBuilt.fetchImpl.calls[0].options.body).messages.length, 128);
+        }
 
         // 单条 1,000,000 字符与合计 2,000,000 字符（ASCII，约 2 MiB 体）都要能到达上游。
         const single = { model: MODEL, messages: [{ role: 'user', content: 'x'.repeat(1000000) }] };
@@ -661,12 +676,19 @@ test('count: countedBy is omitted when missing or invalid; bound and converted o
     });
     assert.equal(Object.hasOwn(third.json(), 'countedBy'), false);
 
-    const clipped = { ...missing, counted_by: 'x'.repeat(100) };
+    const exact64 = { ...missing, counted_by: 'x'.repeat(64) };
     const fourth = await call(
-        buildCore({ fetchImpl: makeFetch({ status: 200, body: streamOf(JSON.stringify(clipped)) }) }).core.handlers.memoryCount,
+        buildCore({ fetchImpl: makeFetch({ status: 200, body: streamOf(JSON.stringify(exact64)) }) }).core.handlers.memoryCount,
         memoryReq('count'),
     );
     assert.equal(fourth.json().countedBy, 'x'.repeat(64));
+
+    const tooLong = { ...missing, counted_by: 'x'.repeat(65) };
+    const fifth = await call(
+        buildCore({ fetchImpl: makeFetch({ status: 200, body: streamOf(JSON.stringify(tooLong)) }) }).core.handlers.memoryCount,
+        memoryReq('count'),
+    );
+    assert.equal(Object.hasOwn(fifth.json(), 'countedBy'), false, 'overlong countedBy is omitted, not truncated');
 });
 
 test('count: gateway status codes map to fixed unavailable reasons without retry; the body is never echoed', async () => {
@@ -675,7 +697,7 @@ test('count: gateway status codes map to fixed unavailable reasons without retry
         [400, 'count_unsupported'],
         [413, 'count_unsupported'],
         [422, 'count_unsupported'],
-        [403, 'count_forbidden'],
+        [403, 'count_failed'],
         [429, 'count_rate_limited'],
         [418, 'count_failed'],
         // 网关等计数来源超时：上游回 504，插件自己不设超时，也不重试。

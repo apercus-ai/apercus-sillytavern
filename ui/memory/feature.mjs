@@ -635,6 +635,7 @@ export function createMemoryFeature(deps) {
 
     const structuredCapability = { unsupported: false };
     let pendingSearches = 0;
+    let pendingRecallSettlement = null;
     let compressionInFlight = false;
     let recallReserveTokens = 0;
     let recallReserveSnapshot = null;
@@ -1273,17 +1274,16 @@ export function createMemoryFeature(deps) {
         return { block: built.block, reserveTokens: built.reserveTokens };
     }
 
-    async function runSearch({ chat, chatId, epoch, requestId }) {
-        const searchChatId = typeof chatId === 'string' && chatId.length > 0
-            ? chatId
-            : currentChatId();
-        const settle = async (matches) => {
-            let wrote = false;
-            // Latest-draft writer mode for this call only: unrelated concurrent
-            // writes must not discard the search result. The apply callback
-            // re-checks the live chat and recall identity before writing.
-            const outcome = await writeMemory((draft) => {
-                if (!searchChatId || currentChatId() !== searchChatId) {
+    async function writeRecallSettlement(settlement) {
+        const { chatId, requestId, epoch, matches } = settlement;
+        let wrote = false;
+        let outcome;
+        try {
+            // Latest-draft writer mode: unrelated concurrent writes must not
+            // discard the search result. The apply callback re-checks the live
+            // chat and recall identity before writing.
+            outcome = await writeMemory((draft) => {
+                if (!chatId || currentChatId() !== chatId) {
                     return { ok: true, skipWrite: true };
                 }
                 const current = readRecall(draft);
@@ -1298,8 +1298,91 @@ export function createMemoryFeature(deps) {
                 wrote = true;
                 return { ok: true };
             });
-            if (outcome.ok === true && outcome.applied === true && wrote) onChange();
-        };
+        } catch {
+            outcome = { ok: false, reason: 'writer_failed' };
+        }
+        return { outcome, wrote };
+    }
+
+    function clearPendingRecallSettlement(settlement) {
+        const pending = pendingRecallSettlement;
+        if (!pending) return;
+        if (settlement && (pending.chatId !== settlement.chatId
+            || pending.requestId !== settlement.requestId || pending.epoch !== settlement.epoch)) {
+            return;
+        }
+        pendingRecallSettlement = null;
+    }
+
+    async function settleRecall(settlement, delays = [0, 0, 200]) {
+        let lastOutcome = null;
+        for (let attempt = 0; attempt < delays.length; attempt += 1) {
+            if (attempt > 0) {
+                await new Promise((resolve) => setTimeout(resolve, delays[attempt]));
+            }
+            const { outcome, wrote } = await writeRecallSettlement(settlement);
+            lastOutcome = outcome;
+            if (outcome && outcome.ok === true) {
+                clearPendingRecallSettlement(settlement);
+                if (outcome.applied === true && wrote) onChange();
+                return { ok: true, changed: wrote };
+            }
+            const reason = outcome && outcome.reason;
+            if (outcome && (outcome.conflict === true
+                || reason === 'context_changed' || reason === 'context_unavailable'
+                || reason === 'metadata_invalid' || reason === 'apply_failed'
+                || reason === 'patch_invalid')) {
+                break;
+            }
+        }
+        // 写回失败先把收口留待重试：只在当前 recall 仍是同一次 searching 时
+        // 保留，后续事件重试仍受 requestId / epoch 校验保护，不会覆盖新 recall。
+        let live = null;
+        try {
+            const md = metadata();
+            live = md ? readRecall(md) : null;
+        } catch {
+            live = null;
+        }
+        if (live && live.status === 'searching' && live.consumed !== true
+            && live.requestId === settlement.requestId && live.epoch === settlement.epoch
+            && currentChatId() === settlement.chatId) {
+            pendingRecallSettlement = settlement;
+        } else {
+            clearPendingRecallSettlement(settlement);
+        }
+        return { ok: false, changed: false, outcome: lastOutcome };
+    }
+
+    async function retryPendingRecallSettlement() {
+        const pending = pendingRecallSettlement;
+        if (!pending) return;
+        let live = null;
+        try {
+            const md = metadata();
+            live = md ? readRecall(md) : null;
+        } catch {
+            live = null;
+        }
+        if (!live || live.status !== 'searching' || live.consumed === true
+            || live.requestId !== pending.requestId || live.epoch !== pending.epoch
+            || currentChatId() !== pending.chatId) {
+            clearPendingRecallSettlement(pending);
+            return;
+        }
+        await settleRecall(pending, [0]);
+    }
+
+    async function runSearch({ chat, chatId, epoch, requestId }) {
+        const searchChatId = typeof chatId === 'string' && chatId.length > 0
+            ? chatId
+            : currentChatId();
+        const settle = (matches) => settleRecall({
+            chatId: searchChatId,
+            requestId,
+            epoch,
+            matches,
+        });
         try {
             const model = currentModel();
             const md = metadata();
@@ -1391,6 +1474,7 @@ export function createMemoryFeature(deps) {
         rememberChatBaseline();
         const md = metadata();
         if (!md) return;
+        if (pendingRecallSettlement) await retryPendingRecallSettlement();
         const expectedBase = snapshotExpectedBase(md);
         if (!expectedBase) return;
         const recall = readRecall(md);

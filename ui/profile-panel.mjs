@@ -116,7 +116,8 @@ export function createProfilePanel(input) {
             editor.confirmRow.hidden = true;
             return;
         }
-        editor.textarea.disabled = false;
+        // 保存 / 应用并学习在途期间禁编辑，避免完成时把新输入覆盖掉。
+        editor.textarea.disabled = editor.pending;
         editor.baseUpdatedAt = read.profile.updatedAt;
         editor.storedText = read.profile.text;
         if (!editor.dirty) editor.textarea.value = read.profile.text;
