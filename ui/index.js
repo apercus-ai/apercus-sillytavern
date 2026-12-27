@@ -923,18 +923,21 @@ function buildStatePanel() {
     memEls.stateMount.append(profilePanel.root);
 }
 
+// 召回搜索的传输前提：只有 Custom 源当前精确指向插件网关 base，并且 ST
+// context 可取请求头时才允许发出计数或生成请求。中继 URL、第三方 URL 或
+// 设置不可读时都不得读取或发送 api_key_custom。
+function searchTransportReady(context = liveContext()) {
+    if (!context || typeof context.getRequestHeaders !== 'function') return false;
+    const settings = freshChatSettings();
+    return Boolean(settings && settings.custom_url === L.GATEWAY_CUSTOM_BASE_URL);
+}
+
 // ST 1.17.0 的 Chat Completions 生成端点：召回搜索固定走插件 Custom 源，
 // 覆盖 messages/tools/tool_choice，stream:false 取原始 JSON（不经过默认
 // extractData 投影，避免丢掉 tool_calls）。不设插件超时，也不重试。
 async function generateSearchCompletion(body) {
     const context = liveContext();
-    if (!context || typeof context.getRequestHeaders !== 'function') {
-        return { ok: false, status: 0, json: null };
-    }
-    const settings = freshChatSettings();
-    if (!settings || settings.custom_url !== L.GATEWAY_CUSTOM_BASE_URL) {
-        // 只有 Custom 源当前精确指向插件网关 base 时，api_key_custom 才属于
-        // 网关连接；中继 URL/第三方 URL/设置不可读时不得把该 secret 发往网关。
+    if (!searchTransportReady(context)) {
         return { ok: false, status: 0, json: null };
     }
     if (typeof nativeFetch !== 'function') {
@@ -1439,6 +1442,7 @@ function buildMemoryFeature() {
             hooks: memoryHooks,
             currentModel: currentPlanModel,
             generate: generateSearchCompletion,
+            searchTransportReady: () => searchTransportReady(),
             getFixedTokens: () => (
                 contextMeter ? contextMeter.getFixedTokens() : { ok: false, reason: 'unavailable' }
             ),

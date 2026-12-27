@@ -580,6 +580,7 @@ export function buildRecallSnapshot(chat) {    const filtered = filterVisibleSto
  *   hooks: object,                   // createMemoryRequestHooks() result
  *   currentModel: () => (string|null),
  *   generate?: (body: object) => Promise<object>,
+ *   searchTransportReady?: () => boolean, // 当前 ST custom_url 是否仍精确指向网关
  *   hideRange?: (start: number, end: number, unhide: boolean) => Promise<void>|void,
  *   getFixedTokens?: () => {tokens: number, accuracy: string},
  *   getRecallReserve?: () => number,
@@ -657,6 +658,15 @@ export function createMemoryFeature(deps) {
     function currentModel() {
         const model = typeof deps.currentModel === 'function' ? deps.currentModel() : null;
         return typeof model === 'string' && model.length > 0 ? model : null;
+    }
+
+    function searchTransportReady() {
+        if (typeof deps.searchTransportReady !== 'function') return false;
+        try {
+            return deps.searchTransportReady() === true;
+        } catch {
+            return false;
+        }
     }
 
     async function countMessagesLocal(messages, model) {
@@ -1314,6 +1324,17 @@ export function createMemoryFeature(deps) {
         pendingRecallSettlement = null;
     }
 
+    function shouldRetryRecallSettlement(outcome) {
+        if (!isPlainObject(outcome) || outcome.ok === true || outcome.conflict === true) {
+            return false;
+        }
+        if (outcome.status === 0) return true;
+        if (Number.isInteger(outcome.status)) {
+            return outcome.status >= 500 && outcome.status <= 599;
+        }
+        return outcome.reason === 'request_failed';
+    }
+
     async function settleRecall(settlement, delays = [0, 0, 200]) {
         let lastOutcome = null;
         for (let attempt = 0; attempt < delays.length; attempt += 1) {
@@ -1327,13 +1348,7 @@ export function createMemoryFeature(deps) {
                 if (outcome.applied === true && wrote) onChange();
                 return { ok: true, changed: wrote };
             }
-            const reason = outcome && outcome.reason;
-            if (outcome && (outcome.conflict === true
-                || reason === 'context_changed' || reason === 'context_unavailable'
-                || reason === 'metadata_invalid' || reason === 'apply_failed'
-                || reason === 'patch_invalid')) {
-                break;
-            }
+            if (!shouldRetryRecallSettlement(outcome)) break;
         }
         // 写回失败先把收口留待重试：只在当前 recall 仍是同一次 searching 时
         // 保留，后续事件重试仍受 requestId / epoch 校验保护，不会覆盖新 recall。
@@ -1383,6 +1398,7 @@ export function createMemoryFeature(deps) {
             epoch,
             matches,
         });
+        if (!searchTransportReady()) return settle([]);
         try {
             const model = currentModel();
             const md = metadata();
@@ -1402,6 +1418,7 @@ export function createMemoryFeature(deps) {
             if (snapshot.length === 0) return settle([]);
 
             const countRequestTokens = async (view) => {
+                if (!searchTransportReady()) return { status: 'unavailable', reason: 'request_unavailable' };
                 if (!isPlainObject(view)) return { status: 'unavailable', reason: 'request_invalid' };
                 const { model: viewModel, ...request } = view;
                 return deps.hooks.estimator.countRequestTokens(request, {
@@ -1410,6 +1427,7 @@ export function createMemoryFeature(deps) {
                 });
             };
             const callModel = async ({ messages, tools, tool_choice }) => {
+                if (!searchTransportReady()) return { ok: false, kind: 'request_failed' };
                 if (typeof deps.generate !== 'function') return { ok: false, kind: 'request_failed' };
                 let response;
                 try {

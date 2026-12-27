@@ -7967,6 +7967,39 @@ test('recall search sends through ST generate only while Custom points at the ga
     chatFetchHandler = null;
 });
 
+test('full recall runSearch skips count and generate requests when Custom does not point at the gateway', async () => {
+    for (const customUrl of [
+        'http://127.0.0.1:17861/anthropic/v1',
+        'http://127.0.0.1:17861/responses/v1',
+        'https://third-party.example/v1',
+        '',
+    ]) {
+        await prepareMemoryContext({
+            chatId: 'chat-recall-guard',
+            chat: [{ name: 'You', is_user: true, is_system: false, mes: '问题', extra: {}, send_date: 1 }],
+        });
+        ctx.chatCompletionSettings.custom_url = customUrl;
+        await mod.memoryFeature.providers.onTagDetected({
+            chatId: 'chat-recall-guard',
+            epoch: 1,
+            text: '<!--apercus-recall-->',
+            chat: ctx.chat,
+        });
+        const settled = await waitFor(() => (
+            mod.memoryFeature.pendingSearchCount() === 0 && metadataCalls.length >= 2
+        ));
+        assert.equal(settled, true, `recall settled for ${JSON.stringify(customUrl)}`);
+        await settle();
+        assert.equal(memoryCalls.length, 0, `no /memory/count or /memory/chat for ${JSON.stringify(customUrl)}`);
+        assert.equal(chatFetchCalls.length, 0, `no generate request for ${JSON.stringify(customUrl)}`);
+        assert.equal(metadataCalls.length, 2, `dispatch and settlement writes for ${JSON.stringify(customUrl)}`);
+        const recall = ctx.chatMetadata.apercus_memory.recall;
+        assert.equal(recall.status, 'empty');
+        assert.equal(recall.consumed, true);
+        assert.deepEqual(recall.matches, []);
+    }
+});
+
 test('memory hooks install no timeout timer: no timer is scheduled while /memory/count or /memory/chat is in flight', async () => {
     resetAll();
     const timers = [];

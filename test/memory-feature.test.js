@@ -95,7 +95,11 @@ function makeWriter(st, getMetadata, options = {}) {
         request: async (payload) => {
             calls.push(payload);
             if (typeof options.failAt === 'function' && options.failAt(calls.length, payload)) {
-                return { ok: false, status: 500, json: { error: { code: 'metadata_write_failed' } } };
+                const status = Number.isInteger(options.failStatus) ? options.failStatus : 500;
+                const code = typeof options.failCode === 'string' && options.failCode.length > 0
+                    ? options.failCode
+                    : 'metadata_write_failed';
+                return { ok: false, status, json: { error: { code } } };
             }
             sequence += 1;
             return {
@@ -239,6 +243,7 @@ test('recall tag dispatches search through ST generate, settles ready, and build
         metadataWriter: makeWriter(st, () => metadata).metadataWriter,
         hooks,
         currentModel: () => 'model-a',
+        searchTransportReady: () => true,
         getFixedTokens: () => ({ ok: true, tokens: 1000, accuracy: 'exact' }),
         getDraft: () => '',
         generate: async (body) => {
@@ -323,6 +328,7 @@ test('recall search with unavailable count settles empty and consumed', async ()
         metadataWriter: makeWriter(st, () => metadata).metadataWriter,
         hooks,
         currentModel: () => 'model-a',
+        searchTransportReady: () => true,
         generate: async () => {
             throw new Error('must not send a model call when counting is unavailable');
         },
@@ -343,6 +349,45 @@ test('recall search with unavailable count settles empty and consumed', async ()
     assert.equal(recall.matches.length, 0);
 });
 
+test('recall search stops before counting or generating when the transport is not gateway Custom', async () => {
+    const st = createStMock({ chatId: 'chat-transport-guard' });
+    st.chat.push(userMessage('问题'));
+    const metadata = {
+        apercus_memory: { schema: 1, epoch: 2, entries: [], config: config() },
+    };
+    const hooks = makeHooks();
+    let generateCalls = 0;
+    const feature = Feature.createMemoryFeature({
+        st: adapterFor(st),
+        getMetadata: () => metadata,
+        getExtensionSettings: () => ({}),
+        metadataWriter: makeWriter(st, () => metadata).metadataWriter,
+        hooks,
+        currentModel: () => 'model-a',
+        searchTransportReady: () => false,
+        generate: async () => {
+            generateCalls += 1;
+            throw new Error('must not send a model call when the transport is unavailable');
+        },
+    });
+    await feature.providers.onTagDetected({
+        chatId: 'chat-transport-guard',
+        epoch: 2,
+        text: '<!--apercus-recall-->',
+        chat: st.chat,
+    });
+    for (let attempt = 0; attempt < 10 && feature.pendingSearchCount() > 0; attempt += 1) {
+        await settle();
+    }
+    await settle();
+    const recall = MS.readRecall(metadata);
+    assert.equal(hooks.calls.count.length, 0, 'no /memory/count request is attempted');
+    assert.equal(generateCalls, 0, 'no model request is attempted');
+    assert.equal(recall.status, 'empty');
+    assert.equal(recall.consumed, true);
+    assert.deepEqual(recall.matches, []);
+});
+
 test('recall search retries a failed terminal write so recall does not stay searching', async () => {
     const st = createStMock({ chatId: 'chat-settle-retry' });
     st.chat.push(userMessage('问题'));
@@ -360,6 +405,7 @@ test('recall search retries a failed terminal write so recall does not stay sear
         metadataWriter: writerBox.metadataWriter,
         hooks,
         currentModel: () => 'model-a',
+        searchTransportReady: () => true,
         generate: async () => {
             throw new Error('must not send a model call when counting is unavailable');
         },
@@ -381,6 +427,48 @@ test('recall search retries a failed terminal write so recall does not stay sear
     assert.equal(writerBox.calls.length, 3, 'failed settle write is retried once');
 });
 
+test('recall settlement stops immediately on 4xx without burning retries', async () => {
+    for (const [status, code] of [[422, 'invalid_request'], [429, 'rate_limited'], [403, 'forbidden']]) {
+        const st = createStMock({ chatId: `chat-settle-${status}` });
+        st.chat.push(userMessage('问题'));
+        const metadata = {
+            apercus_memory: { schema: 1, epoch: 2, entries: [], config: config() },
+        };
+        const hooks = makeHooks({ countUnavailable: true });
+        const writerBox = makeWriter(st, () => metadata, {
+            failAt: (call) => call >= 2,
+            failStatus: status,
+            failCode: code,
+        });
+        const feature = Feature.createMemoryFeature({
+            st: adapterFor(st),
+            getMetadata: () => metadata,
+            getExtensionSettings: () => ({}),
+            metadataWriter: writerBox.metadataWriter,
+            hooks,
+            currentModel: () => 'model-a',
+            searchTransportReady: () => true,
+            generate: async () => {
+                throw new Error('must not send a model call when counting is unavailable');
+            },
+        });
+        await feature.providers.onTagDetected({
+            chatId: `chat-settle-${status}`,
+            epoch: 2,
+            text: '<!--apercus-recall-->',
+            chat: st.chat,
+        });
+        for (let attempt = 0; attempt < 10 && feature.pendingSearchCount() > 0; attempt += 1) {
+            await settle();
+        }
+        await settle();
+        assert.equal(writerBox.calls.length, 2, `${status} writes dispatch plus one settlement attempt`);
+        const recall = MS.readRecall(metadata);
+        assert.equal(recall.status, 'searching');
+        assert.equal(recall.consumed, false);
+    }
+});
+
 test('recall settlement that exhausts retries is retried before the next tag dispatch', async () => {
     const st = createStMock({ chatId: 'chat-settle-pending' });
     st.chat.push(userMessage('问题'));
@@ -398,6 +486,7 @@ test('recall settlement that exhausts retries is retried before the next tag dis
         metadataWriter: writerBox.metadataWriter,
         hooks,
         currentModel: () => 'model-a',
+        searchTransportReady: () => true,
         generate: async () => {
             throw new Error('must not send a model call when counting is unavailable');
         },
@@ -2250,6 +2339,7 @@ test('recall search settles into the latest draft across unrelated concurrent wr
         metadataWriter: writerBox.metadataWriter,
         hooks: makeHooks(),
         currentModel: () => 'model-a',
+        searchTransportReady: () => true,
         getFixedTokens: () => ({ ok: true, tokens: 1000, accuracy: 'exact' }),
         getDraft: () => '',
         generate: async () => {
@@ -2336,6 +2426,7 @@ test('recall search does not settle into a chat after the chat id changes', asyn
         metadataWriter: writerBox.metadataWriter,
         hooks: makeHooks(),
         currentModel: () => 'model-a',
+        searchTransportReady: () => true,
         getFixedTokens: () => ({ ok: true, tokens: 1000, accuracy: 'exact' }),
         getDraft: () => '',
         generate: async () => {
