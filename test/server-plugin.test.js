@@ -128,8 +128,11 @@ test('init mounts routes without waiting for slow startup reconcile and handlers
         const started = Date.now();
         await plugin.init(router);
         assert.ok(Date.now() - started < 1000, 'init must not await slow startup reconcile');
-        assert.equal(calls.length, 14);
+        assert.equal(calls.length, 17);
         assert.equal(calls.some((item) => item[1] === '/status'), true);
+        for (const routePath of ['/relay-sync', '/memory/count', '/memory/chat', '/memory/metadata']) {
+            assert.equal(calls.some((item) => item[1] === routePath), true, routePath);
+        }
 
         const statusHandler = calls.find((item) => item[1] === '/status')[2];
         let settled = false;

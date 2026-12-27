@@ -12,21 +12,25 @@ before(async () => {
 });
 
 const messages = [
-    { messageid: 0, text: '第一楼', role: 'user', npc: null },
-    { messageid: 1, text: '第二楼<!--apercus-recall-->', role: 'assistant', npc: 'alice.png' },
+    { messageid: 0, text: '第一楼', role: 'user' },
+    { messageid: 1, text: '第二楼<!--apercus-recall-->', role: 'assistant' },
 ];
 
-test('buildAnalysisSnapshot records message id, stripped-text hash, role and npc', async () => {
-    const result = await G.buildAnalysisSnapshot(messages);
+test('buildAnalysisSnapshot records message id, stripped-text hash and role only', async () => {
+    const result = await G.buildAnalysisSnapshot([
+        { ...messages[0], npc: null },
+        { ...messages[1], npc: 'alice.png' },
+    ]);
     assert.equal(result.ok, true);
     assert.equal(result.snapshot.length, 2);
     assert.equal(result.snapshot[0].messageid, 0);
     assert.match(result.snapshot[0].hash, /^[0-9a-f]{16}$/);
-    assert.equal(result.snapshot[0].npc, null);
-    assert.equal(result.snapshot[1].npc, 'alice.png');
+    assert.equal(result.snapshot[0].role, 'user');
+    assert.equal('npc' in result.snapshot[0], false);
+    assert.equal('npc' in result.snapshot[1], false);
 
     const plain = await G.buildAnalysisSnapshot([
-        { messageid: 1, text: '第二楼', role: 'assistant', npc: 'alice.png' },
+        { messageid: 1, text: '第二楼', role: 'assistant', npc: 'bob.png' },
     ]);
     assert.equal(result.snapshot[1].hash, plain.snapshot[0].hash);
 });
@@ -77,17 +81,16 @@ test('guardAnalysisWriteback rejects editing, epoch change, and rev change', asy
     }).reason, 'user_editing');
 });
 
-test('guardAnalysisWriteback rejects deletion, insertion, edit, swipe and npc changes', async () => {
+test('guardAnalysisWriteback rejects deletion, insertion, edit, swipe and role changes', async () => {
     const { snapshot } = await G.buildAnalysisSnapshot(messages);
     const request = { epoch: 3, baseRev: 2, snapshot };
 
     const variants = [
         snapshot.slice(0, 1),
-        [...snapshot, { messageid: 2, hash: '0'.repeat(16), role: 'user', npc: null }],
+        [...snapshot, { messageid: 2, hash: '0'.repeat(16), role: 'user' }],
         [{ ...snapshot[0], hash: 'f'.repeat(16) }, snapshot[1]],
         [snapshot[0], { ...snapshot[1], messageid: 2 }],
         [snapshot[0], { ...snapshot[1], role: 'user' }],
-        [snapshot[0], { ...snapshot[1], npc: 'bob.png' }],
         [snapshot[1], snapshot[0]],
     ];
     for (const currentSnapshot of variants) {
@@ -97,6 +100,19 @@ test('guardAnalysisWriteback rejects deletion, insertion, edit, swipe and npc ch
         });
         assert.deepEqual(result, { ok: false, reason: 'source_changed' });
     }
+});
+
+test('guardAnalysisWriteback ignores npc metadata changes', async () => {
+    const { snapshot } = await G.buildAnalysisSnapshot(messages);
+    const result = G.guardAnalysisWriteback({
+        request: { epoch: 3, baseRev: 2, snapshot },
+        current: {
+            epoch: 3,
+            rev: 2,
+            snapshot: snapshot.map((entry) => ({ ...entry, npc: 'bob.png' })),
+        },
+    });
+    assert.deepEqual(result, { ok: true });
 });
 
 test('guardAnalysisWriteback fails closed on malformed input', async () => {

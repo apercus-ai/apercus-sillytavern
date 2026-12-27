@@ -7,19 +7,10 @@ import { hashText } from './tag-codec.mjs';
 
 export async function buildSourceIdentity(input) {
     if (!input || typeof input !== 'object') return { ok: false, reason: 'input_invalid' };
-    const { messageid, text, isUser, isGroup } = input;
+    const { messageid, text, isUser } = input;
     if (!Number.isInteger(messageid) || messageid < 0
-        || typeof text !== 'string' || typeof isUser !== 'boolean'
-        || typeof isGroup !== 'boolean') {
+        || typeof text !== 'string' || typeof isUser !== 'boolean') {
         return { ok: false, reason: 'input_invalid' };
-    }
-
-    let npc = null;
-    if (isGroup) {
-        if (input.npc !== undefined && input.npc !== null && typeof input.npc !== 'string') {
-            return { ok: false, reason: 'npc_invalid' };
-        }
-        npc = input.npc === undefined ? null : input.npc;
     }
 
     const hash = hashText(text);
@@ -30,7 +21,6 @@ export async function buildSourceIdentity(input) {
             messageid,
             hash,
             role: isUser ? 'user' : 'assistant',
-            npc,
         },
     };
 }

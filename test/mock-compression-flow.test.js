@@ -18,13 +18,11 @@ before(async () => {
     S = await import(pathToFileURL(path.join(__dirname, '..', 'ui', 'memory', 'source-identity.mjs')).href);
 });
 
-async function buildIdentity(message, messageid, isGroup = false) {
+async function buildIdentity(message, messageid) {
     const result = await S.buildSourceIdentity({
         messageid,
         text: message.mes,
         isUser: message.is_user === true,
-        isGroup,
-        npc: isGroup ? message.original_avatar ?? null : undefined,
     });
     assert.equal(result.ok, true);
     return result.source;
@@ -38,7 +36,6 @@ async function buildMessageViews(chat) {
             messageid,
             hash: source.hash,
             role: source.role,
-            npc: source.npc,
             is_system: chat[messageid].is_system === true,
         });
     }
@@ -73,15 +70,15 @@ test('automatic compression plans floors, batches, hides via ST, reads back and 
         messages: messageIds.map((messageid) => ({ messageid, tokens: floorTokens })),
         recallReserve: 3000,
         draftTokens: 512,
-        contextTokenBudget: 70000,
+        contextTokenBudget: 63000,
         compressionTriggerRatio: 0.95,
-        compressionTargetTokens: 45000,
+        compressionTargetTokens: 40000,
     });
     assert.equal(plan.ok, true);
     assert.equal(plan.triggered, true);
-    assert.equal(plan.keepCount, 7);
-    assert.equal(plan.compressCount, 13);
-    assert.deepEqual(plan.compressMessageIds, messageIds.slice(0, 13));
+    assert.equal(plan.keepCount, 5);
+    assert.equal(plan.compressCount, 15);
+    assert.deepEqual(plan.compressMessageIds, messageIds.slice(0, 15));
 
     const ordered = C.orderCompressionCandidates({
         floors: plan.compressMessageIds.map((messageid) => ({ messageid, tokens: floorTokens })),
@@ -90,13 +87,13 @@ test('automatic compression plans floors, batches, hides via ST, reads back and 
     assert.equal(ordered.ok, true);
     const batches = C.planCompressionBatches({
         units: ordered.units,
-        requestTokenBudget: 65536,
+        requestTokenBudget: 70000,
         fixedRequestTokens: 50000,
         outputReserveTokens: 2048,
         maxBatches: 5,
     });
     assert.equal(batches.ok, true);
-    assert.equal(batches.batches.length, 4);
+    assert.equal(batches.batches.length, 3);
     assert.deepEqual(batches.remaining, []);
 
     const entries = [];
@@ -128,10 +125,10 @@ test('automatic compression plans floors, batches, hides via ST, reads back and 
     }
 
     for (let index = 0; index < 20; index += 1) {
-        assert.equal(st.chat[index].is_system, index < 13);
+        assert.equal(st.chat[index].is_system, index < 15);
     }
-    assert.equal(V.filterVisibleStoryMessages(st.chat).messages.length, 7);
-    assert.ok(st.saveCount >= 4);
+    assert.equal(V.filterVisibleStoryMessages(st.chat).messages.length, 5);
+    assert.ok(st.saveCount >= 3);
 
     const messages = await buildMessageViews(st.chat);
     const scan = V.planVisibilityScan({ entries, messages });
@@ -172,7 +169,6 @@ test('deletion relocation, ambiguous insertion, missing source and user unhide d
         messageid,
         hash: originalViews[messageid].hash,
         role: originalViews[messageid].role,
-        npc: originalViews[messageid].npc,
         hiddenByMemory: true,
     }));
     const relocationEntry = {
@@ -224,7 +220,7 @@ test('deletion relocation, ambiguous insertion, missing source and user unhide d
     assert.equal(missing.kind, 'missing');
     const survivor = missingEntry.sources[1];
     const survivorNow = afterDelete.find((view) => (
-        view.hash === survivor.hash && view.role === survivor.role && view.npc === survivor.npc
+        view.hash === survivor.hash && view.role === survivor.role
     ));
     assert.ok(survivorNow);
     await missingSt.hideChatMessageRange(survivorNow.messageid, survivorNow.messageid, true);

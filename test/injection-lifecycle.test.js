@@ -18,7 +18,7 @@ function readyRecall(id = 'r1', epoch = 1) {
     return R.settleSearchResult(searching, {
         requestId: id,
         epoch,
-        matches: [{ id: 'e1' }],
+        matches: [{ id: '1-1', sources: [{ messageid: 0, hash: '0123456789abcdef' }] }],
     }).recall;
 }
 
@@ -49,7 +49,7 @@ test('normal generation arms recall; user message injects and consumes once, the
     ]);
 });
 
-test('state mount reconciles removed and updated avatars', () => {
+test('state mount reconciles removed and updated ids', () => {
     let state = L.beginGeneration(L.createInjectionState(), { mode: 'normal' }).state;
     state = L.handleUserMessage(state, {
         isUser: true,
@@ -389,4 +389,17 @@ test('lifecycle rejects malformed state and input', () => {
     assert.equal(L.handleUserMessage(state, { isUser: true, epoch: 1, recallUnavailable: 'yes' }).ok, false);
     assert.equal(L.statePromptKey(''), null);
     assert.equal(L.statePromptKey('a\u0000b'), null);
+});
+
+test('state blocks are keyed by roster id through statePromptKey', () => {
+    assert.equal(L.statePromptKey('grey00001'), 'apercus_state_grey00001');
+    assert.equal(L.statePromptKey(''), null);
+
+    const started = L.beginGeneration(L.createInjectionState(), { mode: 'swipe' });
+    const mounted = L.mountStateBlocks(started.state, { grey00001: '作为灰袍人时与主角敌对' });
+    assert.equal(mounted.ok, true);
+    assert.deepEqual(mounted.ops, [
+        { action: 'set', key: 'apercus_state_grey00001', block: '作为灰袍人时与主角敌对' },
+    ]);
+    assert.equal(mounted.state.stateBlocks.get('grey00001'), '作为灰袍人时与主角敌对');
 });

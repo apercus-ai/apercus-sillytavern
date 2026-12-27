@@ -16,7 +16,6 @@ function isSnapshotEntry(entry) {
     if (!isNonNegativeInteger(entry.messageid)) return false;
     if (typeof entry.hash !== 'string' || !/^[0-9a-f]{16}$/.test(entry.hash)) return false;
     if (typeof entry.role !== 'string' || entry.role.length === 0) return false;
-    if (entry.npc !== null && typeof entry.npc !== 'string') return false;
     return true;
 }
 
@@ -27,7 +26,7 @@ function isSnapshot(snapshot) {
 /**
  * Build in-memory source snapshots for a list of visible message views.
  * Input messages must already be the visible floors in chat order and expose
- * canonical text via `text`, plus `messageid`, `role` and optional `npc`.
+ * canonical text via `text`, plus `messageid` and `role`.
  */
 export async function buildAnalysisSnapshot(messages) {
     if (!Array.isArray(messages)) return { ok: false, reason: 'messages_invalid' };
@@ -38,8 +37,7 @@ export async function buildAnalysisSnapshot(messages) {
         if (!message || typeof message !== 'object'
             || !isNonNegativeInteger(message.messageid)
             || typeof message.text !== 'string'
-            || typeof message.role !== 'string' || message.role.length === 0
-            || (message.npc !== undefined && message.npc !== null && typeof message.npc !== 'string')) {
+            || typeof message.role !== 'string' || message.role.length === 0) {
             return { ok: false, reason: `message_${index}_invalid` };
         }
         const hash = hashText(message.text);
@@ -47,7 +45,6 @@ export async function buildAnalysisSnapshot(messages) {
             messageid: message.messageid,
             hash,
             role: message.role,
-            npc: message.npc === undefined ? null : message.npc,
         });
     }
     return { ok: true, snapshot };
@@ -56,8 +53,7 @@ export async function buildAnalysisSnapshot(messages) {
 function sameSnapshotEntry(expected, actual) {
     return expected.messageid === actual.messageid
         && expected.hash === actual.hash
-        && expected.role === actual.role
-        && expected.npc === actual.npc;
+        && expected.role === actual.role;
 }
 
 function sameSnapshot(expected, actual) {

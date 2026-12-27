@@ -16,7 +16,6 @@ function source(messageid, overrides = {}) {
         messageid,
         hash: `h${messageid}`,
         role: 'assistant',
-        npc: 'A.png',
         hiddenByMemory: true,
         ...overrides,
     };
@@ -27,7 +26,6 @@ function message(messageid, overrides = {}) {
         messageid,
         hash: `h${messageid}`,
         role: 'assistant',
-        npc: 'A.png',
         is_system: true,
         ...overrides,
     };
@@ -160,14 +158,29 @@ test('hide readback only sets hiddenByMemory on sources read back as hidden', ()
 test('markEntryStale updates identities, clears hidden flags, and increments rev', () => {
     const result = V.markEntryStale(
         entry('e1', [source(0, { hiddenByMemory: true })], { rev: 2 }),
-        [{ hash: 'new-hash', role: 'assistant', npc: 'B.png' }],
+        [{ hash: 'new-hash', role: 'assistant' }],
     );
     assert.equal(result.ok, true);
     assert.equal(result.entry.status, 'stale');
     assert.equal(result.entry.rev, 3);
     assert.equal(result.entry.sources[0].hash, 'new-hash');
-    assert.equal(result.entry.sources[0].npc, 'B.png');
+    assert.equal(Object.hasOwn(result.entry.sources[0], 'npc'), false);
     assert.equal(result.entry.sources[0].hiddenByMemory, false);
+});
+
+test('markEntryStalePreserveHidden marks stale and keeps recorded hiddenByMemory flags', () => {
+    const input = entry('e1', [
+        source(0, { hiddenByMemory: true }),
+        source(1, { hiddenByMemory: false }),
+    ], { rev: 4 });
+    const result = V.markEntryStalePreserveHidden(input);
+    assert.equal(result.ok, true);
+    assert.equal(result.entry.status, 'stale');
+    assert.equal(result.entry.rev, 5);
+    assert.deepEqual(result.entry.sources.map((item) => item.hiddenByMemory), [true, false]);
+    assert.equal(input.status, 'ok', 'input entry is not mutated');
+    assert.equal(input.rev, 4);
+    assert.equal(V.markEntryStalePreserveHidden(null).ok, false);
 });
 
 test('planHideRanges merges only consecutive source messageids', () => {
@@ -197,6 +210,7 @@ test('filterVisibleStoryMessages excludes hidden, ignored and tool invocation me
         ignored,
         { messageid: 3, text: 'tool', is_system: false, extra: { tool_invocations: [] } },
         { messageid: 4, text: 'visible2' },
+        { messageid: 5, text: 'role tool', role: 'tool' },
     ]);
     assert.equal(result.ok, true);
     assert.deepEqual(result.messages.map((message) => message.messageid), [0, 4]);

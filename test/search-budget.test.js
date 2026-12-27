@@ -11,15 +11,15 @@ before(async () => {
     B = await import(pathToFileURL(path.join(__dirname, '..', 'ui', 'memory', 'search-budget.mjs')).href);
 });
 
-test('search budget allows at most five generation requests', () => {
+test('search budget allows at most three generation requests', () => {
     let budget = B.createSearchBudget();
-    for (let i = 0; i < 5; i += 1) {
+    for (let i = 0; i < 3; i += 1) {
         assert.equal(B.canStartSearchRequest(budget), true);
         const consumed = B.consumeSearchRequest(budget);
         assert.equal(consumed.ok, true);
         budget = consumed.budget;
     }
-    assert.equal(budget.requestsUsed, 5);
+    assert.equal(budget.requestsUsed, 3);
     assert.equal(B.canStartSearchRequest(budget), false);
     assert.equal(B.consumeSearchRequest(budget).reason, 'request_limit');
 });

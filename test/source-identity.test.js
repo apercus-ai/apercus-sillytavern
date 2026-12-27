@@ -13,57 +13,49 @@ before(async () => {
     H = await import(pathToFileURL(path.join(__dirname, '..', 'ui', 'memory', 'tag-codec.mjs')).href);
 });
 
-test('buildSourceIdentity hashes stripped text and sets role/npc rules', async () => {
+test('buildSourceIdentity hashes stripped text and only records the ST send role', async () => {
     const plain = H.hashText('正文');
-    const single = await S.buildSourceIdentity({
+    const user = await S.buildSourceIdentity({
         messageid: 2,
         text: '正文<!--apercus-recall-->',
         isUser: true,
-        isGroup: false,
-        npc: 'ignored.png',
     });
-    assert.deepEqual(single, {
+    assert.deepEqual(user, {
         ok: true,
-        source: { messageid: 2, hash: plain, role: 'user', npc: null },
+        source: { messageid: 2, hash: plain, role: 'user' },
     });
 
-    const group = await S.buildSourceIdentity({
+    const assistant = await S.buildSourceIdentity({
         messageid: 3,
         text: '正文',
         isUser: false,
-        isGroup: true,
-        npc: 'alice.png',
     });
-    assert.equal(group.ok, true);
-    assert.deepEqual(group.source, {
+    assert.deepEqual(assistant.source, {
         messageid: 3,
         hash: plain,
         role: 'assistant',
-        npc: 'alice.png',
     });
 });
 
-test('buildSourceIdentity validates input and missing group npc stays null', async () => {
-    const group = await S.buildSourceIdentity({
-        messageid: 0,
-        text: '',
-        isUser: false,
-        isGroup: true,
-    });
-    assert.equal(group.ok, true);
-    assert.equal(group.source.npc, null);
+test('buildSourceIdentity validates input without guessing a group speaker', async () => {
     assert.equal((await S.buildSourceIdentity(null)).ok, false);
     assert.equal((await S.buildSourceIdentity({
         messageid: -1,
         text: 'x',
         isUser: true,
-        isGroup: false,
     })).ok, false);
     assert.equal((await S.buildSourceIdentity({
         messageid: 0,
         text: 'x',
-        isUser: true,
-        isGroup: true,
-        npc: 1,
+        isUser: 'yes',
     })).ok, false);
+    const withIgnoredAvatar = await S.buildSourceIdentity({
+        messageid: 0,
+        text: 'x',
+        isUser: false,
+        npc: 'alice.png',
+        isGroup: true,
+    });
+    assert.equal(withIgnoredAvatar.ok, true);
+    assert.equal(Object.hasOwn(withIgnoredAvatar.source, 'npc'), false);
 });

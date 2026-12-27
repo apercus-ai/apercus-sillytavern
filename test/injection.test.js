@@ -38,6 +38,20 @@ test('all event sources are injected when they fit the independent caps', () => 
     assert.deepEqual(result.droppedEventIds, []);
 });
 
+test('omitted caps use the defaults: 16 messages and 24000 tokens', () => {
+    const fits = I.planRecallInjection({ events: [event('e1', Array(16).fill(100), 100)] });
+    assert.equal(fits.ok, true);
+    assert.equal(fits.maxInjectMessages, 16);
+    assert.equal(fits.maxInjectTokens, 24000);
+    assert.equal(fits.selected[0].mode, 'sources');
+
+    const tooManyMessages = I.planRecallInjection({ events: [event('e1', Array(17).fill(100), 100)] });
+    assert.equal(tooManyMessages.selected[0].mode, 'summary');
+
+    const tooManyTokens = I.planRecallInjection({ events: [event('e1', [24001], 100)] });
+    assert.equal(tooManyTokens.selected[0].mode, 'summary');
+});
+
 test('event falls back to its summary when sources do not fit', () => {
     const result = I.planRecallInjection({
         events: [event('e1', [2000, 2000], 300)],
@@ -177,4 +191,23 @@ test('neighbor planning fails closed on malformed input', () => {
         remainingMessages: 1,
         remainingTokens: 10,
     }).ok, false);
+});
+
+test('only the first three events may inject sources; later events use summaries', () => {
+    const result = I.planRecallInjection({
+        events: [
+            event('e1', [100], 10),
+            event('e2', [100], 10),
+            event('e3', [100], 10),
+            event('e4', [100], 10),
+        ],
+        maxInjectMessages: 16,
+        maxInjectTokens: 10000,
+    });
+    assert.equal(result.ok, true);
+    assert.deepEqual(result.selected.map((item) => [item.eventId, item.mode]), [
+        ['e1', 'sources'], ['e2', 'sources'], ['e3', 'sources'], ['e4', 'summary'],
+    ]);
+    assert.equal(result.usedMessages, 4);
+    assert.equal(result.usedTokens, 310);
 });

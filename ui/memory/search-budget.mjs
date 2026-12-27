@@ -1,9 +1,10 @@
 /**
  * Hard request/tool-call budget for one recall search run.
- * No retries; both counters are per recall dispatch.
+ * No retries; both counters are per recall dispatch. The search loop runs at
+ * most 3 generation requests and 5 tool calls in total.
  */
 
-export const RECALL_MAX_REQUESTS = 5;
+export const RECALL_MAX_REQUESTS = 3;
 export const RECALL_MAX_TOOL_CALLS = 5;
 
 function isValidBudget(budget) {

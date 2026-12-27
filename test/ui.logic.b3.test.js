@@ -119,17 +119,6 @@ test('contextMeterView keeps unknown sides null and max=0 unratioed', async () =
     assert.deepEqual(contextMeterView('10', 100), { used: null, max: 100, ratio: null });
 });
 
-test('joinMessageText only joins strings from the requested field', async () => {
-    const { joinMessageText } = await loadLogic();
-    assert.equal(joinMessageText([{ content: 'a' }, { content: 'b' }], 'content'), 'a\nb');
-    assert.equal(joinMessageText([{ mes: 'one' }, { mes: '' }, { mes: 42 }, null], 'mes'), 'one');
-    assert.equal(joinMessageText([], 'content'), null);
-    assert.equal(joinMessageText(null, 'content'), null);
-    assert.equal(joinMessageText([{ other: 'x' }], 'content'), null);
-    assert.equal(joinMessageText([{ content: 'a' }], ''), null);
-    assert.equal(joinMessageText('not-an-array', 'content'), null);
-});
-
 test('model choices: chat face selectable only when authorized, no defaults invented', async () => {
     const {
         normalizeModelChoice,

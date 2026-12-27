@@ -289,6 +289,37 @@ test('mock: data plane answers the single sections/layers prompt and rejects a w
     });
     assert.equal(huge.status, 200);
     assert.equal(huge.payload.choices[0].message.content, 'MOCK_OK');
+
+    // 记忆后台请求的体上限是 1MiB，原样转发；mock 的数据面要收得下。
+    const memorySized = await jsonCall(base, '/v1/chat/completions', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', authorization: `Bearer ${key}` },
+        body: JSON.stringify({
+            model: 'mock-chat-a',
+            messages: [{ role: 'user', content: 'x'.repeat(600000) }],
+            temperature: 0.2,
+            max_tokens: 2048,
+        }),
+    });
+    assert.equal(memorySized.status, 200);
+
+    // 预检计数：只数不发，回插件投影要用的字段；坏 key 一样 401。
+    const counted = await jsonCall(base, '/v1/chat/completions/count', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', authorization: `Bearer ${key}` },
+        body: JSON.stringify({ model: 'mock-chat-a', messages: [{ role: 'user', content: '甲'.repeat(600) }] }),
+    });
+    assert.equal(counted.status, 200);
+    assert.equal(counted.payload.object, 'chat.completions.count');
+    assert.equal(counted.payload.input_tokens, 300);
+    assert.equal(counted.payload.scope, 'request');
+
+    const countDenied = await jsonCall(base, '/v1/chat/completions/count', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', authorization: 'Bearer sk-wrong' },
+        body: JSON.stringify({ messages: [] }),
+    });
+    assert.equal(countDenied.status, 401);
 });
 
 test('mock: cap=1 revokes the previous active credential on a new approval', async (t) => {
