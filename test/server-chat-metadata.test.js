@@ -181,6 +181,16 @@ async function postMetadata(fx, core, body, overrides) {
     return call(core.handlers.memoryMetadata, req);
 }
 
+// 按事件循环轮次等待条件成立。固定毫秒的 sleep 在机器繁忙时不够用，
+// 会让断言跑在请求抵达 store 之前。
+async function waitFor(predicate, label) {
+    for (let index = 0; index < 500; index += 1) {
+        if (predicate()) return;
+        await new Promise((resolve) => setImmediate(resolve));
+    }
+    assert.fail(`等待超时：${label || '条件未满足'}`);
+}
+
 function assertNoStoreAndJson(res) {
     assert.equal(res.headers['cache-control'], 'no-store');
     assert.equal(res.headers['content-type'], 'application/json; charset=utf-8');
@@ -1190,10 +1200,10 @@ test('core wraps entire metadata write in root lock: same root serialized, diffe
     });
 
     const pA1 = postMetadata(fxA, core, body('a1'));
-    await new Promise((resolve) => setTimeout(resolve, 10));
+    await waitFor(() => events.length === 1, 'a1 已进入 store 并持有 root 锁');
     const pA2 = postMetadata(fxA, core, body('a2'));
     const pB = postMetadata(fxB, core, body('b1'));
-    await new Promise((resolve) => setTimeout(resolve, 10));
+    await waitFor(() => events.length >= 3, '不同 root 的 b1 已开始并结束');
     assert.deepEqual(events, [
         ['start', fxA.root, 'a1'],
         ['start', fxB.root, 'b1'],
